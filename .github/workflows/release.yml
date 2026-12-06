@@ -205,20 +205,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Delete the older releases
-        shell: bash
+        shell: pwsh
+        env:
+          KEEP: ${{ env.KEEP_STABLE_RELEASES }}
+          RELEASES_JSON: ${{ runner.temp }}/releases.json
         run: |
-          gh release list --limit 200 --json tagName,isPrerelease,isDraft > "$RUNNER_TEMP/releases.json"
-          jq -r '
-            def core: capture("^v(?<a>[0-9]+)\\.(?<b>[0-9]+)\\.(?<c>[0-9]+)") | [.a, .b, .c | tonumber];
-            map(select(.isDraft | not) | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$")))
-            | (map(select(.isPrerelease | not)) | sort_by(.tagName | core) | reverse) as $stable
-            | (if ($stable | length) > 0 then ($stable[0].tagName | core) else null end) as $newest
-            | ($stable[($ENV.KEEP_STABLE_RELEASES | tonumber):] | map(.tagName)) as $old
-            | ($old + (if $newest == null then [] else map(select(.isPrerelease and ((.tagName | core) <= $newest)) | .tagName) end))
-            | unique[]
-          ' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/delete.txt"
-          while read -r tag; do
-            echo "deleting release $tag"
-            gh release delete "$tag" --cleanup-tag --yes
-          done < "$RUNNER_TEMP/delete.txt"
+          gh release list --limit 200 --json tagName,isPrerelease,isDraft > $env:RELEASES_JSON
+          if ($LASTEXITCODE -ne 0) { throw "gh release list failed ($LASTEXITCODE)" }
+          ./scripts/retain.ps1 -Keep ([int]$env:KEEP) -ReleasesJson $env:RELEASES_JSON

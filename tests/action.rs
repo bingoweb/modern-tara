@@ -2177,3 +2177,128 @@ fn archive_input_only_for_an_action_in_the_workspace() {
         }
     }
 }
+
+/// Runs `scripts/retain.ps1 -DryRun` over `json` and gives the exit code and the
+/// tags it would delete (stdout, one per line).
+fn retain(json: &str, extra: &[&str]) -> (i32, Vec<String>, String) {
+    let work = Work::new();
+    let file = work.path("releases.json");
+    fs::write(&file, json).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join("retain.ps1");
+    let out = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(&script)
+        .arg("-ReleasesJson")
+        .arg(&file)
+        .arg("-DryRun")
+        .args(extra)
+        .output()
+        .expect("pwsh");
+    let lines = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    (out.status.code().unwrap_or(-1), lines, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `[(tag, isPrerelease, isDraft)]` as the JSON `gh release list` prints.
+fn releases(items: &[(&str, bool, bool)]) -> String {
+    let rows: Vec<String> = items.iter().map(|(t, p, d)| format!(r#"{{"tagName":"{t}","isPrerelease":{p},"isDraft":{d}}}"#)).collect();
+    format!("[{}]", rows.join(","))
+}
+
+fn stable(tags: &[&'static str]) -> Vec<(&'static str, bool, bool)> {
+    tags.iter().map(|t| (*t, false, false)).collect()
+}
+
+#[test]
+fn retain_orders_versions_by_number_not_text() {
+    if !available() {
+        return;
+    }
+    let json = releases(&stable(&["v0.9.0", "v0.10.0", "v0.2.0", "v0.3.0", "v0.4.0", "v0.5.0"]));
+    let (code, tags, err) = retain(&json, &["-Keep", "5"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(tags, ["v0.2.0"], "v0.10.0 is newer than v0.9.0");
+}
+
+#[test]
+fn retain_with_exactly_keep_stable_releases_deletes_nothing() {
+    if !available() {
+        return;
+    }
+    let json = releases(&stable(&["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0"]));
+    let (code, tags, err) = retain(&json, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(tags.is_empty(), "{tags:?}");
+}
+
+#[test]
+fn retain_with_fewer_than_keep_stable_releases_keeps_prereleases_too() {
+    if !available() {
+        return;
+    }
+    let mut items = stable(&["v1.0.0", "v1.1.0"]);
+    items.push(("v0.5.0-rc.1", true, false));
+    let (code, tags, err) = retain(&releases(&items), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(tags.is_empty(), "{tags:?}");
+}
+
+#[test]
+fn retain_with_eight_stable_releases_deletes_the_three_oldest() {
+    if !available() {
+        return;
+    }
+    let json = releases(&stable(&["v1.5.0", "v1.0.0", "v1.7.0", "v1.2.0", "v1.1.0", "v1.6.0", "v1.4.0", "v1.3.0"]));
+    let (code, mut tags, err) = retain(&json, &[]);
+    assert_eq!(code, 0, "{err}");
+    tags.sort();
+    assert_eq!(tags, ["v1.0.0", "v1.1.0", "v1.2.0"]);
+}
+
+#[test]
+fn retain_deletes_an_old_prerelease_and_keeps_a_newer_one() {
+    if !available() {
+        return;
+    }
+    let mut items = stable(&["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0"]);
+    items.push(("v1.3.0-rc.1", true, false));
+    items.push(("v1.4.0-rc.2", true, false));
+    items.push(("v1.5.0-rc.1", true, false));
+    items.push(("v2.0.0-beta.1", true, false));
+    let (code, mut tags, err) = retain(&releases(&items), &[]);
+    assert_eq!(code, 0, "{err}");
+    tags.sort();
+    assert_eq!(tags, ["v1.3.0-rc.1", "v1.4.0-rc.2"]);
+}
+
+#[test]
+fn retain_never_touches_drafts_or_other_tags() {
+    if !available() {
+        return;
+    }
+    let mut items = stable(&["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.5.0"]);
+    items.push(("v0.1.0", false, true));
+    items.push(("v0.1.0-rc.1", true, true));
+    items.push(("nightly", false, false));
+    items.push(("v1.0", false, false));
+    items.push(("release-1.0.0", true, false));
+    let (code, tags, err) = retain(&releases(&items), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(tags, ["v1.0.0"]);
+}
+
+#[test]
+fn retain_refuses_malformed_json_and_a_bad_keep() {
+    if !available() {
+        return;
+    }
+    for json in ["not json", "{\"tagName\":\"v1.0.0\"}", "[{\"tagName\":\"v1.0.0\"}]", ""] {
+        let (code, tags, _) = retain(json, &[]);
+        assert_eq!(code, 2, "{json:?}");
+        assert!(tags.is_empty(), "{tags:?}");
+    }
+    for keep in ["0", "-3"] {
+        let (code, tags, _) = retain(&releases(&stable(&["v1.0.0"])), &["-Keep", keep]);
+        assert_eq!(code, 2, "Keep {keep}");
+        assert!(tags.is_empty(), "{tags:?}");
+    }
+}
