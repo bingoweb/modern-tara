@@ -62,6 +62,7 @@ modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--fil
                  [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
+modern-tara hook          # a Claude Code PostToolUse hook, see below
 modern-tara --version     # this tool, every underlying tool, and tools.toml mismatches
 ```
 
@@ -228,10 +229,91 @@ modern-tara: 3 findings (2 modern high, 1 needs-newer low) in 0.6s
 modern-tara: gate stopped (2 high-confidence modern findings)
 ```
 
+## Claude Code hook
+
+`modern-tara hook` is a Claude Code `PostToolUse` hook: after each edit it
+scans the edited file's changed lines and hands the high-confidence `modern`
+findings back as context. In `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "modern-tara hook", "timeout": 60}]}]
+  }
+}
+```
+
+It reads the hook's JSON from stdin and uses `tool_name`,
+`tool_input.file_path` (a relative path is the payload's `cwd`'s) and
+`hook_event_name`. It scans only when all of these hold, and otherwise
+ends quietly:
+
+- the tool is `Edit`, `Write` or `MultiEdit` (any other tool, and a payload
+  with `tool_input.notebook_path`, is left alone);
+- the file is a js, css or python file (every extension those stacks take,
+  `.vue`, `.svelte` and `.astro` included); Rust, Go and C# build the project
+  and are too slow for every edit, and PowerShell has no high-confidence
+  `modern` finding to report (`PSAvoidUsingWMICmdlet` is `low`,
+  `PSUseCompatibleSyntax` is `baseline`), so its scan would only cost time;
+- it is in a git work tree (the top level is found from the file's real
+  folder), and no link on its way leads it out of the work tree its path is
+  written in (the nearest folder above it, by name, that holds `.git`);
+- one `git status` on that path alone says it is neither ignored nor as
+  HEAD has it (a change only in the index counts). On Windows the path
+  matches in any letter case, so a file renamed on disk in letter case only
+  (`App.py` to `app.py`) is still the tracked `App.py`, the name its
+  findings get;
+- an untracked file is not where `scan` never lists one: a dependency
+  folder (`node_modules`, `.venv`, `venv`, `__pycache__`, ...) or build
+  output (`target` next to a `Cargo.toml`, `bin` or `obj` next to a .NET
+  project). A tracked file is scanned wherever it is, as `scan --gate` does.
+
+The scan is `scan --repo <top level> --files <file> --stacks <its stacks>`:
+the work tree against HEAD (an untracked file whole), the top level's
+`modern-tara.toml` waivers applied, the same read-only git calls, with two
+differences that keep an edit's scan short. git diffs that one path (a file
+new in the index is diffed with the whole work tree, so a `git mv` is still
+a rename), and an untracked file needs no diff at all. TypeScript is linted
+without type information: the type-aware typescript-eslint rules
+(`prefer-optional-chain`, `prefer-nullish-coalescing`, `prefer-includes`,
+`prefer-string-starts-ends-with`) run in `scan`, not in the hook. With at
+least one high-confidence `modern` finding on the changed lines, stdout gets
+one JSON object:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"modern-tara: 2 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:\nsrc/app.py:6 PTH118: `os.path.join()` should be replaced by `Path` with `/` operator\nsrc/app.py:7 PTH118: `os.path.join()` should be replaced by `Path` with `/` operator\nAlso on changed lines, not listed: 1 low-confidence finding(s)."}}
+```
+
+At most ten findings are listed, then `… and <k> more`. The last line counts
+the `low` findings (`baseline` ones included) and the `needs-newer` ones, and
+is left out when there are none. Without a high-confidence `modern` finding
+nothing is printed; `baseline` findings with `high` confidence are not
+mentioned.
+
+The exit code is always 0 and nothing is written to stderr. Input that is
+not a `PostToolUse` payload, an edit tool's payload without a path, a git or
+`modern-tara.toml` error, a stack that ends in `error`, the time budget
+running out and a panic all end without output and with one line in the
+hook log: `MODERN_TARA_HOOK_LOG`, else `modern-tara/hook.log` in the OS
+cache folder (`%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache`
+on Linux), moved to `<log>.1` (replacing the one before) when it grows past
+1 MiB. A stack that was `skipped` or left the file unscanned is logged too;
+what the other stack of a component file found is still printed. A run
+slower than 5 s is logged with its time and each stack's time. A quiet skip
+(another tool, another stack, outside git, ignored, unchanged) logs nothing.
+
+`MODERN_TARA_HOOK_TIMEOUT` is the budget of the whole run in seconds
+(default 45, at least 1); keep Claude Code's `timeout` above it. Each stack
+tool gets what is left of the budget plus 2 s as its timeout, so the budget
+always runs out first and the log names it. When the
+budget runs out the hook logs it and exits; the tools still running end with
+it (the Job Object on Windows; on Linux and macOS their process groups are
+killed), and the run's temp folder is left for a later run's sweep.
+
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.7.1", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.8.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -1129,10 +1211,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.7.1
+  - uses: bingoweb/modern-tara@v0.8.0
 ```
 
-`@v0.7.1` runs release v0.7.1. `@<sha>`, the full 40-character id of a
+`@v0.8.0` runs release v0.8.0. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -1240,7 +1322,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.7.1
+      - uses: bingoweb/modern-tara@v0.8.0
         with:
           allow-pull-request-target: true
 ```

@@ -637,7 +637,8 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
         if is_ts && tsconfig.is_none() {
             untyped += 1;
         }
-        if is_ts && let Some(t) = &tsconfig {
+        let type_aware = ctx.type_info && is_ts && tsconfig.is_some();
+        if type_aware && let Some(t) = &tsconfig {
             ts_dirs.insert(change::parent(t).to_string());
         }
         let classic_at = ctx.classic_scripts.iter().position(|g| g.matches(f));
@@ -664,7 +665,7 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
         };
         // es-x checks JS against the Node floor; components are browser code.
         let esx: Vec<&str> = if is_ts || component { Vec::new() } else { info.engines.as_deref().and_then(pins::node_min).map_or_default(esx_rules_for) };
-        entries.push(json!({"path": f, "kind": kind, "sourceType": source_type, "typeAware": is_ts && tsconfig.is_some(), "ts": is_ts, "esx": esx, "tsconfig": tsconfig}));
+        entries.push(json!({"path": f, "kind": kind, "sourceType": source_type, "typeAware": type_aware, "ts": is_ts, "esx": esx, "tsconfig": tsconfig}));
         pins_json.insert(
             f.clone(),
             json!({

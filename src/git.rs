@@ -65,8 +65,26 @@ pub struct Diff {
     pub renames: Vec<(String, String)>,
 }
 
+/// A work-tree file against HEAD and the exclude rules ([`Git::path_state`]).
+/// A name is the path as git names it (on Windows the index's letter case).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathState {
+    /// Tracked, and neither the index nor the work tree differs from HEAD (or no such file).
+    Unchanged,
+    /// Untracked, and an exclude rule matches it.
+    Ignored,
+    /// Untracked and not ignored: every line is new.
+    Untracked(String),
+    /// Tracked and changed in the index or the work tree; `added`: new in the
+    /// index (`git add`, or the new name of a `git mv`).
+    Changed { name: String, added: bool },
+}
+
 /// Options every diff gets, whatever the user's configuration says.
 const DIFF_FIXED: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "--ignore-submodules"];
+
+/// Whether a path names its file in any letter case: on Windows.
+const CASE_BLIND_PATHS: bool = cfg!(windows);
 
 impl Git {
     pub fn cmd(&self) -> Cmd {
@@ -140,8 +158,10 @@ impl Git {
 
     /// `git diff -U0` between `from` and `to` (`None` = work tree, `Some("")`
     /// = index); a second `--numstat -z` pass names the binary files and the
-    /// renames.
-    pub fn diff(&self, from: &str, to: Option<&str>) -> Result<Diff, String> {
+    /// renames. `only` limits both to that one path, taken literally (no
+    /// rename is found then: its other side is outside the path).
+    pub fn diff(&self, from: &str, to: Option<&str>, only: Option<&str>) -> Result<Diff, String> {
+        let spec = only.map(|p| format!(":(literal){p}"));
         let run = |mode: &[&str]| -> Result<Output, String> {
             let mut args: Vec<&str> = vec!["diff"];
             args.extend(mode);
@@ -152,6 +172,7 @@ impl Git {
                 None => args.push(from),
             }
             args.push("--");
+            args.extend(spec.as_deref());
             self.run(&args)
         };
         let patch = run(&["-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"])?;
@@ -174,6 +195,22 @@ impl Git {
     }
     pub fn ls_untracked(&self) -> Result<Vec<String>, String> {
         self.list(&["ls-files", "-z", "--others", "--exclude-standard"])
+    }
+
+    /// Where the work-tree file `path` (repo-relative) stands, from one
+    /// `git status` on that path alone (`--no-optional-locks`: the index is
+    /// never refreshed). The path is taken literally, so `app/[id]/page.ts`
+    /// is no glob. Not `check-ignore` for the ignored case: it refuses
+    /// `:(literal)`, and a glob that matches a tracked file (`app/d/page.ts`)
+    /// makes it call the ignored file not ignored. On Windows the letter case
+    /// is ignored too ([`CASE_BLIND_PATHS`]): after a rename on disk that
+    /// changed only the case (`App.py` to `app.py`), git still tracks the
+    /// file under the index's name, which the state then carries.
+    pub fn path_state(&self, path: &str) -> Result<PathState, String> {
+        let spec = format!(":({}){path}", if CASE_BLIND_PATHS { "literal,icase" } else { "literal" });
+        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames", "--ignore-submodules=all", "--", &spec];
+        let out = self.run(&args)?;
+        Ok(path_state_of(&out.stdout, path))
     }
 
     /// The `paths` that are blobs of at most `max` bytes under `prefix`
@@ -289,6 +326,24 @@ impl Git {
 /// file of a linked work tree or submodule): the top level git will find.
 fn trusted_top(dir: &Path) -> &Path {
     dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir)
+}
+
+/// The state `git status --porcelain=v1 -z` gives for `path` (`XY <name>`
+/// entries): `!!` ignored, `??` untracked, anything else a change in the
+/// index or the work tree (`A` first: new in the index). The entry named
+/// `path` exactly wins over one a case-blind pathspec also matched, and of
+/// those the last (after `git rm --cached x` git lists `D  x` before `?? x`,
+/// and the file on disk is the untracked one); no entry means the file is
+/// as HEAD has it.
+fn path_state_of(stdout: &[u8], path: &str) -> PathState {
+    let entries: Vec<(&[u8], String)> =
+        stdout.split(|b| *b == 0).filter_map(|e| Some((e.get(..2)?, String::from_utf8_lossy(e.get(3..).filter(|n| !n.is_empty())?).into_owned()))).collect();
+    let Some((xy, name)) = entries.iter().rfind(|(_, n)| n == path).or(entries.first()) else { return PathState::Unchanged };
+    match *xy {
+        b"!!" => PathState::Ignored,
+        b"??" => PathState::Untracked(name.clone()),
+        _ => PathState::Changed { name: name.clone(), added: xy[0] == b'A' },
+    }
 }
 
 /// One `cat-file --batch(-check)` header line.
@@ -711,6 +766,101 @@ mod tests {
         assert!(parse_batch(b"garbage\n", &wanted).unwrap_err().contains("unexpected header"));
         assert_eq!(batch_header("HEAD:x blob missing").unwrap(), Header::Absent, "a path named `x blob` is no object");
         assert_eq!(batch_header(&format!("{oid} tree 30")).unwrap(), Header::Object { kind: "tree", size: 30 });
+    }
+
+    /// An untracked file an exclude rule matches is ignored; a tracked one
+    /// never is, and a name with glob characters is matched as itself. A
+    /// change only in the index is a change; a tracked file as HEAD has it is unchanged.
+    #[test]
+    fn path_states_take_the_path_literally() {
+        let dir = std::env::temp_dir().join(format!("mt-git-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gen")).unwrap();
+        std::fs::create_dir_all(dir.join("app").join("[id]")).unwrap();
+        std::fs::create_dir_all(dir.join("app").join("d")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::write(dir.join(".gitignore"), "gen/\napp/[[]id]/*.ts\n").unwrap();
+        for f in ["gen/kept.py", "gen/new.py", "plain.py", "app/[id]/page.ts", "app/d/page.ts"] {
+            std::fs::write(dir.join(f), "x = 1\n").unwrap();
+        }
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", ".gitignore", "plain.py", "app/d/page.ts"]);
+        git(&["add", "-f", "gen/kept.py"]);
+        git(&["commit", "-q", "--no-verify", "-m", "one"]);
+        std::fs::write(dir.join("gen").join("kept.py"), "x = 2\n").unwrap();
+        std::fs::write(dir.join("staged.py"), "x = 1\n").unwrap();
+        git(&["add", "staged.py"]);
+        std::fs::write(dir.join("new.py"), "x = 1\n").unwrap();
+        let repo = Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
+        let paths = ["gen/new.py", "gen/kept.py", "plain.py", "app/[id]/page.ts", "app/d/page.ts", "staged.py", "new.py", "gone.py"];
+        let seen = paths.map(|p| repo.path_state(p).unwrap());
+        let changed = |name: &str, added| PathState::Changed { name: name.into(), added };
+        let (ignored, unchanged) = (PathState::Ignored, PathState::Unchanged);
+        let expected = [
+            ignored.clone(),
+            changed("gen/kept.py", false),
+            unchanged.clone(),
+            ignored,
+            unchanged.clone(),
+            changed("staged.py", true),
+            PathState::Untracked("new.py".into()),
+            unchanged,
+        ];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(seen, expected, "{paths:?}: `[id]` is no class");
+    }
+
+    /// A rename on disk that changes only the letter case (`Mod.py` to
+    /// `mod.py`), then an edit: on Windows git still tracks the file as
+    /// `Mod.py`, changed (an exact pathspec used to find nothing, so
+    /// "unchanged"); elsewhere `mod.py` is a new file next to a deleted one.
+    #[test]
+    fn a_rename_that_changes_only_the_letter_case_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("mt-git-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::write(dir.join("Mod.py"), "x = 1\n").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "Mod.py"]);
+        git(&["commit", "-q", "--no-verify", "-m", "one"]);
+        std::fs::rename(dir.join("Mod.py"), dir.join("mod.py")).unwrap();
+        std::fs::write(dir.join("mod.py"), "x = 2\n").unwrap();
+        let repo = Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
+        let seen = repo.path_state("mod.py").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let expected = if cfg!(windows) { PathState::Changed { name: "Mod.py".into(), added: false } } else { PathState::Untracked("mod.py".into()) };
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn status_entries_give_the_state_and_the_name() {
+        let state = |out: &[u8]| path_state_of(out, "src/a.py");
+        assert_eq!(state(b""), PathState::Unchanged);
+        assert_eq!(state(b"!! src/\0"), PathState::Ignored, "an ignored folder stands for its file");
+        assert_eq!(state(b"?? src/a.py\0"), PathState::Untracked("src/a.py".into()));
+        assert_eq!(state(b" M src/A.py\0"), PathState::Changed { name: "src/A.py".into(), added: false }, "the index's name");
+        assert_eq!(state(b"M  src/A.py\0?? src/a.py\0"), PathState::Untracked("src/a.py".into()), "the exact name wins");
+        assert_eq!(state(b"D  src/a.py\0?? src/a.py\0"), PathState::Untracked("src/a.py".into()), "after git rm --cached: the file on disk");
+        assert_eq!(state(b"AM src/a.py\0"), PathState::Changed { name: "src/a.py".into(), added: true });
+        assert_eq!(state(b" A src/a.py\0"), PathState::Changed { name: "src/a.py".into(), added: false }, "intent to add: diffed alone");
+        assert_eq!(state(b"M\0 M\0"), PathState::Unchanged, "entries without a name are skipped");
     }
 
     #[test]

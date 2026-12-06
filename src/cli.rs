@@ -7,6 +7,7 @@ pub const USAGE: &str = "usage: modern-tara scan [--repo <dir>] [--range <a>..<b
                         [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--quiet]
                         [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                         [--waivers <file> | --no-waivers]
+       modern-tara hook
        modern-tara --version
 
   --range a..b  changed lines of `git diff -U0 a b`, contents from revision b
@@ -32,7 +33,22 @@ pub const USAGE: &str = "usage: modern-tara scan [--repo <dir>] [--range <a>..<b
 exit: 0 no findings, 1 findings, 2 tool error (or a stack failed and nothing was found)
       with --gate: 1 only for high-confidence `modern` findings, 2 a stack failed, was skipped,
       left a touched file unscanned or had touched files --stacks left out (unless
-      --allow-skipped names it) and none was found";
+      --allow-skipped names it) and none was found
+
+hook: a Claude Code PostToolUse hook for Edit, Write and MultiEdit. Reads the hook's JSON on
+      stdin and scans the edited file's changed lines against HEAD (an untracked file whole),
+      with the repository's waivers, when the file is a js, css or python file in
+      a git work tree and not ignored; an untracked file must also lie outside dependency
+      folders (node_modules, .venv, ...) and build output (target, bin, obj of a Rust or
+      .NET project), as in scan. TypeScript is linted without type information.
+      High-confidence `modern` findings come out as one JSON object on stdout
+      (hookSpecificOutput.additionalContext); otherwise nothing is printed.
+      Always exits 0 and writes nothing to stderr: errors, a stack that fails and the time
+      budget running out go to the log instead.
+  MODERN_TARA_HOOK_TIMEOUT  the whole run's budget in seconds (default 45)
+  MODERN_TARA_HOOK_LOG      the log file (default modern-tara/hook.log in the OS cache folder:
+                            %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache on Linux);
+                            moved to <log>.1 when it grows past 1 MiB";
 
 #[derive(Debug, Default, Clone)]
 #[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
@@ -57,10 +73,17 @@ pub struct Opts {
     pub no_waivers: bool,
     /// `--allow-skipped`: stacks that may be skipped or leave files unscanned under `--gate`.
     pub allow_skipped: Vec<String>,
+    /// Set by `modern-tara hook`, never by a flag: what git said about the one
+    /// file in `files` (`--repo` is its top level). The scan then diffs that
+    /// path alone and lints TypeScript without type information.
+    pub hook: Option<crate::git::PathState>,
 }
 
+#[derive(Debug)]
 pub enum Command {
     Scan(Box<Opts>),
+    /// `hook`, with any arguments after it (ignored, and logged).
+    Hook(Vec<String>),
     Version,
     Help,
     /// No arguments: the usage on stderr, exit 2.
@@ -88,6 +111,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     match first.as_str() {
         "--version" | "-V" | "version" => return Ok(Command::Version),
         "--help" | "-h" | "help" => return Ok(Command::Help),
+        // Never an option error: the hook must exit 0 whatever its command line says.
+        "hook" => return Ok(Command::Hook(args[1..].to_vec())),
         "scan" => {}
         other => return Err(format!("unknown command: {other}")),
     }
@@ -155,6 +180,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn scan(args: &[&str]) -> Opts {
         let v: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -231,6 +257,15 @@ mod tests {
             assert!(err.starts_with("--stacks needs at least one stack (known: csharp,"), "{list:?}: {err}");
         }
         assert_eq!(scan(&["scan", "--stacks", " python ,"]).stacks, Some(vec!["python".into()]));
+    }
+
+    /// `hook` takes no options, and a stray argument is no usage error (exit 2 would block Claude Code).
+    #[test]
+    fn hook_takes_any_arguments_without_an_error() {
+        let parsed = |a: &[&str]| parse(&a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_matches!(parsed(&["hook"]), Ok(Command::Hook(extra)) if extra.is_empty());
+        assert_matches!(parsed(&["hook", "--gate", "x"]), Ok(Command::Hook(extra)) if extra == ["--gate", "x"]);
+        assert!(USAGE.contains("modern-tara hook") && USAGE.contains("MODERN_TARA_HOOK_TIMEOUT") && USAGE.contains("MODERN_TARA_HOOK_LOG"));
     }
 
     /// No arguments used to print the usage and exit 0.

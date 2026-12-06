@@ -103,6 +103,16 @@ pub fn contain_children() {
     groups::install();
 }
 
+/// Ends every tool still running, for a run that is about to exit while a
+/// scan thread still waits on them (the hook's time budget ran out). Unix:
+/// each live tool's process group is killed and no new tool starts. Windows:
+/// nothing to do here, the run's Job Object ([`contain_children`]) ends them
+/// when the process exits.
+pub fn stop_children() {
+    #[cfg(unix)]
+    groups::stop_all();
+}
+
 /// How long the tools get to end on a passed-on signal before they are killed.
 #[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(2);
@@ -164,6 +174,16 @@ mod groups {
                 std::process::exit(128 + signal);
             });
         });
+    }
+
+    /// Kills every live group now; nothing new starts after it.
+    pub fn stop_all() {
+        let now: Vec<u32> = {
+            let mut live = live();
+            live.stopping = true;
+            live.groups.iter().copied().collect()
+        };
+        send("KILL", &now);
     }
 
     fn send(signal: &str, groups: &[u32]) {

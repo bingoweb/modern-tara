@@ -1,6 +1,7 @@
 //! modern-tara: finds old constructs on the changed lines of a repository.
 //!
 //!   modern-tara scan --repo <dir> [--range a..b | --staged] [--files f...] [--all-lines]
+//!   modern-tara hook   (a Claude Code `PostToolUse` hook, see `hook.rs`)
 //!
 //! Detects each stack the change touches and its version pins, runs that
 //! stack's modernizer rules on a temp copy (never in the repository), keeps
@@ -12,6 +13,7 @@ mod change;
 mod cli;
 mod copy;
 mod git;
+mod hook;
 mod pins;
 mod proc;
 mod report;
@@ -20,7 +22,7 @@ mod toolset;
 mod waiver;
 
 use change::{Change, LineBreaks, Lines, Source};
-use git::Git;
+use git::{Git, PathState};
 use report::{Finding, StackReport};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,6 +50,8 @@ fn main() {
             print!("{}", versions());
             0
         }
+        // Always 0: a hook that exits 2 blocks Claude Code. `hook::run` also catches its own panics.
+        Ok(cli::Command::Hook(extra)) => hook::run(&extra),
         Ok(cli::Command::Scan(opts)) => match scan(&opts) {
             Ok(code) => code,
             Err(e) => {
@@ -89,6 +93,58 @@ fn git_exe() -> Option<PathBuf> {
 
 fn scan(o: &cli::Opts) -> Result<i32, String> {
     let started = Instant::now();
+    let scanned = run_scan(o)?;
+    let extras = scanned.extras();
+    let doc = report::document(VERSION, &scanned.repo, &scanned.describe, &scanned.reports, &scanned.findings, &extras);
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    if let Some(path) = &o.json_out {
+        std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{text}");
+        let _ = out.flush();
+    }
+    let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let code = report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate);
+    if !o.quiet {
+        eprint!("{}", report::summary(&scanned.reports, &scanned.findings, &extras, total_ms, o.gate.then_some(code)));
+    }
+    Ok(code)
+}
+
+/// One scan's outcome before anything is printed: the per-stack reports, the
+/// findings on changed lines that no waiver covers, and what the report adds
+/// next to them.
+struct Scanned {
+    /// The top level (or folder), with `/`.
+    repo: String,
+    /// The report's `change` object.
+    describe: serde_json::Value,
+    reports: Vec<StackReport>,
+    findings: Vec<Finding>,
+    waived: Vec<serde_json::Value>,
+    waivers: serde_json::Value,
+    warnings: Vec<String>,
+    no_stack: report::NoStack,
+    excluded: report::NoStack,
+    left_out: report::NoStack,
+}
+
+impl Scanned {
+    fn extras(&self) -> report::Extras<'_> {
+        report::Extras {
+            waived: &self.waived,
+            waivers: &self.waivers,
+            warnings: &self.warnings,
+            no_stack: &self.no_stack,
+            excluded: &self.excluded,
+            left_out: &self.left_out,
+        }
+    }
+}
+
+/// The scan `o` asks for: `scan` prints it, `hook` reads its findings.
+fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     // The long, real-case form, as git prints the top level: `--repo` under an
     // 8.3 TEMP (`RUNNER~1`) or in another case must still give the subfolder.
     let dir = copy::real_path(&std::path::absolute(&o.repo).map_err(|e| format!("{}: {e}", o.repo.display()))?);
@@ -102,8 +158,15 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     // Before any stack copies a file: what the copy cannot hold is never written.
     change.unholdable = change.unholdable(temp.folds_case())?;
     let change = change;
-    let ctx =
-        stacks::Ctx { change: &change, temp: &temp, home: home(), tools: stacks::Tools::find(), timeout: o.timeout, classic_scripts: &config.classic_scripts };
+    let ctx = stacks::Ctx {
+        change: &change,
+        temp: &temp,
+        home: home(),
+        tools: stacks::Tools::find(),
+        timeout: o.timeout,
+        classic_scripts: &config.classic_scripts,
+        type_info: o.hook.is_none(),
+    };
 
     let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| l.iter().any(|x| x == s))).collect();
     let excluded = excluded(&change, &selected);
@@ -149,30 +212,18 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     warnings.extend(reports.iter().flat_map(|r| r.warnings.iter().cloned()));
     warnings.extend(waivers.warnings(today, o.all_lines));
 
-    let repo = change.root.to_string_lossy().replace('\\', "/");
-    let extras = report::Extras {
-        waived: &waived,
-        waivers: &waivers.to_json(today),
-        warnings: &warnings,
-        no_stack: &no_stack,
-        excluded: &excluded,
-        left_out: &left_out,
-    };
-    let doc = report::document(VERSION, &repo, &change.describe, &reports, &findings, &extras);
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    if let Some(path) = &o.json_out {
-        std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
-    } else {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{text}");
-        let _ = out.flush();
-    }
-    let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let code = report::exit_code(&findings, &reports, &left_out, o.gate);
-    if !o.quiet {
-        eprint!("{}", report::summary(&reports, &findings, &extras, total_ms, o.gate.then_some(code)));
-    }
-    Ok(code)
+    Ok(Scanned {
+        repo: change.root.to_string_lossy().replace('\\', "/"),
+        waivers: waivers.to_json(today),
+        describe: change.describe,
+        reports,
+        findings,
+        waived,
+        warnings,
+        no_stack,
+        excluded,
+        left_out,
+    })
 }
 
 /// Touched files no stack could copy are unscanned everywhere: a name or a
@@ -279,9 +330,11 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
 /// Turns the options into the files and lines to scan, and their source.
 fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
     let git = git_exe();
-    let top = match &git {
-        Some(exe) => Git::toplevel(exe, dir, o.git_safe)?,
-        None => None,
+    let top = match (&git, &o.hook) {
+        // `hook` asked git for the top level a moment ago: `--repo` is it.
+        (Some(_), Some(_)) => Some(dir.to_path_buf()),
+        (Some(exe), None) => Git::toplevel(exe, dir, o.git_safe)?,
+        (None, _) => None,
     };
     let Some(top) = top else {
         if !o.all_lines {
@@ -337,26 +390,7 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         };
         list.into_iter().map(|f| (f, Lines::All)).collect()
     } else {
-        let diff = g.diff(&base, target.as_deref())?;
-        let mut map: BTreeMap<String, Lines> = diff.lines.into_iter().map(|(f, r)| (f, Lines::Ranges(r))).collect();
-        // No line to name, so the whole file: a stack's file git compared as
-        // binary (UTF-16, NUL bytes, `-diff`), and a file that moved into a stack.
-        for f in diff.binary.into_iter().filter(|f| !stacks::stacks_of(f).is_empty()) {
-            map.insert(f, Lines::All);
-        }
-        for (old, new) in diff.renames {
-            // `a.js` to `a.vue` moves into css too.
-            let from = stacks::stacks_of(&old);
-            if stacks::stacks_of(&new).iter().any(|to| !from.contains(to)) {
-                map.insert(new, Lines::All);
-            }
-        }
-        if mode == "worktree" {
-            // The same filters as the listing: no dependency folder, no untracked build output.
-            for u in g.ls_untracked()?.into_iter().filter(|u| !change::in_skip_dir(u) && !change::is_build_output(&top, u)) {
-                map.entry(u).or_insert(Lines::All);
-            }
-        }
+        let mut map = changed_lines(o, &g, (&base, target.as_deref()), mode == "worktree")?;
         if let Some(w) = &wanted {
             map.retain(|f, _| w.contains(f));
         }
@@ -383,6 +417,44 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
     );
     change.files = files;
     Ok(change)
+}
+
+/// The changed lines from `base` to `target` (`None`: the work tree, which
+/// adds its untracked files whole). `hook` knows its file's state: an
+/// untracked file needs no diff, a file changed in place a diff of its path
+/// alone; a file new in the index may be a rename's new side, which only the
+/// whole diff pairs with its old one.
+fn changed_lines(o: &cli::Opts, g: &Git, (base, target): (&str, Option<&str>), worktree: bool) -> Result<BTreeMap<String, Lines>, String> {
+    let diff = match &o.hook {
+        Some(PathState::Untracked(_)) => git::Diff::default(),
+        Some(PathState::Changed { name, added: false }) => g.diff(base, target, Some(name))?,
+        _ => g.diff(base, target, None)?,
+    };
+    let mut map: BTreeMap<String, Lines> = diff.lines.into_iter().map(|(f, r)| (f, Lines::Ranges(r))).collect();
+    // No line to name, so the whole file: a stack's file git compared as
+    // binary (UTF-16, NUL bytes, `-diff`), and a file that moved into a stack.
+    for f in diff.binary.into_iter().filter(|f| !stacks::stacks_of(f).is_empty()) {
+        map.insert(f, Lines::All);
+    }
+    for (old, new) in diff.renames {
+        // `a.js` to `a.vue` moves into css too.
+        let from = stacks::stacks_of(&old);
+        if stacks::stacks_of(&new).iter().any(|to| !from.contains(to)) {
+            map.insert(new, Lines::All);
+        }
+    }
+    if worktree {
+        let untracked = match &o.hook {
+            Some(PathState::Untracked(name)) => vec![name.clone()],
+            Some(_) => Vec::new(),
+            None => g.ls_untracked()?,
+        };
+        // The same filters as the listing: no dependency folder, no untracked build output.
+        for u in untracked.into_iter().filter(|u| !change::in_skip_dir(u) && !change::is_build_output(&g.repo, u)) {
+            map.entry(u).or_insert(Lines::All);
+        }
+    }
+    Ok(map)
 }
 
 /// `describe` plus `"unmatched": [..]` (only when some `--files` glob matched nothing).
@@ -763,7 +835,15 @@ mod tests {
     fn an_unknown_stack_is_an_error_not_an_empty_pass() {
         let change = Change::new(PathBuf::new(), Source::Dir, BTreeMap::new(), json!({}));
         let temp = copy::TempRoot::create().unwrap();
-        let ctx = stacks::Ctx { change: &change, temp: &temp, home: PathBuf::new(), tools: stacks::Tools::default(), timeout: None, classic_scripts: &[] };
+        let ctx = stacks::Ctx {
+            change: &change,
+            temp: &temp,
+            home: PathBuf::new(),
+            tools: stacks::Tools::default(),
+            timeout: None,
+            classic_scripts: &[],
+            type_info: true,
+        };
         let r = run_stack(&ctx, "cobol", &pats(&["a.cbl"]));
         assert_eq!(r.status, report::Status::Error);
         assert_eq!(r.messages, vec!["internal error: no stack named cobol"]);

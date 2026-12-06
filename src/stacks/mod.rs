@@ -137,6 +137,10 @@ pub struct Ctx<'a> {
     pub timeout: Option<Duration>,
     /// `[js] classic-scripts` of the scanned source's `modern-tara.toml`.
     pub classic_scripts: &'a [crate::change::Glob],
+    /// Whether TypeScript under a tsconfig is linted with type information
+    /// (its project copied and loaded); `hook` turns it off, which leaves out
+    /// the type-aware typescript-eslint rules.
+    pub type_info: bool,
 }
 
 impl Ctx<'_> {

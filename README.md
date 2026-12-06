@@ -46,6 +46,22 @@ reason = "ES modül dizisi bitene kadar CommonJS"
 expires = "2027-03-01"
 ```
 
+## Claude Code kancası
+
+Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS ya da Python dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# taraması projeyi derlediği için, PowerShell taraması da kesin `modern` bulgu vermediği için (WMI kuralı düşük güvenli, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (yapılandırma dosyalarını bulmak için deponun dosya listesi yine okunur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
+
+`~/.claude/settings.json` içinde:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "modern-tara hook", "timeout": 60}]}]
+  }
+}
+```
+
+Kanca her durumda 0 ile çıkar ve stderr'e bir şey yazmaz. Girdi okunamazsa, git ya da bir dilin aracı hata verirse ya da süre dolarsa sessiz kalır ve nedenini `%LOCALAPPDATA%\modern-tara\hook.log` dosyasına yazar (Linux'ta `$XDG_CACHE_HOME/modern-tara/hook.log`, `XDG_CACHE_HOME` tanımlı değilse `~/.cache/modern-tara/hook.log`; dosya 1 MB'ı geçince `hook.log.1` adıyla kenara alınır, yeri `MODERN_TARA_HOOK_LOG` ile değişir). Bir çalışma en çok 45 saniye sürer; bu süre `MODERN_TARA_HOOK_TIMEOUT` ile saniye olarak değiştirilir, Claude Code'daki `timeout` ondan büyük kalmalı. 5 saniyeden uzun süren her çalışma, kendi süresi ve dillerin süreleriyle günlüğe yazılır. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#claude-code-hook).
+
 ## Kurulum
 
 [Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın, sonra sabitlenmiş yardımcı araçları kurun:
@@ -60,7 +76,7 @@ Araç sürümleri `tools.toml` içinde tek yerde durur. git 2.30 ya da daha yeni
 ## GitHub Actions
 
 ```yaml
-- uses: bingoweb/modern-tara@v0.7.1
+- uses: bingoweb/modern-tara@v0.8.0
 ```
 
 Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket için ve GitHub'ın kendi çalıştırıcısında üretildiğini (attestation) ve SHA256'sını doğrular. Yalnız değişikliğin dokunduğu dillerin araçlarını kurar, olaya göre seçtiği aralığı `--gate` ile tarar ve özeti iş akışı sayfasına yazar. Varsayılan dala yapılan push `before..sha` ile, zorla yapılan (force) push ortak atadan bu yana taranır; başka bir dala ya da etikete yapılan push, o dalın varsayılan dala eklediği her şeyle taranır. Eylem bir sürüm etiketinin commit'ine de sabitlenebilir (`@<commit>`): sürüm o commit'in `Cargo.toml`'undan okunur ve zip'in tam o commit'ten üretildiği de denetlenir. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#github-action).
