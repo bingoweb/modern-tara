@@ -475,6 +475,12 @@ fn rust_without_ast_grep_fails_closed() {
     for tool in [&cargo, &rustc] {
         fs::copy(tool, bin.join(tool.file_name().unwrap())).unwrap();
     }
+    // `cargo clippy` runs the `cargo-clippy` subcommand found on PATH; rustup
+    // puts the toolchain folder on PATH only on Windows, so copy it too.
+    let clippy = cargo.with_file_name(format!("cargo-clippy{}", std::env::consts::EXE_SUFFIX));
+    if clippy.is_file() {
+        fs::copy(&clippy, bin.join(clippy.file_name().unwrap())).unwrap();
+    }
     let real_home = std::env::var_os("RUSTUP_HOME").map_or_else(|| std::env::home_dir().unwrap_or_default().join(".rustup"), PathBuf::from);
     let git_dir = Command::new(if cfg!(windows) { "where" } else { "which" })
         .arg("git")
