@@ -68,42 +68,77 @@ runs:
           # $RUNNER_TEMP/git-credentials-<id>.config, which .git/config includes. A plain [http] extraheader counts too.
           $header = '^http\.(.+\.)?extraheader$'
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $notRun = "so the check for a credential the build could read did not run; run 'git config --list --show-origin' in an earlier step to see why (for dubious ownership, add safe.directory)"
           # git exits 1 when nothing matches; more is an error, never "no credential".
-          function Assert-GitRead([string]$What) {
-            if ($LASTEXITCODE -gt 1) { throw "modern-tara: git $What exited $LASTEXITCODE, so the check for a credential the build could read did not run" }
+          function Assert-GitRead([string[]]$GitArgs) {
+            if ($LASTEXITCODE -gt 1) { throw "modern-tara: git $($GitArgs -join ' ') exited $LASTEXITCODE, $notRun" }
           }
           # Where git finds an http extraheader in the config $Where names ("file:<path>", "command line:"); never its value.
           # -z: a path or a key may hold spaces; each entry is "origin`0key`nvalue`0".
           function Get-HeaderOrigin([string[]]$Where = @()) {
             $parts = (@(git config @Where -z --show-origin --get-regexp $header 2>$null) -join "`n") -split "`0"
-            Assert-GitRead "config $($Where -join ' ') --get-regexp"
+            Assert-GitRead (@('config') + $Where + '--get-regexp')
             for ($i = 0; $i + 1 -lt $parts.Count; $i += 2) { $parts[$i] }
           }
-          $origins = @(Get-HeaderOrigin)
-          # The build reads an included file whether or not git's condition holds here (an 8.3 path such as
-          # RUNNER~1 never matches git's long one, a container's path never matches the host's): read every one.
-          $files = @()
-          $gitDir = git rev-parse --path-format=absolute --git-common-dir 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            # No checkout here holds no git config; one git cannot open (dubious ownership) may still hold a token.
-            if (Test-Path -LiteralPath .git) { throw "modern-tara: git rev-parse exited $LASTEXITCODE in $PWD, so the check for a credential the build could read did not run" }
-          } else {
-            $named = (@(git config --local -z --type=path --get-regexp '^include(if\..*)?\.path$' 2>$null) -join "`n") -split "`0"
-            Assert-GitRead 'config --local --get-regexp include'
+          # The files $Config names in include.path and includeIf.*.path. The build reads them whether or not git's
+          # condition holds here (an 8.3 path such as RUNNER~1 never matches git's long one, a container's path never
+          # matches the host's), so every one is read. Includes inside them are followed as git follows them.
+          function Get-Include([string]$Config) {
+            $named = (@(git config --file $Config -z --type=path --get-regexp '^include(if\..*)?\.path$' 2>$null) -join "`n") -split "`0"
+            Assert-GitRead 'config', '--file', $Config, '--get-regexp', 'include'
             foreach ($entry in $named) {
               $file = ($entry -split "`n", 2)[1]
               if (-not $file) { continue }
               # A relative include is relative to the folder of the config that names it.
-              if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $gitDir $file }
+              if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path (Split-Path -Parent $Config) $file }
               if (Test-Path -LiteralPath $file -PathType Leaf) {
-                $files += $file
+                $file
               } else {
                 # v6 and later also name the container's path, which a job on the host does not have.
-                Write-Output "::debug::modern-tara: $file, included by the checkout's git config, is not there: nothing to read"
+                [Console]::Out.WriteLine("::debug::modern-tara: $file, included by $Config, is not there: nothing to read")
               }
             }
           }
-          # Another checkout in this job (path: tools) leaves its token there too, under this name.
+          $origins = @(Get-HeaderOrigin)
+          $configs = @()
+          $gitDir = git rev-parse --path-format=absolute --git-common-dir 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            # No checkout here holds no git config; one git cannot open (dubious ownership) may still hold a token.
+            if (Test-Path -LiteralPath .git) { throw "modern-tara: git rev-parse exited $LASTEXITCODE in $PWD, $notRun" }
+          } else {
+            $configs += Join-Path $gitDir 'config'
+          }
+          # Other checkouts of the job (path: tools) made before v6 keep the token in their own .git/config:
+          # every .git up to two folders below the workspace, without following links.
+          if ($env:GITHUB_WORKSPACE -and (Test-Path -LiteralPath $env:GITHUB_WORKSPACE -PathType Container)) {
+            $level = @(Get-Item -LiteralPath $env:GITHUB_WORKSPACE -Force)
+            foreach ($depth in 0..2) {
+              foreach ($dir in $level) {
+                $dotGit = Join-Path $dir.FullName '.git'
+                $repoDir = $null
+                if (Test-Path -LiteralPath $dotGit -PathType Container) {
+                  $repoDir = $dotGit
+                } elseif (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+                  # A worktree or submodule: "gitdir: <path>", relative to the folder that holds the file.
+                  $line = @(Get-Content -LiteralPath $dotGit -TotalCount 1)[0]
+                  if ($line -match '^gitdir:\s*(.+?)\s*$') { $repoDir = [IO.Path]::GetFullPath($Matches[1], $dir.FullName) }
+                }
+                if (-not $repoDir) { continue }
+                # A worktree's config is in the main repository's folder, which commondir names.
+                $common = Join-Path $repoDir 'commondir'
+                if (Test-Path -LiteralPath $common -PathType Leaf) { $repoDir = [IO.Path]::GetFullPath((Get-Content -LiteralPath $common -TotalCount 1).Trim(), $repoDir) }
+                $config = Join-Path $repoDir 'config'
+                if (Test-Path -LiteralPath $config -PathType Leaf) { $configs += $config }
+              }
+              if ($depth -lt 2) {
+                # A folder that cannot be listed cannot be read by the build either.
+                $level = @($level | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -Force -ErrorAction SilentlyContinue } |
+                    Where-Object { $_.Name -ne '.git' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+              }
+            }
+          }
+          $files = @($configs | ForEach-Object { $_; Get-Include $_ })
+          # Another checkout of the job made with v6 and later leaves its token there, under this name.
           if ($env:RUNNER_TEMP -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
             $files += @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'git-credentials-*.config' -File -Force | ForEach-Object FullName)
           }

@@ -887,86 +887,6 @@ fn isolated_git_config(work: &Work) -> String {
     empty.display().to_string()
 }
 
-#[test]
-fn pull_request_target_opt_in_refuses_a_credential_the_build_could_read() {
-    if !available() {
-        return;
-    }
-    let work = Work::new();
-    let config = isolated_git_config(&work);
-    let base = [("GITHUB_EVENT_NAME", "pull_request_target"), ("MT_ALLOW_PRT", "true"), ("GIT_CONFIG_GLOBAL", config.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
-
-    let clean = work.path("clean");
-    init(&clean);
-    commit(&clean, "a");
-    let run = run_step(&work, CHECK, &clean, &base);
-    assert_eq!(run.code, 0, "{}", run.out);
-    assert!(run.out.contains("allow-pull-request-target"), "{}", run.out);
-
-    // actions/checkout before v6: the token in .git/config.
-    let old = work.path("old");
-    init(&old);
-    commit(&old, "a");
-    git(&old, &["config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0"]);
-    let run = run_step(&work, CHECK, &old, &base);
-    assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
-    assert!(!run.out.contains("eC1hY2Nlc3MtdG9rZW46c2VjcmV0"), "the credential must not be printed: {}", run.out);
-
-    // actions/checkout v6: a separate file, included for this repository only.
-    let new = work.path("new");
-    init(&new);
-    commit(&new, "a");
-    let creds = work.path("git-credentials.config");
-    fs::write(&creds, "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0\n").unwrap();
-    let gitdir = new.join(".git").display().to_string().replace('\\', "/");
-    git(&new, &["config", &format!("includeIf.gitdir:{gitdir}.path"), &creds.display().to_string().replace('\\', "/")]);
-    let run = run_step(&work, CHECK, &new, &base);
-    assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
-
-    // The build reads an included file whether or not git's condition holds
-    // here: an 8.3 path (`RUNNER~1`) against git's long one, a container's path.
-    let elsewhere = work.path("elsewhere");
-    init(&elsewhere);
-    commit(&elsewhere, "a");
-    git(&elsewhere, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", &creds.display().to_string().replace('\\', "/")]);
-    let run = run_step(&work, CHECK, &elsewhere, &base);
-    assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
-    assert!(!run.out.contains("eC1hY2Nlc3MtdG9rZW46c2VjcmV0"), "the credential must not be printed: {}", run.out);
-
-    // A relative include is read from the folder of the config that names it.
-    let relative = work.path("relative");
-    init(&relative);
-    commit(&relative, "a");
-    fs::copy(&creds, relative.join(".git").join("creds.config")).unwrap();
-    git(&relative, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", "creds.config"]);
-    let run = run_step(&work, CHECK, &relative, &base);
-    assert_eq!(run.code, 2, "{}", run.out);
-
-    // An include whose file is gone, or that holds no credential, is no credential.
-    let gone = work.path("gone");
-    init(&gone);
-    commit(&gone, "a");
-    let plain = work.path("plain.config");
-    fs::write(&plain, "[core]\n\tautocrlf = false\n").unwrap();
-    git(&gone, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", &work.path("missing.config").display().to_string().replace('\\', "/")]);
-    git(&gone, &["config", "--add", "includeIf.gitdir:/no/such/checkout/.git.path", &plain.display().to_string().replace('\\', "/")]);
-    let run = run_step(&work, CHECK, &gone, &base);
-    assert_eq!(run.code, 0, "{}", run.out);
-    assert!(run.out.contains("::debug::") && run.out.contains("missing.config"), "a skipped include is logged: {}", run.out);
-
-    // A token in the environment reaches the build as well.
-    for name in ["GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
-        let mut env = base.to_vec();
-        env.push((name, "x"));
-        let run = run_step(&work, CHECK, &clean, &env);
-        assert_eq!(run.code, 2, "{name}: {}", run.out);
-        assert!(run.out.contains(name), "{name}: {}", run.out);
-    }
-}
-
 const TOKEN: &str = "eC1hY2Nlc3MtdG9rZW46c2VjcmV0";
 
 /// A git config file `[http] extraheader` (any URL or none) in which holds the token.
@@ -979,6 +899,95 @@ fn slashed(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// A repository with one commit at `name` in `work`.
+fn checkout(work: &Work, name: &str) -> PathBuf {
+    let repo = work.path(name);
+    init(&repo);
+    commit(&repo, "a");
+    repo
+}
+
+/// The runner check of an opted-in `pull_request_target` job whose
+/// workspace is `repo`, the machine's git config (`config`) kept out, `extra` added.
+fn opted_in_check(work: &Work, config: &str, repo: &Path, extra: &[(&str, &str)]) -> Run {
+    let workspace = repo.display().to_string();
+    let mut env = vec![
+        ("GITHUB_EVENT_NAME", "pull_request_target"),
+        ("MT_ALLOW_PRT", "true"),
+        ("GIT_CONFIG_GLOBAL", config),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GITHUB_WORKSPACE", workspace.as_str()),
+    ];
+    env.extend_from_slice(extra);
+    run_step(work, CHECK, repo, &env)
+}
+
+/// [`opted_in_check`] that must stop (exit 2) and name `names`, never the token.
+fn refused(work: &Work, config: &str, repo: &Path, extra: &[(&str, &str)], names: &str) -> Run {
+    let run = opted_in_check(work, config, repo, extra);
+    assert_eq!(run.code, 2, "{names}: {}", run.out);
+    assert!(run.out.contains(names), "{names} is named: {}", run.out);
+    assert!(!run.out.contains(TOKEN), "the credential must not be printed: {}", run.out);
+    run
+}
+
+#[test]
+fn pull_request_target_opt_in_refuses_a_credential_the_build_could_read() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let config = isolated_git_config(&work);
+
+    let clean = checkout(&work, "clean");
+    let run = opted_in_check(&work, &config, &clean, &[]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains("allow-pull-request-target"), "{}", run.out);
+
+    // actions/checkout before v6: the token in .git/config.
+    let old = checkout(&work, "old");
+    git(&old, &["config", "http.https://github.com/.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    let run = refused(&work, &config, &old, &[], "config");
+    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
+
+    // actions/checkout v6 and later: a separate file, included for this repository only.
+    let new = checkout(&work, "new");
+    let creds = work.path("git-credentials.config");
+    credential_config(&creds, Some("https://github.com/"));
+    git(&new, &["config", &format!("includeIf.gitdir:{}.path", slashed(&new.join(".git"))), &slashed(&creds)]);
+    refused(&work, &config, &new, &[], "git-credentials.config");
+
+    // The build reads an included file whether or not git's condition holds
+    // here: an 8.3 path (`RUNNER~1`) against git's long one, a container's path.
+    let elsewhere = checkout(&work, "elsewhere");
+    git(&elsewhere, &["config", ELSEWHERE, &slashed(&creds)]);
+    refused(&work, &config, &elsewhere, &[], "git-credentials.config");
+
+    // A relative include is read from the folder of the config that names it.
+    let relative = checkout(&work, "relative");
+    fs::copy(&creds, relative.join(".git").join("creds.config")).unwrap();
+    git(&relative, &["config", ELSEWHERE, "creds.config"]);
+    refused(&work, &config, &relative, &[], "creds.config");
+
+    // An include whose file is gone, or that holds no credential, is no credential.
+    let gone = checkout(&work, "gone");
+    let plain = work.path("plain.config");
+    fs::write(&plain, "[core]\n\tautocrlf = false\n").unwrap();
+    git(&gone, &["config", ELSEWHERE, &slashed(&work.path("missing.config"))]);
+    git(&gone, &["config", "--add", ELSEWHERE, &slashed(&plain)]);
+    let run = opted_in_check(&work, &config, &gone, &[]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains("::debug::") && run.out.contains("missing.config"), "a skipped include is logged: {}", run.out);
+
+    // A token in the environment reaches the build as well.
+    for name in ["GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+        refused(&work, &config, &clean, &[(name, "x")], name);
+    }
+}
+
+/// An include condition that never holds here.
+const ELSEWHERE: &str = "includeIf.gitdir:/no/such/checkout/.git.path";
+
 /// Every place a token could sit is read, whatever git's include conditions
 /// say here, and the refusal names the file, never what it holds.
 #[test]
@@ -988,77 +997,91 @@ fn pull_request_target_opt_in_reads_every_file_a_token_could_be_in() {
     }
     let work = Work::new();
     let config = isolated_git_config(&work);
-    let base = [("GITHUB_EVENT_NAME", "pull_request_target"), ("MT_ALLOW_PRT", "true"), ("GIT_CONFIG_GLOBAL", config.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
-    let elsewhere = "includeIf.gitdir:/no/such/checkout/.git.path";
-    let refused = |repo: &Path, env: &[(&str, &str)], names: &str| {
-        let run = run_step(&work, CHECK, repo, env);
-        assert_eq!(run.code, 2, "{names}: {}", run.out);
-        assert!(run.out.contains(names), "the file is named: {}", run.out);
-        assert!(!run.out.contains(TOKEN), "the credential must not be printed: {}", run.out);
-        run
-    };
-    let checkout = |name: &str| {
-        let repo = work.path(name);
-        init(&repo);
-        commit(&repo, "a");
-        repo
-    };
 
-    // A plain `[http] extraheader`, for every URL.
-    let plain = checkout("plain");
+    // A plain `[http] extraheader`, for every URL; the message names the file
+    // once, in full (`.git`, the separator, `config`), however git named it.
+    let plain = checkout(&work, "plain");
     git(&plain, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    refused(&plain, &base, "config");
+    let full = plain.join(".git").join("config").display().to_string();
+    refused(&work, &config, &plain, &[], &format!("an http extraheader in {full} (for actions/checkout"));
 
     // `~` in an include is the step's HOME.
     let home = work.path("home");
     fs::create_dir_all(&home).unwrap();
     credential_config(&home.join("home-creds.config"), Some("https://github.com/"));
-    let tilde = checkout("tilde");
-    git(&tilde, &["config", elsewhere, "~/home-creds.config"]);
+    let tilde = checkout(&work, "tilde");
+    git(&tilde, &["config", ELSEWHERE, "~/home-creds.config"]);
     let home_text = home.display().to_string();
-    let mut env = base.to_vec();
-    env.push(("HOME", home_text.as_str()));
-    refused(&tilde, &env, "home-creds.config");
+    refused(&work, &config, &tilde, &[("HOME", home_text.as_str())], "home-creds.config");
 
     // An include inside an included file.
     let inner = work.path("inner.config");
     credential_config(&inner, Some("https://github.com/"));
     let outer = work.path("outer.config");
     fs::write(&outer, format!("[include]\n\tpath = {}\n", slashed(&inner))).unwrap();
-    let nested = checkout("nested");
-    git(&nested, &["config", elsewhere, &slashed(&outer)]);
-    refused(&nested, &base, "inner.config");
+    let nested = checkout(&work, "nested");
+    git(&nested, &["config", ELSEWHERE, &slashed(&outer)]);
+    refused(&work, &config, &nested, &[], "inner.config");
 
     // A missing file first does not stop the search.
     let second = work.path("second.config");
     credential_config(&second, None);
-    let after = checkout("after");
-    git(&after, &["config", elsewhere, &slashed(&work.path("missing.config"))]);
-    git(&after, &["config", "--add", elsewhere, &slashed(&second)]);
-    refused(&after, &base, "second.config");
+    let after = checkout(&work, "after");
+    git(&after, &["config", ELSEWHERE, &slashed(&work.path("missing.config"))]);
+    git(&after, &["config", "--add", ELSEWHERE, &slashed(&second)]);
+    refused(&work, &config, &after, &[], "second.config");
 
-    // A file git cannot read is no proof of "no credential".
+    // A file git cannot read is no proof of "no credential". (A checkout git
+    // refuses to open for dubious ownership stops the same way, but a test
+    // cannot give a folder another owner without admin rights.)
     let broken = work.path("broken.config");
     fs::write(&broken, "garbage[[\n").unwrap();
-    let unread = checkout("unread");
-    git(&unread, &["config", elsewhere, &slashed(&broken)]);
-    let run = run_step(&work, CHECK, &unread, &base);
+    let unread = checkout(&work, "unread");
+    git(&unread, &["config", ELSEWHERE, &slashed(&broken)]);
+    let run = opted_in_check(&work, &config, &unread, &[]);
     assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("did not run"), "{}", run.out);
+    assert!(run.out.contains("did not run") && run.out.contains("git config --list --show-origin"), "{}", run.out);
+    assert!(!run.out.contains("config  --"), "{}", run.out);
 
     // git config from the environment reaches every git the build runs.
-    let clean = checkout("clean");
-    let mut env = base.to_vec();
+    let clean = checkout(&work, "clean");
     let value = format!("AUTHORIZATION: basic {TOKEN}");
-    env.extend([("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader"), ("GIT_CONFIG_VALUE_0", value.as_str())]);
-    refused(&clean, &env, "GIT_CONFIG_");
-
-    // Another checkout of this job (`path: tools`) keeps its token in RUNNER_TEMP,
-    // under the name actions/checkout gives it, though this checkout holds none.
-    let run = run_step(&work, CHECK, &clean, &base);
+    refused(
+        &work,
+        &config,
+        &clean,
+        &[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader"), ("GIT_CONFIG_VALUE_0", value.as_str())],
+        "GIT_CONFIG_",
+    );
+    let run = opted_in_check(&work, &config, &clean, &[]);
     assert_eq!(run.code, 0, "{}", run.out);
+
+    // Another checkout of the job (`path: tools`), though this one holds no
+    // token. Before v6 it keeps the token in its own .git/config (here two
+    // folders down, with a plain and a URL extraheader) ...
+    let tools = clean.join("deps").join("tools");
+    init(&tools);
+    git(&tools, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    git(&tools, &["config", "http.https://github.com/.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    refused(&work, &config, &clean, &[], &tools.join(".git").join("config").display().to_string());
+    // ... and in a file its .git/config includes, whatever the condition.
+    let tools_creds = work.path("tools-creds.config");
+    credential_config(&tools_creds, None);
+    git(&tools, &["config", "--unset-all", "http.extraheader"]);
+    git(&tools, &["config", "--unset-all", "http.https://github.com/.extraheader"]);
+    git(&tools, &["config", ELSEWHERE, &slashed(&tools_creds)]);
+    refused(&work, &config, &clean, &[], "tools-creds.config");
+    fs::remove_dir_all(clean.join("deps")).unwrap();
+    // A `.git` file (a worktree, a submodule) points to the folder whose config counts.
+    let shared = checkout(&work, "shared");
+    git(&shared, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    git(&shared, &["worktree", "add", "-q", &slashed(&clean.join("wt")), "-b", "wt"]);
+    refused(&work, &config, &clean, &[], &shared.join(".git").join("config").display().to_string());
+    git(&shared, &["worktree", "remove", "--force", &slashed(&clean.join("wt"))]);
+
+    // v6 and later keep it in RUNNER_TEMP, under the name actions/checkout gives it.
     credential_config(&work.path("runner").join("git-credentials-0d1e.config"), None);
-    refused(&clean, &base, "git-credentials-0d1e.config");
+    refused(&work, &config, &clean, &[], "git-credentials-0d1e.config");
 }
 
 #[test]

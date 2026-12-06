@@ -1197,11 +1197,14 @@ it sees a credential the build could read: `GITHUB_TOKEN`, `GH_TOKEN` or
 an `http.<url>.extraheader` or a plain `http.extraheader` in git's config
 (the token `actions/checkout` persists, in `.git/config` or in the file v6
 and later include from it), also one set through `GIT_CONFIG_*` variables.
-Every file the checkout's config includes is read, and the files those
-include, whether or not git's `includeIf` condition matches on this runner,
-since the build can read them either way; so is every
-`$RUNNER_TEMP/git-credentials-*.config`, where another checkout of the job
-(`path: tools`) keeps its token. The stop names the file, never what it
+Every file the checkout's own config includes is read whether or not git's
+`includeIf` condition matches on this runner, since the build can read it
+either way; includes inside those files are followed as git follows them,
+so their conditions still apply. Another checkout of the job
+(`path: tools`) is read too: the `.git/config` of every checkout up to two folders
+below `GITHUB_WORKSPACE` (links are not followed), with its own includes
+read the same way, and every `$RUNNER_TEMP/git-credentials-*.config`, where
+v6 and later keep the token. The stop names the file, never what it
 holds. When git cannot read one of these configs the action stops too
 (exit 2) rather than call it clean. It does not detect a token in a remote's
 URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, includes in
