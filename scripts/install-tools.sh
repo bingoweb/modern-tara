@@ -92,7 +92,7 @@ install_release() {
   local want got out exe
   want="$(value sha256 "$asset")"
   [ -n "$want" ] || fail "tools.toml: [sha256] has no entry for $asset"
-  curl -fsSL --retry 3 -o "$tmp/$asset" "$url"
+  curl -fsSL --retry 3 --connect-timeout 30 --max-time 600 -o "$tmp/$asset" "$url"
   got="$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)"
   [ "$got" = "$want" ] || fail "$asset: SHA-256 is $got, tools.toml expects $want"
   out="$tmp/$tool"

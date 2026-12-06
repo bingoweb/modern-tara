@@ -3,7 +3,7 @@ description: Runs modern-tara on the changed lines and stops only on high-confid
 
 inputs:
   version:
-    description: Release tag of modern-tara to run, such as v0.7.0 (0.5.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
+    description: Release tag of modern-tara to run, such as v0.8.0 (0.7.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
     required: false
     default: ""
   range:
@@ -324,9 +324,9 @@ runs:
           }
           # A release tag only: the value goes into a download URL and into --source-ref.
           if ($version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') { throw "modern-tara: set the version input to a release tag (v...); got '$version'" }
-          # This action passes `--range a...b` and `--allow-skipped`, which releases before 0.5.0 reject.
-          if ($version -match '^v(\d+)\.(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -lt [version]'0.5.0') {
-            throw "modern-tara: version '$version' is older than this action, which needs modern-tara 0.5.0 or newer (older releases reject --range a...b and --allow-skipped); use v0.5.0 or later, or leave the version input empty"
+          # Releases before 0.7.0 do not fail the gate when `--stacks` leaves out a touched stack, so a green run would be false.
+          if ($version -match '^v(\d+)\.(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -lt [version]'0.7.0') {
+            throw "modern-tara: version '$version' is older than this action, which needs modern-tara 0.7.0 or newer (older releases do not fail the gate when --stacks leaves out a stack the change touches, so a green result could be false); use v0.7.0 or later, or leave the version input empty"
           }
           # Before any download: the build attestation is checked with the GitHub CLI.
           if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
@@ -343,8 +343,8 @@ runs:
           $base = "https://github.com/$repo/releases/download/$version"
           $sumsFile = Join-Path $dir 'SHA256SUMS'
           try {
-            Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sumsFile -MaximumRetryCount 3
-            Invoke-WebRequest -Uri "$base/$name" -OutFile $zip -MaximumRetryCount 3
+            Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sumsFile -MaximumRetryCount 3 -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 600
+            Invoke-WebRequest -Uri "$base/$name" -OutFile $zip -MaximumRetryCount 3 -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 600
           } catch {
             $at = if ($digest) { " (this action is used at commit ${digest}: it must be the commit of a release tag)" } else { '' }
             throw "modern-tara: could not download release $version from $base$at`: $($_.Exception.Message)"
@@ -388,11 +388,9 @@ runs:
         Write-Output "modern-tara: installing $($parts -join ', ')"
         if ($IsWindows) {
           # A script's `exit 1` is no exception: its exit code must be read, or the step would end with 1.
-          $global:LASTEXITCODE = 0
-          & (Join-Path $env:MT_HOME 'scripts' 'install-tools.ps1') -Only $parts
+          &(Join-Path $env:MT_HOME 'scripts' 'install-tools.ps1') -Only $parts
           if ($LASTEXITCODE -ne 0) { throw "modern-tara: install-tools.ps1 exited $LASTEXITCODE" }
         } else {
-          # Releases before 0.7.0 ignore --only and install every part.
           bash (Join-Path $env:MT_HOME 'scripts' 'install-tools.sh') --only ($parts -join ',')
           if ($LASTEXITCODE -ne 0) { throw "modern-tara: install-tools.sh exited $LASTEXITCODE" }
         }

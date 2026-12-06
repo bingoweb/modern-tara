@@ -445,7 +445,7 @@ fn steps_are_found() {
     assert!(run_block(SCAN).contains("$host.SetShouldExit($code)"));
     assert!(env_names(SCAN).contains(&"MT_ARGS".to_string()));
     assert!(env_names(CHOOSE).contains(&"MT_RANGE".to_string()));
-    assert!(run_block(DOWNLOAD).contains("-lt [version]'0.5.0'"));
+    assert!(run_block(DOWNLOAD).contains("-lt [version]'0.7.0'"));
     assert_eq!(step_id(CHOOSE).as_deref(), Some("range"));
 }
 
@@ -1118,15 +1118,17 @@ fn version_older_than_the_action_is_refused() {
     if !available() {
         return;
     }
-    for old in ["v0.4.0", "v0.4.9", "v0.0.1"] {
+    for old in ["v0.6.0", "v0.5.0", "v0.4.9", "v0.0.1"] {
         let work = Work::new();
         let repo = work.path("repo");
         init(&repo);
         commit(&repo, "a");
         let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", old)]);
         assert_ne!(run.code, 0, "{old}: {}", run.out);
-        assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{old}: {}", run.out);
-        assert!(run.out.contains("--allow-skipped"), "{old}: {}", run.out);
+        assert!(run.out.contains("needs modern-tara 0.7.0 or newer"), "{old}: {}", run.out);
+        // The reason: older releases do not fail a change that touches a stack `--stacks` leaves out.
+        assert!(run.out.contains("--stacks"), "{old}: {}", run.out);
+        assert!(run.out.contains("use v0.7.0 or later"), "{old}: {}", run.out);
     }
 }
 
@@ -1141,24 +1143,24 @@ fn version_from_the_action_ref_is_checked_too() {
     commit(&repo, "a");
     let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ACTION_REF", "v0.3.2")]);
     assert_ne!(run.code, 0, "{}", run.out);
-    assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{}", run.out);
+    assert!(run.out.contains("needs modern-tara 0.7.0 or newer"), "{}", run.out);
 }
 
 #[test]
-fn version_from_0_5_0_passes_the_check() {
+fn version_from_0_7_0_passes_the_check() {
     if !available() {
         return;
     }
-    // v0.10.0 is newer than v0.5.0 as a number; the step then fails on the
+    // v0.10.0 is newer than v0.7.0 as a number; the step then fails on the
     // dead proxy, not on the version.
-    for ok in ["v0.5.0", "v0.10.0", "v1.0.0"] {
+    for ok in ["v0.7.0", "v0.7.1", "v0.10.0", "v1.0.0"] {
         let work = Work::new();
         let repo = work.path("repo");
         init(&repo);
         commit(&repo, "a");
         let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", ok)]);
         assert_ne!(run.code, 0, "{ok}: the download cannot work here: {}", run.out);
-        assert!(!run.out.contains("0.5.0 or newer"), "{ok}: {}", run.out);
+        assert!(!run.out.contains("0.7.0 or newer"), "{ok}: {}", run.out);
     }
 }
 
@@ -1168,7 +1170,7 @@ fn action_pinned_to_a_commit_runs_the_release_named_in_its_cargo_toml() {
         return;
     }
     let sha = "0f2053b40af9ea00c022ef3c16c70b517d5ad81c";
-    for (version, refused) in [("0.7.0", false), ("0.4.0", true)] {
+    for (version, refused) in [("0.7.0", false), ("0.6.0", true), ("0.4.0", true)] {
         let work = Work::new();
         let repo = work.path("repo");
         init(&repo);
@@ -1187,7 +1189,7 @@ fn action_pinned_to_a_commit_runs_the_release_named_in_its_cargo_toml() {
             assert_eq!(run.code, 2, "{version}: {}", run.out);
             assert!(!run.out.contains("set the version input"), "{version}: {}", run.out);
             if refused {
-                assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{version}: {}", run.out);
+                assert!(run.out.contains("needs modern-tara 0.7.0 or newer"), "{version}: {}", run.out);
             } else {
                 assert!(run.out.contains(&format!("release v{version}")), "{version}: {}", run.out);
                 assert!(run.out.contains(sha), "{version}: {}", run.out);
@@ -1727,28 +1729,6 @@ fn install_step_passes_the_parts_and_a_failed_install_is_exit_2() {
     assert!(run.out.contains("the range step chose no tools"), "{}", run.out);
 }
 
-/// The install scripts of releases v0.5.0 and v0.6.0 end without `exit`:
-/// under `&` that leaves `$LASTEXITCODE` as it was, so the step sets it to 0
-/// first, or a code an earlier command left (here 5) would fail a good install.
-#[test]
-fn install_step_passes_a_script_that_ends_without_exit() {
-    if !available() {
-        return;
-    }
-    let work = Work::new();
-    let repo = work.path("repo");
-    init(&repo);
-    commit(&repo, "a");
-    let home = work.path("old-home");
-    fs::create_dir_all(home.join("scripts")).unwrap();
-    fs::write(home.join("scripts").join("install-tools.ps1"), "param([string[]]$Only)\n\"old install-tools.ps1 -Only $($Only -join ',')\"\n").unwrap();
-    fs::write(home.join("scripts").join("install-tools.sh"), "echo \"old install-tools.sh $*\"\n").unwrap();
-    let home = home.display().to_string();
-    let run = run_steps_with(&work, &[INSTALL], &repo, &[("MT_HOME", &home), ("MT_PARTS", "ast-grep,ruff")], "$global:LASTEXITCODE = 5\n");
-    assert_eq!(run.code, 0, "{}", run.out);
-    assert!(run.out.contains("old install-tools."), "{}", run.out);
-}
-
 /// A caller that runs install-tools.ps1 with `&` reads `$LASTEXITCODE` (the
 /// action does): a code a native call left behind (a tool's failed
 /// `--version` probe, here 7) must not turn a good install into a failure.
@@ -1870,8 +1850,9 @@ fn a_ref_or_version_that_is_no_release_tag_is_refused() {
 /// every flag the action passes, in gh's own layout) and exit code
 /// `MT_FAKE_GH_HELP`, and records any other call in `gh.txt` there and ends
 /// with `MT_FAKE_GH_CODE`.
-const FAKE_RELEASE: &str = r#"function Invoke-WebRequest([string]$Uri, [string]$OutFile, [int]$MaximumRetryCount) {
+const FAKE_RELEASE: &str = r#"function Invoke-WebRequest([string]$Uri, [string]$OutFile, [int]$MaximumRetryCount, [int]$ConnectionTimeoutSeconds, [int]$OperationTimeoutSeconds) {
   Add-Content -LiteralPath (Join-Path $env:MT_FAKE_RELEASE 'urls.txt') -Value $Uri
+  Add-Content -LiteralPath (Join-Path $env:MT_FAKE_RELEASE 'timeouts.txt') -Value "retry $MaximumRetryCount connect $ConnectionTimeoutSeconds operation $OperationTimeoutSeconds"
   Copy-Item -LiteralPath (Join-Path $env:MT_FAKE_RELEASE ($Uri -split '/')[-1]) -Destination $OutFile
 }
 function gh {
@@ -1934,6 +1915,139 @@ fn source_digest_only_for_an_action_used_at_a_commit() {
     let run = run_steps_with(&work, &[DOWNLOAD], &repo, &refused, FAKE_RELEASE);
     assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("has no valid build attestation"), "{}", run.out);
+}
+
+/// Both downloads give up after 30 seconds without a connection and 10
+/// minutes in all, so a stalled release server cannot hold the job.
+#[test]
+fn release_downloads_have_timeouts() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let dir = zip.parent().unwrap();
+    let release = dir.display().to_string();
+    let env = [("MT_VERSION", "v0.7.0"), ("MT_FAKE_RELEASE", release.as_str()), ("MT_FAKE_GH_HELP", "0"), ("MT_FAKE_GH_CODE", "0")];
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &env, FAKE_RELEASE);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let seen = fs::read_to_string(dir.join("timeouts.txt")).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines, ["retry 3 connect 30 operation 600"; 2], "{seen}");
+}
+
+/// The install scripts bound their downloads the same way.
+#[test]
+fn install_scripts_have_download_timeouts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let ps1 = fs::read_to_string(root.join("install-tools.ps1")).unwrap();
+    assert!(ps1.contains("-ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 600"), "install-tools.ps1");
+    let sh = fs::read_to_string(root.join("install-tools.sh")).unwrap();
+    assert!(sh.contains("--connect-timeout 30 --max-time 600"), "install-tools.sh");
+}
+
+/// `scripts/package.ps1` is the one place that lays out the release zip
+/// (release.yml ships it, ci.yml tests it): the executable, js/ without
+/// `node_modules`, rules/, ps/, scripts/ and three files, all at the top.
+#[test]
+fn package_script_lays_out_the_release_zip() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let exe = work.path("modern-tara-stand-in");
+    fs::write(&exe, "stand-in").unwrap();
+    let zip = work.path("out").join("modern-tara.zip");
+    let stage = work.path("stage");
+    // A leftover from an earlier run must not end up in the zip.
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("stale.txt"), "old").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join("package.ps1");
+    let list = "$ErrorActionPreference = 'Stop'; & $env:SCRIPT -Binary $env:BIN -Zip $env:ZIP -Stage $env:STAGE | Out-Null; \
+                Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+                $z = [IO.Compression.ZipFile]::OpenRead($env:ZIP); try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }";
+    let out = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", list])
+        .env("SCRIPT", &script)
+        .env("BIN", &exe)
+        .env("ZIP", &zip)
+        .env("STAGE", &stage)
+        .output()
+        .expect("pwsh");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let names: Vec<String> = text.lines().map(|l| l.trim().replace('\\', "/")).collect();
+    for want in [
+        "modern-tara-stand-in",
+        "sgconfig.yml",
+        "tools.toml",
+        "LICENSE",
+        "js/package.json",
+        "js/modern-tara.mjs",
+        "rules/",
+        "ps/",
+        "scripts/install-tools.sh",
+        "scripts/package.ps1",
+    ] {
+        let found = if want.ends_with('/') { names.iter().any(|n| n.starts_with(want)) } else { names.iter().any(|n| n == want) };
+        assert!(found, "{want} is not in the zip: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.contains("node_modules") || n.contains("stale.txt")), "{names:?}");
+}
+
+/// A failed download names the release and the URL, and for an action used at
+/// a commit, that the commit must be the commit of a release tag.
+#[test]
+fn a_failed_download_says_what_it_tried_to_fetch() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let offline = format!("{FAKE_RELEASE}function Invoke-WebRequest {{ throw 'offline' }}\n");
+    let env = [("MT_FAKE_GH_HELP", "0"), ("MT_FAKE_GH_CODE", "0")];
+    let at_tag = [&env[..], &[("MT_VERSION", "v0.7.0")]].concat();
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &at_tag, &offline);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(
+        run.out.contains("could not download release v0.7.0 from https://github.com/bingoweb/modern-tara/releases/download/v0.7.0: offline"),
+        "{}",
+        run.out
+    );
+    assert!(!run.out.contains("must be the commit of a release tag"), "{}", run.out);
+
+    let sha = "0f2053b40af9ea00c022ef3c16c70b517d5ad81c";
+    let action = work.path(sha);
+    fs::create_dir_all(&action).unwrap();
+    fs::write(action.join("Cargo.toml"), "[package]\nname = \"modern-tara\"\nversion = \"0.7.0\"\n").unwrap();
+    let action = action.display().to_string();
+    let at_commit = [&env[..], &[("MT_ACTION_REF", sha), ("GITHUB_ACTION_PATH", action.as_str())]].concat();
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &at_commit, &offline);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains(&format!("(this action is used at commit {sha}: it must be the commit of a release tag): offline")), "{}", run.out);
+}
+
+/// A SHA256SUMS that lists other files only is a refusal, not a pass.
+#[test]
+fn a_sha256sums_without_a_line_for_the_zip_is_refused() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let name = zip.file_name().unwrap().to_string_lossy().into_owned();
+    fs::write(zip.with_file_name("SHA256SUMS"), format!("{}  other-{name}\n", "0".repeat(64))).unwrap();
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ARCHIVE", &zip.display().to_string())]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains(&format!("modern-tara: SHA256SUMS has no line for {name}")), "{}", run.out);
 }
 
 /// Without `gh` the step says so before any download. Whether a gh can check

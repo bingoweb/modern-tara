@@ -1222,7 +1222,7 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 
 | input | default | meaning |
 |---|---|---|
-| `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.5.0 or newer: the action passes `--range a...b` and `--allow-skipped`, which older releases reject, and it refuses an older tag with that reason |
+| `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.7.0 or newer: older releases do not fail the gate when `--stacks` leaves out a stack the change touches, so a green run would be false; the action refuses an older tag with that reason |
 | `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
 | `args` | none | more `scan` arguments, split on spaces; with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
 | `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
@@ -1455,4 +1455,6 @@ checkout: it must print the tag's version and find its home and a readable
 `tools.toml` in the unpacked folder. The build jobs have read-only
 permissions and hand the zips over as a workflow artifact; a separate
 `attest` job checks them against their SHA-256 lines, attests their build
-provenance and publishes the release.
+provenance and publishes the release; a last job (`retain`) keeps the newest
+five stable releases by version and deletes the older ones with their tags,
+and any pre-release that is not newer than the newest stable one.

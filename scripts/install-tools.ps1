@@ -74,7 +74,7 @@ function Install-ReleaseBinary([string]$Tool, [string]$Version, [string]$Url, [s
     $tmp = New-TempFolder
     try {
         $archive = Join-Path $tmp $Asset
-        Invoke-WebRequest -Uri $Url -OutFile $archive -MaximumRetryCount 3
+        Invoke-WebRequest -Uri $Url -OutFile $archive -MaximumRetryCount 3 -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 600
         Assert-Sha256 $archive $Asset
         $out = Join-Path $tmp 'x'
         New-Item -ItemType Directory -Path $out | Out-Null
@@ -115,6 +115,14 @@ if ('PSScriptAnalyzer' -in $Only) {
     } else {
         $name = "PSScriptAnalyzer.$v.nupkg"
         $null = Get-Sha256 $name
+        # A run killed between Register-PSResourceRepository and the finally below leaves its
+        # modern-tara-<PID> repository registered: drop the ones whose process is gone.
+        foreach ($stale in @(Get-PSResourceRepository -Name 'modern-tara-*' -ErrorAction SilentlyContinue)) {
+            $owner = 0
+            if ($stale.Name -match '^modern-tara-(\d+)$' -and [int]::TryParse($Matches[1], [ref]$owner) -and -not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) {
+                Unregister-PSResourceRepository -Name $stale.Name -ErrorAction SilentlyContinue
+            }
+        }
         $tmp = New-TempFolder
         $repo = "modern-tara-$PID"
         try {

@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -90,7 +90,7 @@ jobs:
         shell: bash
         working-directory: mt
         run: cargo build --release --locked
-      # The layout release.yml gives its zips, and the SHA256SUMS line.
+      # The zip release.yml ships (scripts/package.ps1), and the SHA256SUMS line.
       - name: Archive
         id: archive
         shell: pwsh
@@ -99,22 +99,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $target, $exe = if ($IsWindows) { 'x86_64-pc-windows-msvc', 'modern-tara.exe' } else { 'x86_64-unknown-linux-gnu', 'modern-tara' }
-          $stage = Join-Path $env:RUNNER_TEMP 'stage'
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item -LiteralPath (Join-Path 'target' 'release' $exe) -Destination $stage
-          foreach ($d in 'js', 'rules', 'ps', 'scripts') { Copy-Item -LiteralPath $d -Destination (Join-Path $stage $d) -Recurse }
-          Remove-Item -LiteralPath (Join-Path $stage 'js' 'node_modules') -Recurse -Force -ErrorAction SilentlyContinue
-          foreach ($f in 'sgconfig.yml', 'tools.toml', 'LICENSE') { Copy-Item -LiteralPath $f -Destination $stage }
           $dist = Join-Path $env:RUNNER_TEMP 'dist'
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $zip = Join-Path $dist "modern-tara-$target.zip"
-          if ($IsWindows) {
-            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-          } else {
-            Push-Location $stage
-            zip -q -r -X $zip .
-            Pop-Location
-          }
+          ./scripts/package.ps1 -Binary (Join-Path 'target' 'release' $exe) -Zip $zip -Stage (Join-Path $env:RUNNER_TEMP 'stage') | Out-Null
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS') -Value "$hash  modern-tara-$target.zip"
           "zip=$zip" >> $env:GITHUB_OUTPUT
@@ -312,7 +299,8 @@ jobs:
         continue-on-error: true
         uses: ./mt
         with:
-          version: v0.6.0
+          # A release that release.yml still keeps (the newest five stable ones).
+          version: v0.8.0
           test-event: ${{ runner.temp }}/events/normal.json
       - name: Check, published release
         shell: pwsh
