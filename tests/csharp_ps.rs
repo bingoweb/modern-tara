@@ -4,6 +4,8 @@
 //! note, except in CI (env `CI` set), where the tools are installed and a
 //! skip fails; a test that needs a second SDK returns early without it.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -682,12 +684,7 @@ fn powershell_file_the_copy_cannot_hold_is_unscanned() {
         return;
     }
     let r = repo("ps-colon", &[("README", "x\n")]);
-    let script = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], b"Get-WmiObject Win32_OperatingSystem\n");
-    let readme = git_stdin(&r.0, &["rev-parse", "HEAD:README"], b"");
-    // git refuses the name in a Windows index; a tree from another OS can hold it.
-    let tree = git_stdin(&r.0, &["mktree"], format!("100644 blob {readme}\tREADME\n100644 blob {script}\tx:y.ps1\n").as_bytes());
-    let commit = git_stdin(&r.0, &["commit-tree", "-p", "HEAD", "-m", "two", &tree], b"");
-    git(&r.0, &["update-ref", "refs/heads/main", &commit]);
+    common::commit_tree(&r.0, "two", &[("x:y.ps1", b"Get-WmiObject Win32_OperatingSystem\n")]);
     let (code, v) = scan(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "powershell", "--gate", "--quiet"]);
     let Some(report) = usable(&v, "powershell") else { return };
     assert_eq!(report["files"], serde_json::json!(["x:y.ps1"]), "{v}");
@@ -702,22 +699,4 @@ fn powershell_file_the_copy_cannot_hold_is_unscanned() {
         let high = v["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "modern" && f["confidence"] == "high");
         assert_eq!(code, i32::from(high), "{v}");
     }
-}
-
-/// Runs git in `dir` with `input` on stdin; its trimmed stdout.
-fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
-    use std::io::Write as _;
-    let mut child = Command::new("git")
-        .args(["-c", "user.name=modern-tara-test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("git");
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

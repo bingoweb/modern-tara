@@ -5,6 +5,8 @@
 //! `DECOY` and `UNCHANGED` lines must have none. A stack whose tool is not
 //! installed reports `skipped` and the test passes with a note.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1952,24 +1954,6 @@ fn commit_all(dir: &Path, message: &str) {
     git(dir, &["commit", "-q", "--no-verify", "-m", message]);
 }
 
-/// git with `input` on stdin; its trimmed stdout.
-fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
-    use std::io::Write as _;
-    let mut child = Command::new("git")
-        .args(["-c", "user.name=modern-tara-test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("git");
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 /// `scan` with the own home and extra environment variables; also returns stderr.
 fn scan_env(dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
     let (code, stdout, stderr) = scan_raw_env(dir, extra, env);
@@ -2053,14 +2037,8 @@ fn changed_files_the_copy_cannot_hold_are_unscanned() {
     let r = empty_repo("unholdable");
     write_files(&r.0, &[("README", b"x\n")]);
     commit_all(&r.0, "base");
-    let old = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], OLD_JOIN.as_bytes());
-    let clean = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], b"x = 1\n");
-    let readme = git_stdin(&r.0, &["rev-parse", "HEAD:README"], b"");
     // git refuses such names in the index on Windows; a tree from another OS can hold them.
-    let entries = format!("100644 blob {readme}\tREADME\n100644 blob {old}\tMod.py\n100644 blob {clean}\tmod.py\n100644 blob {old}\ta:b.py\n");
-    let tree = git_stdin(&r.0, &["mktree"], entries.as_bytes());
-    let commit = git_stdin(&r.0, &["commit-tree", "-p", "HEAD", "-m", "change", &tree], b"");
-    git(&r.0, &["update-ref", "refs/heads/main", &commit]);
+    common::commit_tree(&r.0, "change", &[("Mod.py", OLD_JOIN.as_bytes()), ("mod.py", b"x = 1\n"), ("a:b.py", OLD_JOIN.as_bytes())]);
     let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &[]);
     let report = stack_of(&v, "python");
     assert_eq!(report["files"], serde_json::json!(["Mod.py", "a:b.py", "mod.py"]), "{v}");
