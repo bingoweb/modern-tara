@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 <#
 .SYNOPSIS
 Picks the GitHub releases to delete and, without -DryRun, deletes them.

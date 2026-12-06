@@ -1264,12 +1264,15 @@ fn archive_input_runs_a_local_zip_checked_against_its_sha256sums() {
 }
 
 /// What a stand-in `modern-tara` runs last: writes `{}` to the file named after
-/// `--json` (the report the action waits for), then ends with `code`.
+/// `--json` (the report the action waits for) when `code` is 0 or 1, as the real
+/// scan does, and ends with `code`.
 fn stub_tail(code: i32) -> String {
-    if cfg!(windows) {
-        format!(":next\r\n@if \"%~1\"==\"\" exit /b {code}\r\n@if \"%~1\"==\"--json\" echo {{}}> \"%~2\"\r\n@shift\r\n@goto next\r\n")
-    } else {
-        format!("while [ $# -gt 0 ]; do if [ \"$1\" = --json ]; then echo '{{}}' > \"$2\"; fi; shift; done\nexit {code}\n")
+    let report = (0..=1).contains(&code);
+    match (cfg!(windows), report) {
+        (true, true) => format!(":next\r\n@if \"%~1\"==\"\" exit /b {code}\r\n@if \"%~1\"==\"--json\" echo {{}}> \"%~2\"\r\n@shift\r\n@goto next\r\n"),
+        (true, false) => format!("@exit /b {code}\r\n"),
+        (false, true) => format!("while [ $# -gt 0 ]; do if [ \"$1\" = --json ]; then echo '{{}}' > \"$2\"; fi; shift; done\nexit {code}\n"),
+        (false, false) => format!("exit {code}\n"),
     }
 }
 
@@ -1667,20 +1670,68 @@ fn a_scan_that_wrote_no_report_is_exit_2() {
     assert!(run.report.is_some(), "{}", run.out);
     // A stand-in that exits 0 or 1 and writes nothing.
     for code in [0, 1] {
-        let exe = if cfg!(windows) {
-            let p = work.path(format!("silent{code}.cmd").as_str());
-            fs::write(&p, format!("@exit /b {code}\r\n")).unwrap();
-            p
-        } else {
-            let p = work.path(format!("silent{code}.sh").as_str());
-            fs::write(&p, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-            assert!(Command::new("chmod").arg("0755").arg(&p).status().expect("chmod").success());
-            p
-        };
+        let exe = silent_stub(&work, code);
         let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", &range), ("MT_EXE", &exe.display().to_string())]);
         assert_eq!(run.code, 2, "{code}: {}", run.out);
         assert!(run.out.contains("wrote no report"), "{code}: {}", run.out);
     }
+}
+
+/// A stand-in `modern-tara` that writes nothing and ends with `code`.
+fn silent_stub(work: &Work, code: i32) -> PathBuf {
+    let name = format!("silent{code}");
+    if cfg!(windows) {
+        let p = work.path(&format!("{name}.cmd"));
+        fs::write(&p, format!("@exit /b {code}\r\n")).unwrap();
+        p
+    } else {
+        let p = work.path(&format!("{name}.sh"));
+        fs::write(&p, format!("#!/bin/sh\nexit {}\n", code.rem_euclid(256))).unwrap();
+        assert!(Command::new("chmod").arg("0755").arg(&p).status().expect("chmod").success());
+        p
+    }
+}
+
+/// Only 0 and 1 are the scan's "I scanned" codes, so only they need a report: any
+/// other code (2, 3, a crash, which is negative on Windows) reaches the job as it is.
+#[test]
+fn a_scan_that_failed_keeps_its_own_exit_code_without_a_report() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    let b = commit(&origin, "b");
+    let range = format!("{a}..{b}");
+    let crash = if cfg!(windows) { -1 } else { 255 };
+    for code in [2, 3, crash] {
+        let exe = silent_stub(&work, code);
+        let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", &range), ("MT_EXE", &exe.display().to_string())]);
+        assert_eq!(run.code, code, "{code}: {}", run.out);
+        assert!(!run.out.contains("wrote no report"), "{code}: {}", run.out);
+    }
+}
+
+/// A report an earlier run of the step left on the runner is no report of this scan.
+#[test]
+fn a_stale_report_does_not_stand_in_for_a_scan_that_wrote_none() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    let b = commit(&origin, "b");
+    let range = format!("{a}..{b}");
+    let exe = silent_stub(&work, 0);
+    // What the step before it (a first attempt) left behind, written before the scan starts.
+    let stale = "Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'modern-tara.json') -Value '{}'\n";
+    let run = run_steps_with(&work, &[SCAN], &origin, &[("MT_SCOPE", &range), ("MT_EXE", &exe.display().to_string())], stale);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("wrote no report"), "{}", run.out);
 }
 
 const INSTALL: &str = "Install the pinned tools";

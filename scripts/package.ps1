@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # Builds the release zip: the executable next to js/ (without node_modules),
 # rules/, ps/, scripts/install-tools.* (not the maintainers' retain.ps1 and
 # package.ps1), sgconfig.yml, tools.toml and LICENSE. release.yml

@@ -422,8 +422,8 @@ pub fn plain() -> &'static str { PLAIN.get_or_init(|| String::from(\"x\")) }
 
     /// A `get_or_init` closure that can panic is no `LazyLock`: a panic in
     /// `OnceLock::get_or_init` leaves it empty for the next call to retry, a
-    /// `LazyLock` is poisoned for good. `.unwrap()`, `.expect(`, `panic!`,
-    /// `unreachable!` and `todo!` in it make the finding `low` (`-captures`);
+    /// `LazyLock` is poisoned for good. `.unwrap()`, `.expect(`, `Option::unwrap`, indexing,
+    /// `panic!`, `unreachable!` and `todo!` in it make the finding `low` (`-captures`);
     /// `unwrap_or*` cannot panic.
     #[test]
     fn oncelock_rule_is_low_when_the_closure_can_panic() {
@@ -434,6 +434,8 @@ static PANIC: OnceLock<u32> = OnceLock::new();
 static UNREACHABLE: OnceLock<u32> = OnceLock::new();
 static TODO: OnceLock<u32> = OnceLock::new();
 static CHAINED: OnceLock<u32> = OnceLock::new();
+static INDEXED: OnceLock<u32> = OnceLock::new();
+static PATHED: OnceLock<u32> = OnceLock::new();
 static OR_ELSE: OnceLock<u32> = OnceLock::new();
 static DEFAULT: OnceLock<u32> = OnceLock::new();
 static PLAIN: OnceLock<u32> = OnceLock::new();
@@ -443,13 +445,15 @@ pub fn panics() -> u32 { *PANIC.get_or_init(|| panic!(\"no\")) }
 pub fn unreachables() -> u32 { *UNREACHABLE.get_or_init(|| unreachable!()) }
 pub fn todos() -> u32 { *TODO.get_or_init(|| todo!()) }
 pub fn chained() -> u32 { *CHAINED.get_or_init(|| { u32::try_from(1_u64).ok().unwrap() }) }
+pub fn indexed() -> u32 { *INDEXED.get_or_init(|| [1_u32, 2][1]) }
+pub fn pathed() -> u32 { *PATHED.get_or_init(|| Option::unwrap(Some(1_u32))) }
 pub fn or_else() -> u32 { *OR_ELSE.get_or_init(|| \"1\".parse().unwrap_or(0)) }
 pub fn default() -> u32 { *DEFAULT.get_or_init(|| \"1\".parse().unwrap_or_default()) }
 pub fn plain() -> u32 { *PLAIN.get_or_init(|| 1) }
 ";
         let Some(found) = oncelock_matches("a.rs", code) else { return };
-        let mut want: Vec<(&str, u32)> = (2..=7).map(|line| (CAPTURES, line)).collect();
-        want.extend([(HIGH, 8), (HIGH, 9), (HIGH, 10)]);
+        let mut want: Vec<(&str, u32)> = (2..=9).map(|line| (CAPTURES, line)).collect();
+        want.extend([(HIGH, 10), (HIGH, 11), (HIGH, 12)]);
         assert_eq!(found, want.into_iter().map(|(r, l)| (r.to_string(), l)).collect::<Vec<_>>(), "{found:?}");
     }
 

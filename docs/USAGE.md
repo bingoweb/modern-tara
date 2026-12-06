@@ -1206,8 +1206,9 @@ capture: it sits in a function with parameters, its argument names a
 `let`, `for`, `if let`/`while let`, match-arm, parameter or closure-parameter
 binding of its function (lower-case names), or its argument holds a macro or
 a string with `{name` (`format!("v{version}")`), or it can panic (`.unwrap()`,
-`.expect(`, a macro such as `panic!`: a panic poisons a `LazyLock` for good,
-where `OnceLock` retries); a heuristic that errs
+`.expect(`, `Option::unwrap`, indexing, a macro such as `panic!`: a panic poisons a
+`LazyLock` for good, where `OnceLock` retries; a panic inside a function the
+closure calls is not seen); a heuristic that errs
 towards low; and `rust-oncelock-static-lazylock-pub`, low, for a static with
 a visibility such as `pub` or `pub(crate)`, one in a file whose module has
 code in another file (a body-less `mod x;`, `include!`), either of which
@@ -1343,7 +1344,9 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 | `archive`, `test-event` | none | for testing this action only ([below](#testing-the-action)) |
 
 Output `report` is the JSON report's path. The scan step ends with the
-scan's own exit code: 0, 1 for findings at the gate, 2 for a failed scan.
+scan's own exit code: 0, 1 for findings at the gate, 2 for a failed scan; a scan
+that exits 0 or 1 without having written its report (a `-h` it took for a
+request for its usage) did not scan, and ends the step with exit 2 as well.
 Every stop before it (runner, refused event, fetch, download, attestation,
 checksum, install) ends its step with exit 2, never 1.
 
@@ -1481,7 +1484,8 @@ PATH. A failed install ends its step with exit 2. Node 26
 from `actions/setup-node` does stay on PATH for the job's later steps (an
 action cannot take a PATH entry back), which is why that step runs only when
 the change has files the npm set lints. Rust, .NET, Go and pwsh come from the
-runner. The Go stack needs `actions/setup-go` with Go 1.26 or newer before
+runner (pwsh 7.6 or newer: a self-hosted runner needs it, the GitHub-hosted
+windows-2025 and ubuntu-24.04 images have 7.6). The Go stack needs `actions/setup-go` with Go 1.26 or newer before
 this step (as above); a runner's preinstalled older Go makes the stack
 `skipped`.
 

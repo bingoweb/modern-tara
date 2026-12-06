@@ -39,7 +39,7 @@ const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "MultiEdit"];
 const FAST: [&str; 3] = ["js", "css", "python"];
 
 /// The whole run's budget in seconds, unless `MODERN_TARA_HOOK_TIMEOUT` says otherwise.
-const DEFAULT_BUDGET_SECS: u64 = 15;
+pub(crate) const DEFAULT_BUDGET_SECS: u64 = 15;
 const BUDGET_ENV: &str = "MODERN_TARA_HOOK_TIMEOUT";
 const LOG_ENV: &str = "MODERN_TARA_HOOK_LOG";
 /// Seconds after which a run is logged as slow ([`DEFAULT_SLOW_SECS`]).
@@ -47,7 +47,7 @@ const SLOW_ENV: &str = "MODERN_TARA_HOOK_SLOW";
 
 /// After the budget stopped a stack in a repository, edits there leave that
 /// stack out this long (the first one it leaves out logs it).
-const COOLDOWN: Duration = Duration::from_secs(600);
+pub(crate) const COOLDOWN: Duration = Duration::from_secs(600);
 
 /// The folder under the cache base ([`stacks::cache_base`]) that holds one
 /// file per stack the budget stopped, per repository.
@@ -64,7 +64,7 @@ const TOOL_GRACE: Duration = Duration::from_secs(2);
 
 /// A run slower than this many seconds is logged with its time and its
 /// phases' times, unless `MODERN_TARA_HOOK_SLOW` says otherwise.
-const DEFAULT_SLOW_SECS: u64 = 5;
+pub(crate) const DEFAULT_SLOW_SECS: u64 = 5;
 
 /// A log past this size is moved to `<log>.1`, replacing the one before.
 const LOG_LIMIT: u64 = 1 << 20;

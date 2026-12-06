@@ -146,7 +146,8 @@ jobs:
       EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
     steps:
       # The one place that compares a release's assets with EXPECTED_ASSETS: the two checks
-      # below call this script with the name they give the release in their message.
+      # below call this script with the name they give the release in their message. It
+      # exits 3 when the assets differ, so a caller can tell that from a failed gh or jq.
       - name: Asset check script
         shell: bash
         run: |
@@ -156,7 +157,7 @@ jobs:
           want="$(printf '%s\n' $EXPECTED_ASSETS | sort | paste -sd ' ')"
           if [ "$have" != "$want" ]; then
             echo "$1 has assets '$have', expected '$want'" >&2
-            exit 1
+            exit 3
           fi
           SCRIPT
       # A re-run of this workflow (a failed retain, a flaky step) meets what the first
@@ -177,9 +178,14 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! bash "$RUNNER_TEMP/check-assets.sh" "release $GITHUB_REF_NAME, which is already published,"; then
+          # 3 is "the assets differ" (check-assets.sh); any other failure (gh, jq) ends the step as it is.
+          status=0
+          bash "$RUNNER_TEMP/check-assets.sh" "release $GITHUB_REF_NAME, which is already published," || status=$?
+          if [ "$status" -eq 3 ]; then
             echo "a published release cannot be changed" >&2
-            exit 1
+          fi
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
           fi
           echo "release $GITHUB_REF_NAME is already published with every asset; nothing to do"
           echo "published=true" >> "$GITHUB_OUTPUT"

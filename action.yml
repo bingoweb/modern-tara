@@ -430,6 +430,8 @@ runs:
           $extra += @('--waivers', $env:MT_WAIVERS)
         }
         if ($env:MT_ALLOW_SKIPPED) { $extra += @('--allow-skipped', $env:MT_ALLOW_SKIPPED) }
+        # A report left by an earlier run of this step (a re-run on the same runner) must not stand in for this scan's.
+        Remove-Item -LiteralPath $report -ErrorAction Ignore
         & $env:MT_EXE scan @scope --gate --json $report @extra 2> $summary
         $code = $LASTEXITCODE
         $text = Get-Content -LiteralPath $summary -Raw -Encoding utf8
@@ -440,7 +442,7 @@ runs:
         $fence = '`' * [Math]::Max(3, 1 + [int]$longest)
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ("${fence}text`n" + $text.TrimEnd() + "`n$fence")
         # A scan that ended with 0 or 1 always wrote its report; none means it printed something else (a usage) and scanned nothing.
-        if ($code -le 1 -and -not (Test-Path -LiteralPath $report -PathType Leaf)) {
+        if (($code -in 0, 1) -and -not (Test-Path -LiteralPath $report -PathType Leaf)) {
           throw "modern-tara: scan exited $code but wrote no report, so nothing was scanned (is -h or --help in args?)"
         }
         "report=$report" >> $env:GITHUB_OUTPUT
