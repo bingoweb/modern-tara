@@ -466,7 +466,7 @@ fn commonjs_output_gets_no_module_rules() {
     for file in ["src/a.cts", "src/b.ts", "cjs/d.ts"] {
         assert_eq!(at(&v, file, tla), vec![], "{file} is CommonJS output: {v}");
     }
-    assert_eq!(at(&v, "esm/c.ts", tla), vec![high(1)], "{v}");
+    assert_eq!(at(&v, "esm/c.ts", tla), vec![low(1)], "{v}");
     assert_eq!(stack(&v, "js")["pins"]["files"]["src/b.ts"]["ts"]["cjs"], true, "{v}");
 }
 
@@ -493,7 +493,7 @@ fn classic_scripts_never_hide_commonjs() {
         return;
     }
     let module = "unicorn/prefer-module";
-    assert_eq!(at(&v, "server.js", module), vec![high(1)], "{v}");
+    assert_eq!(at(&v, "server.js", module), vec![low(1)], "{v}");
     assert_eq!(at(&v, "public/app.js", module), vec![], "'use strict' alone is a classic script: {v}");
     let warnings = v["warnings"].to_string();
     assert!(warnings.contains("server.js is in classic-scripts but uses require/module/exports/__dirname"), "{warnings}");
@@ -503,7 +503,7 @@ fn classic_scripts_never_hide_commonjs() {
     assert_eq!(code, 1, "{stderr}");
     let (code, v, stderr) = scan(&r.0, &["--all-lines", "--stacks", "js", "--gate", "--no-waivers"]);
     assert_eq!(stack(&v, "js")["pins"]["files"]["public/app.js"]["sourceType"], "script", "--no-waivers keeps classic-scripts: {v}");
-    assert_eq!(at(&v, "server.js", module), vec![high(1)], "{v}");
+    assert_eq!(at(&v, "server.js", module), vec![low(1)], "{v}");
     assert_eq!(stack(&v, "js")["pins"]["classic-scripts"]["entries"][0]["files"], serde_json::json!(["public/app.js", "server.js"]), "{v}");
     assert_eq!(code, 1, "{stderr}");
 }
@@ -563,7 +563,7 @@ fn astro_scripts_are_linted_as_what_astro_makes_of_them() {
         return;
     }
     assert_eq!(unscanned(&v, "js"), vec![], "the JSON-LD block is not parsed as JavaScript: {v}");
-    assert_eq!(at(&v, "src/a.astro", "unicorn/prefer-top-level-await"), vec![high(16), high(19)], "{v}");
+    assert_eq!(at(&v, "src/a.astro", "unicorn/prefer-top-level-await"), vec![low(16), low(19)], "{v}");
     assert_eq!(at(&v, "src/a.astro", "no-var"), vec![high(10)], "the commented-out script on line 7 is not code: {v}");
     assert_eq!(code, 1, "{stderr}");
 }
@@ -585,7 +585,7 @@ fn astro_script_attributes_and_nested_define_vars_are_read() {
     }
     assert_eq!(unscanned(&v, "js"), vec![], "{v}");
     assert_eq!(at(&v, "src/b.astro", "no-var"), vec![high(5), high(12)], "the define:vars block is linted: {v}");
-    assert_eq!(at(&v, "src/b.astro", "unicorn/prefer-top-level-await"), vec![high(8)], "a `defer` script is a classic one: {v}");
+    assert_eq!(at(&v, "src/b.astro", "unicorn/prefer-top-level-await"), vec![low(8)], "a `defer` script is a classic one: {v}");
     assert_eq!(code, 1, "{stderr}");
 }
 
@@ -690,8 +690,8 @@ fn engines_node_limits_astro_frontmatter_but_not_browser_code() {
     let sets = "unicorn/prefer-set-methods";
     let front = finding(&v, "src/b.astro", sets, 4);
     assert_eq!((front["kind"].as_str(), front["upgrade"]["pin"].as_str()), (Some("needs-newer"), Some("engines.node")), "{front}");
-    assert_eq!(at(&v, "src/b.astro", sets)[1], high(9), "the client script: {v}");
-    assert_eq!(at(&v, "src/A.vue", sets), vec![high(4)], "{v}");
+    assert_eq!(at(&v, "src/b.astro", sets)[1], low(9), "the client script: {v}");
+    assert_eq!(at(&v, "src/A.vue", sets), vec![low(4)], "{v}");
 }
 
 /// Nuxt, `SvelteKit` and Astro render `.vue`/`.svelte` components on the
@@ -731,7 +731,7 @@ fn engines_node_limits_components_a_server_framework_renders() {
             "{file}: {f}"
         );
     }
-    assert_eq!(at(&v, "site/d.astro", sets), vec![high(6)], "an Astro client script runs in the browser only: {v}");
+    assert_eq!(at(&v, "site/d.astro", sets), vec![low(6)], "an Astro client script runs in the browser only: {v}");
 }
 
 /// A component whose script does not parse (an `.astro` inline script too) is

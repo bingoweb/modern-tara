@@ -79,9 +79,9 @@ pub const MODERN_EXTRA: [&str; 38] = [
 ];
 
 /// Lints (default or pedantic) that turn long code into a shorter construct.
-/// Their findings are `high` only when clippy's suggestion is
-/// `MachineApplicable`, else `low`. `manual_ok_or` and `iter_kv_map` belong
-/// here too but are already kept (`manual_*`, `MODERN_EXTRA`) with their old confidence.
+/// Like every lint here, `high` only when clippy's suggestion is
+/// `MachineApplicable` (see [`Hit::confidence`]). `manual_ok_or` and
+/// `iter_kv_map` belong here too but are already kept (`manual_*`, `MODERN_EXTRA`).
 /// `option_map_unit_fn` is left out: its fix is longer and clashes with `redundant_closure`.
 pub const SHORTENING: [&str; 13] = [
     "filter_next",
@@ -454,7 +454,7 @@ struct Hit {
     column: u32,
     rule: String,
     message: String,
-    /// A clippy suggestion with `MachineApplicable` applicability came with it.
+    /// Clippy's suggestion came with it and all of it is `MachineApplicable`.
     machine_applicable: bool,
     /// A `RAISED_ONLY` lint whose suggestion writes a `let` chain.
     let_chain: bool,
@@ -476,11 +476,15 @@ impl Hit {
         }
     }
 
-    /// `high`, except a `SHORTENING` lint whose suggestion clippy does not
-    /// call `MachineApplicable`.
+    /// `high` only when clippy's suggestion is `MachineApplicable` (what
+    /// `cargo clippy --fix` applies on its own), for every lint; a lint with
+    /// no suggestion, or one a human must check (`MaybeIncorrect`,
+    /// `HasPlaceholders`), is `low`. `allow_attributes` is always `low`: its
+    /// `#[allow]` → `#[expect]` fix breaks `-D warnings` wherever a `cfg`
+    /// (another target or feature) hides the code the lint would fire on.
     fn confidence(&self) -> Confidence {
-        let shortening = SHORTENING.contains(&self.rule.trim_start_matches("clippy::"));
-        if shortening && !self.machine_applicable { Confidence::Low } else { Confidence::High }
+        let always_low = self.rule.trim_start_matches("clippy::") == "allow_attributes";
+        if self.machine_applicable && !always_low { Confidence::High } else { Confidence::Low }
     }
 }
 
@@ -577,11 +581,13 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
     Ok(ClippyRun { hits, error })
 }
 
-/// Whether a clippy message carries a suggestion clippy calls
-/// `MachineApplicable` (`children[].spans[].suggestion_applicability`).
+/// Whether a clippy message carries a suggestion and every part of it is
+/// `MachineApplicable` (`children[].spans[].suggestion_applicability`): one
+/// `MaybeIncorrect` part makes the fix one a human must check.
 fn machine_applicable(message: &Value) -> bool {
     let spans = message.get("children").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("spans")?.as_array()).flatten();
-    spans.filter_map(|s| s.get("suggestion_applicability")?.as_str()).any(|a| a == "MachineApplicable")
+    let mut applicability = spans.filter_map(|s| s.get("suggestion_applicability")?.as_str()).peekable();
+    applicability.peek().is_some() && applicability.all(|a| a == "MachineApplicable")
 }
 
 /// Workspaces holding the changed files, and files with no manifest above.
@@ -897,9 +903,13 @@ mod tests {
         };
         assert_eq!(hit("clippy::filter_next", true).confidence(), Confidence::High);
         assert_eq!(hit("clippy::explicit_counter_loop", false).confidence(), Confidence::Low);
-        // The older lints are never downgraded.
-        assert_eq!(hit("clippy::manual_let_else", false).confidence(), Confidence::High);
-        assert_eq!(hit("clippy::iter_kv_map", false).confidence(), Confidence::High);
+        // Every lint: without a machine-applicable suggestion there is nothing mechanical to apply.
+        assert_eq!(hit("clippy::manual_let_else", true).confidence(), Confidence::High);
+        assert_eq!(hit("clippy::manual_let_else", false).confidence(), Confidence::Low);
+        assert_eq!(hit("clippy::iter_kv_map", false).confidence(), Confidence::Low);
+        assert_eq!(hit("clippy::needless_range_loop", false).confidence(), Confidence::Low);
+        // `#[allow]` → `#[expect]` breaks `-D warnings` where cfg hides the lint's code.
+        assert_eq!(hit("clippy::allow_attributes", true).confidence(), Confidence::Low);
     }
 
     #[test]
@@ -908,6 +918,13 @@ mod tests {
         assert!(machine_applicable(&m("MachineApplicable")));
         assert!(!machine_applicable(&m("MaybeIncorrect")));
         assert!(!machine_applicable(&json!({"spans": [{"suggestion_applicability": "MachineApplicable"}]})));
+        // One part of the fix a human must check makes the whole fix not mechanical.
+        let mixed = json!({"children": [
+            {"spans": [{"suggestion_applicability": "MachineApplicable"}]},
+            {"spans": [{"suggestion_applicability": "MaybeIncorrect"}, {"suggestion_applicability": null}]}
+        ]});
+        assert!(!machine_applicable(&mixed));
+        assert!(!machine_applicable(&json!({"children": [{"spans": [{"suggestion_applicability": null}]}]})));
     }
 
     #[test]

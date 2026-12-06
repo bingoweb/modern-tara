@@ -3,7 +3,8 @@
 //! deny-by-default, `[patch]` path dependencies, a `clippy.toml` above a
 //! sub-workspace, the Python version a project really pins, and the stacks
 //! failing closed when the catalogue cannot run. A test whose tool is not
-//! installed returns early with a note.
+//! installed returns early with a note, except in CI (env `CI` set), where the
+//! tools are installed and a skip fails.
 
 use serde_json::Value;
 use std::fs;
@@ -101,20 +102,28 @@ fn installed(name: &str) -> Option<PathBuf> {
     path.into_iter().chain([home.join(".local").join("bin"), home.join(".cargo").join("bin")]).map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
-fn have_rust() -> bool {
-    let ok = ["cargo", "rustc", "ast-grep"].iter().all(|t| installed(t).is_some());
-    if !ok {
-        eprintln!("cargo, rustc or ast-grep missing: test skipped");
+/// Whether this run is CI (`CI` set, not `false`/`0`), where cargo, ruff and ast-grep are installed.
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"))
+}
+
+/// Whether every tool of `tools` is installed; when not, the test ends with a
+/// note, and fails in CI: there a skip would let every assertion go unchecked.
+fn have(tools: &[&str]) -> bool {
+    let missing: Vec<&str> = tools.iter().copied().filter(|t| installed(t).is_none()).collect();
+    assert!(!in_ci() || missing.is_empty(), "{missing:?} missing in CI, where they are installed: the test would check nothing");
+    if !missing.is_empty() {
+        eprintln!("{} missing: test skipped", missing.join(", "));
     }
-    ok
+    missing.is_empty()
+}
+
+fn have_rust() -> bool {
+    have(&["cargo", "rustc", "ast-grep"])
 }
 
 fn have_python() -> bool {
-    let ok = ["ruff", "ast-grep"].iter().all(|t| installed(t).is_some());
-    if !ok {
-        eprintln!("ruff or ast-grep missing: test skipped");
-    }
-    ok
+    have(&["ruff", "ast-grep"])
 }
 
 fn stack<'a>(v: &'a Value, name: &str) -> &'a Value {
@@ -357,8 +366,10 @@ fn poetry_python_constraint_is_the_pin() {
         return;
     }
     let poetry = |python: &str| pyproject(&format!("[tool.poetry]\nname = \"p\"\nversion = \"0\"\n\n[tool.poetry.dependencies]\npython = \"{python}\"\n"));
+    // UP040's fix is unsafe (a `type` statement is evaluated lazily), so the
+    // `modern` finding is `low` and `--gate` passes as well.
     for (spec, kind, exit) in
-        [("^3.8", "needs-newer", 0), ("~3.9", "needs-newer", 0), (">=3.8,<4.0", "needs-newer", 0), ("^3.13", "modern", 1), (">=3.12", "modern", 1)]
+        [("^3.8", "needs-newer", 0), ("~3.9", "needs-newer", 0), (">=3.8,<4.0", "needs-newer", 0), ("^3.13", "modern", 0), (">=3.12", "modern", 0)]
     {
         let (path, text) = poetry(spec);
         let (k, from, code) = up040(&[(path, &text)]);

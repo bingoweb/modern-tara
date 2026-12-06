@@ -1,5 +1,5 @@
 //! Python: ruff's stable UP, FURB, PTH and SIM rules, and the families that
-//! turn long code into a shorter construct (`SHORTENING`), at the project's
+//! turn long code into a shorter construct (PERF, C4, RUF, PLR, FLY in `SELECT`), at the project's
 //! Python pin (see [`pin_for`]), then at 3.15; findings only the newer targets
 //! show are `needs-newer`, with the first version that enables them.
 
@@ -14,10 +14,6 @@ use std::path::Path;
 
 /// E902 (io-error) is selected so a file ruff cannot read is reported, not skipped.
 pub const SELECT: &str = "UP,FURB,PTH,SIM,PERF101,PERF102,PERF401,PERF403,C4,RUF005,RUF015,RUF017,PLR1714,PLR1730,PLR1733,PLR1736,FLY002,E902";
-/// The selectors of the shortening families inside `SELECT`. Their findings
-/// are `high` only when ruff's own fix is `safe`, else `low`.
-const SHORTENING: [&str; 13] =
-    ["PERF101", "PERF102", "PERF401", "PERF403", "C4", "RUF005", "RUF015", "RUF017", "PLR1714", "PLR1730", "PLR1733", "PLR1736", "FLY002"];
 /// Oldest target ruff accepts.
 const RUFF_MIN: (u32, u32) = (3, 7);
 
@@ -234,38 +230,63 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
             broken.entry(file).or_insert_with(|| format!("ruff could not read it: {why}"));
         }
         let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ruff output: {e}"))?;
-        for item in v.as_array().into_iter().flatten() {
-            let Some(file) = item.get("filename").and_then(Value::as_str).and_then(|p| super::rel_to(copy, p)) else { continue };
-            let num = |ptr: &str| item.pointer(ptr).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
-            let Some(code) = item.get("code").and_then(Value::as_str) else { continue };
-            let message = item.get("message").and_then(Value::as_str).unwrap_or("");
-            if code == "invalid-syntax" {
-                broken.entry(file).or_insert_with(|| format!("ruff could not parse it: {message} (line {})", num("/location/row")));
-                continue;
-            }
-            if code == "E902" {
-                broken.entry(file).or_insert_with(|| format!("ruff could not read it: {message}"));
-                continue;
-            }
-            let safe_fix = item.pointer("/fix/applicability").and_then(Value::as_str) == Some("safe");
-            let confidence = confidence_for(code, safe_fix);
-            hits.push(Hit {
-                file,
-                line: num("/location/row"),
-                column: num("/location/column"),
-                code: code.to_string(),
-                message: message.to_string(),
-                confidence,
-            });
+        let (h, b) = parse_ruff(copy, &v);
+        hits.extend(h);
+        for (file, why) in b {
+            broken.entry(file).or_insert(why);
         }
     }
     Ok((hits, broken))
 }
 
-/// `high` for every code but the shortening families, which are `high`
-/// only with a safe fix: ruff's other fixes may change behaviour.
+/// The hits of one ruff JSON report, and the files it could not check (with
+/// the reason): a parse error, an E902 read error, or a record with no rule
+/// code (`null` or missing), which is no finding and must not pass for a
+/// clean file.
+fn parse_ruff(copy: &Path, v: &Value) -> (Vec<Hit>, BTreeMap<String, String>) {
+    let mut hits = Vec::new();
+    let mut broken = BTreeMap::new();
+    for item in v.as_array().into_iter().flatten() {
+        let Some(file) = item.get("filename").and_then(Value::as_str).and_then(|p| super::rel_to(copy, p)) else { continue };
+        let num = |ptr: &str| item.pointer(ptr).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+        let Some(code) = item.get("code").and_then(Value::as_str) else {
+            broken.entry(file).or_insert_with(|| format!("ruff reported it without a rule code: {message} (line {})", num("/location/row")));
+            continue;
+        };
+        if code == "invalid-syntax" {
+            broken.entry(file).or_insert_with(|| format!("ruff could not parse it: {message} (line {})", num("/location/row")));
+            continue;
+        }
+        if code == "E902" {
+            broken.entry(file).or_insert_with(|| format!("ruff could not read it: {message}"));
+            continue;
+        }
+        let safe_fix = item.pointer("/fix/applicability").and_then(Value::as_str) == Some("safe");
+        hits.push(Hit {
+            file,
+            line: num("/location/row"),
+            column: num("/location/column"),
+            code: code.to_string(),
+            message: message.to_string(),
+            confidence: confidence_for(code, safe_fix),
+        });
+    }
+    (hits, broken)
+}
+
+/// Codes whose finding is `high` without a safe fix because the rewrite is
+/// provably exact anyway. Empty on purpose: every selected code that ruff
+/// leaves without a fix (PTH118 `os.path.join` → `Path /` gives a `Path`, not
+/// a `str`; FURB/SIM/UP rules without one) needs a human to judge the types
+/// or the control flow around it, so none qualifies.
+const EXACT_WITHOUT_FIX: [&str; 0] = [];
+
+/// `high` only when ruff's own fix is `safe` (mechanical and
+/// behaviour-preserving), for every code; `unsafe`, `display-only` or no fix
+/// at all is `low`, except a code in [`EXACT_WITHOUT_FIX`].
 fn confidence_for(code: &str, safe_fix: bool) -> Confidence {
-    if safe_fix || !SHORTENING.iter().any(|selector| code.starts_with(selector)) { Confidence::High } else { Confidence::Low }
+    if safe_fix || EXACT_WITHOUT_FIX.contains(&code) { Confidence::High } else { Confidence::Low }
 }
 
 /// `(file, why)` of each `Failed to lint <file>: <why>` line on ruff's stderr
@@ -368,17 +389,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortening_families_are_selected_and_high_only_with_a_safe_fix() {
-        let selected: Vec<&str> = SELECT.split(',').collect();
-        assert!(SHORTENING.iter().all(|s| selected.contains(s)), "{selected:?}");
+    fn every_code_is_high_only_with_a_safe_fix() {
         assert_eq!(confidence_for("PLR1736", true), Confidence::High);
         assert_eq!(confidence_for("PLR1736", false), Confidence::Low);
         assert_eq!(confidence_for("C408", false), Confidence::Low);
         assert_eq!(confidence_for("C408", true), Confidence::High);
-        // The older families are never downgraded.
-        assert_eq!(confidence_for("UP006", false), Confidence::High);
-        assert_eq!(confidence_for("PTH118", false), Confidence::High);
-        assert_eq!(confidence_for("SIM108", false), Confidence::High);
+        // The older families too: PTH118 has no fix (`Path` is not a `str`),
+        // SIM108's is unsafe; only a safe fix is mechanical.
+        assert_eq!(confidence_for("UP006", true), Confidence::High);
+        assert_eq!(confidence_for("UP006", false), Confidence::Low);
+        assert_eq!(confidence_for("PTH118", false), Confidence::Low);
+        assert_eq!(confidence_for("SIM108", false), Confidence::Low);
+        assert_eq!(confidence_for("FURB105", false), Confidence::Low);
+    }
+
+    fn ruff_json(items: &[&str]) -> (Vec<Hit>, BTreeMap<String, String>) {
+        let v: Value = serde_json::from_str(&format!("[{}]", items.join(","))).unwrap();
+        parse_ruff(Path::new("/copy"), &v)
+    }
+
+    /// A ruff record without a rule code (`null` or missing) is no finding but
+    /// a file ruff did not check as asked: unscanned, never dropped.
+    #[test]
+    fn a_record_without_a_code_leaves_its_file_unscanned() {
+        let null = r#"{"filename":"/copy/a.py","code":null,"message":"SyntaxError: Expected an expression","location":{"row":3,"column":1},"fix":null}"#;
+        let fixed = r#"{"filename":"/copy/b.py","code":"UP006","message":"m","location":{"row":1,"column":1},"fix":{"applicability":"safe"}}"#;
+        let missing = r#"{"filename":"/copy/c.py","message":"no code at all","location":{"row":2,"column":1}}"#;
+        let (hits, broken) = ruff_json(&[null, fixed, missing]);
+        assert_eq!(hits.iter().map(|h| (h.file.as_str(), h.code.as_str(), h.confidence)).collect::<Vec<_>>(), vec![("b.py", "UP006", Confidence::High)]);
+        assert_eq!(broken.keys().map(String::as_str).collect::<Vec<_>>(), vec!["a.py", "c.py"], "{broken:?}");
+        assert!(broken["a.py"].contains("SyntaxError: Expected an expression") && broken["a.py"].contains("line 3"), "{broken:?}");
     }
 
     #[test]

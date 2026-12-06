@@ -161,7 +161,16 @@ mod tests {
         for (id, c) in &rules {
             assert!(c == "high" || c == "low", "{id}: metadata.confidence is {c:?}");
         }
-        let low = ["csharp-datetime-now", "csharp-httpclient-per-call", "csharp-new-random", "python-asyncio-gather", "javascript-http-client-package"];
+        let low = [
+            "csharp-datetime-now",
+            "csharp-httpclient-per-call",
+            "csharp-new-random",
+            "python-asyncio-gather",
+            "javascript-http-client-package",
+            "rust-strip-unwrap-or-trim",
+            "rust-oncelock-static-lazylock-captures",
+            "rust-oncelock-static-lazylock-pub",
+        ];
         for id in low {
             assert!(rules.iter().any(|(r, c)| r == id && c == "low"), "{id} must be low");
         }
@@ -197,24 +206,66 @@ mod tests {
         assert!(rule_ids(home, "engines.node").contains(&"javascript-http-client-package".to_string()));
     }
 
-    /// `(rule, 1-based line)` of the repository's catalogue on one Rust file.
-    fn rust_matches(code: &str) -> Option<Vec<(String, usize)>> {
-        let exe =
-            crate::proc::which("ast-grep", &[std::env::home_dir()?.join(".cargo").join("bin").join(format!("ast-grep{}", std::env::consts::EXE_SUFFIX))])?;
-        let dir = std::env::temp_dir().join(format!("mt-sg-rust-{}-{}", std::process::id(), code.len()));
+    /// Whether this run is CI (`CI` set, not `false`/`0`), where ast-grep is installed.
+    fn in_ci() -> bool {
+        std::env::var("CI").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"))
+    }
+
+    /// The repository's catalogue on one Rust file, found the way a scan finds
+    /// ast-grep ([`crate::stacks::Tools::find`]); `None` (with a note) without
+    /// one, which fails in CI: there a skip would leave every assertion unchecked.
+    fn rust_scan(code: &str) -> Option<Vec<Match>> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let Some(exe) = crate::stacks::Tools::find().ast_grep else {
+            assert!(!in_ci(), "ast-grep not found in CI, where it is installed: the catalogue test would check nothing");
+            eprintln!("ast-grep not found: test skipped");
+            return None;
+        };
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mt-sg-rust-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.rs"), code).unwrap();
         let home = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let out = Cmd::new(exe).arg("scan").arg("--config").arg(home.join("sgconfig.yml")).args(["--json=stream", "a.rs"]).cwd(&dir).run().unwrap();
+        let out = Cmd::new(exe)
+            .arg("scan")
+            .arg("--config")
+            .arg(home.join("sgconfig.yml"))
+            .args(["--json=stream", "--include-metadata", "a.rs"])
+            .cwd(&dir)
+            .run()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let mut found: Vec<(String, usize)> = out
-            .stdout_text()
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .map(|v| (v["ruleId"].as_str().unwrap().to_string(), usize::try_from(v["range"]["start"]["line"].as_u64().unwrap()).unwrap() + 1))
-            .collect();
-        found.sort();
+        check(&out).unwrap();
+        let mut found: Vec<Match> = out.stdout_text().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| parse_match(&v)).collect();
+        found.sort_by(|a, b| (&a.rule, a.line).cmp(&(&b.rule, b.line)));
         Some(found)
+    }
+
+    /// `(rule, 1-based line)` of the repository's catalogue on one Rust file.
+    fn rust_matches(code: &str) -> Option<Vec<(String, u32)>> {
+        Some(rust_scan(code)?.into_iter().map(|m| (m.rule, m.line)).collect())
+    }
+
+    /// The 1-based lines `id` matched.
+    fn lines_of(found: &[(String, u32)], id: &str) -> Vec<u32> {
+        found.iter().filter(|(r, _)| r == id).map(|(_, l)| *l).collect()
+    }
+
+    /// `strip_prefix(..).unwrap_or(..)` on a `Path` has no `trim_prefix`;
+    /// ast-grep cannot see the type, so every match is `low`.
+    #[test]
+    fn strip_unwrap_or_is_low_because_a_path_matches_too() {
+        let code = "use std::path::Path;
+pub fn rel<'a>(p: &'a Path, base: &Path) -> &'a Path {
+    p.strip_prefix(base).unwrap_or(p)
+}
+pub fn word(s: &str) -> &str {
+    s.strip_prefix(\"x\").unwrap_or(s)
+}
+";
+        let Some(found) = rust_scan(code) else { return };
+        let strip: Vec<(u32, Confidence)> = found.iter().filter(|m| m.rule == "rust-strip-unwrap-or-trim").map(|m| (m.line, m.confidence)).collect();
+        assert_eq!(strip, vec![(3, Confidence::Low), (6, Confidence::Low)], "the Path case on line 3 is not a str");
     }
 
     #[test]
@@ -236,8 +287,74 @@ pub fn local() -> u32 { static LOCAL: OnceLock<u32> = OnceLock::new(); *LOCAL.ge
 pub fn cell() { let c = std::cell::Cell::new(1); c.set(2); }
 ";
         let Some(found) = rust_matches(code) else { return };
-        let lazy: Vec<usize> = found.iter().filter(|(r, _)| r == "rust-oncelock-static-lazylock").map(|(_, l)| *l).collect();
-        assert_eq!(lazy, vec![2, 7, 14], "get_or_init only; never a static that is also .set(): {found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock"), vec![2, 14], "get_or_init only; never a static that is also .set(): {found:?}");
+        // `pub static NESTED`: another file may `.set()` it.
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-pub"), vec![7], "{found:?}");
+    }
+
+    /// A static the file reads without initialising (`get`, `get_mut`, `take`,
+    /// `into_inner`) has no `LazyLock` form; a `pub` or `pub(crate)` one may be
+    /// set by another file, so it is only `low` (`-pub`).
+    #[test]
+    fn oncelock_rule_skips_read_statics_and_is_low_for_visible_ones() {
+        let code = "use std::sync::OnceLock;
+static GOT: OnceLock<u32> = OnceLock::new();
+static mut MUT: OnceLock<u32> = OnceLock::new();
+static TAKEN: OnceLock<u32> = OnceLock::new();
+static INNER: OnceLock<u32> = OnceLock::new();
+pub static OPEN: OnceLock<u32> = OnceLock::new();
+pub(crate) static CRATE: OnceLock<u32> = OnceLock::new();
+static PLAIN: OnceLock<u32> = OnceLock::new();
+pub fn got() -> Option<&'static u32> { GOT.get_or_init(|| 1); GOT.get() }
+pub fn muts() -> u32 { unsafe { *MUT.get_or_init(|| 1) } }
+pub fn mut_get() -> Option<u32> { unsafe { MUT.get_mut().copied() } }
+pub fn taken() -> u32 { TAKEN.get_or_init(|| 1); 0 }
+pub fn take_it() -> Option<u32> { crate::TAKEN.take() }
+pub fn inner() -> u32 { *INNER.get_or_init(|| 1) }
+pub fn inner_owned() -> Option<u32> { INNER.into_inner() }
+pub fn open() -> u32 { *OPEN.get_or_init(|| 1) }
+pub fn krate() -> u32 { *CRATE.get_or_init(|| 1) }
+pub fn plain() -> u32 { *PLAIN.get_or_init(|| 1) }
+";
+        let Some(found) = rust_matches(code) else { return };
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock"), vec![8], "{found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-pub"), vec![6, 7], "{found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-captures"), Vec::<u32>::new(), "{found:?}");
+    }
+
+    /// A `get_or_init` whose argument names a local binding of its function
+    /// (`let`, `for`, `if let`, a match arm, a closure parameter) may capture
+    /// it, which `LazyLock` cannot: `low` (`-captures`). A local only the
+    /// rest of the function uses, or a path such as `String::new`, stays `high`.
+    #[test]
+    fn oncelock_rule_is_low_when_the_closure_may_capture_a_local() {
+        let code = "use std::sync::OnceLock;
+static FROM_LET: OnceLock<u32> = OnceLock::new();
+static FROM_TUPLE: OnceLock<u32> = OnceLock::new();
+static FROM_IF_LET: OnceLock<u32> = OnceLock::new();
+static FROM_FOR: OnceLock<u32> = OnceLock::new();
+static FROM_MATCH: OnceLock<u32> = OnceLock::new();
+static FROM_STRUCT: OnceLock<u32> = OnceLock::new();
+static FROM_CLOSURE: OnceLock<u32> = OnceLock::new();
+static LOCAL_FN: OnceLock<u32> = OnceLock::new();
+static UNRELATED: OnceLock<String> = OnceLock::new();
+static PATH_ONLY: OnceLock<String> = OnceLock::new();
+struct P { x: u32 }
+fn seed() -> u32 { 1 }
+pub fn from_let() -> u32 { let n = seed(); *FROM_LET.get_or_init(|| n + 1) }
+pub fn from_tuple() -> u32 { let (_, mut m) = (1, 2); m += 1; *FROM_TUPLE.get_or_init(|| m) }
+pub fn from_if_let() { if let Some(v) = Some(3) { FROM_IF_LET.get_or_init(|| v); } }
+pub fn from_for() { for i in 0..3 { FROM_FOR.get_or_init(|| i); } }
+pub fn from_match() { match Some(4) { Some(w) => { FROM_MATCH.get_or_init(|| w); } None => {} } }
+pub fn from_struct() { let P { x } = P { x: 5 }; FROM_STRUCT.get_or_init(|| x); }
+pub fn from_closure() { let f = |k: u32| *FROM_CLOSURE.get_or_init(|| k); f(6); }
+pub fn local_fn() -> u32 { let make = || 7; *LOCAL_FN.get_or_init(make) }
+pub fn unrelated() -> usize { let len = 8; UNRELATED.get_or_init(|| String::from(\"x\")).len() + len }
+pub fn path_only() -> &'static str { let s = String::new(); drop(s); PATH_ONLY.get_or_init(String::new) }
+";
+        let Some(found) = rust_matches(code) else { return };
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-captures"), (2..=9).collect::<Vec<_>>(), "{found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock"), vec![10, 11], "{found:?}");
     }
 
     /// A `get_or_init` in a function with parameters may capture them, which
@@ -256,9 +373,8 @@ impl S {
 }
 ";
         let Some(found) = rust_matches(code) else { return };
-        let lines = |id: &str| -> Vec<usize> { found.iter().filter(|(r, _)| r == id).map(|(_, l)| *l).collect() };
-        assert_eq!(lines("rust-oncelock-static-lazylock"), vec![2], "{found:?}");
-        assert_eq!(lines("rust-oncelock-static-lazylock-captures"), vec![3, 4], "{found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock"), vec![2], "{found:?}");
+        assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-captures"), vec![3, 4], "{found:?}");
     }
 
     #[test]
@@ -282,7 +398,7 @@ pub fn f(x: u64, y: u64) -> u64 {
 }
 ";
         let Some(found) = rust_matches(code) else { return };
-        let lines: Vec<usize> = found.iter().filter(|(r, _)| r == "rust-duration-from-mins-hours").map(|(_, l)| *l).collect();
+        let lines = lines_of(&found, "rust-duration-from-mins-hours");
         assert_eq!(lines, vec![5, 6, 7, 8, 9, 10], "{found:?}");
     }
 

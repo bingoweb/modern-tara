@@ -178,8 +178,6 @@ const TS_NEWEST_EDITION: u32 = 2025;
 const TOP_LEVEL_AWAIT: &str = "unicorn/prefer-top-level-await";
 const IMPORT_META: &str = "unicorn/prefer-import-meta-properties";
 
-/// Shortening rules that are `high` only when the `ESLint` message carries a fix.
-const FIX_GATED: [&str; 3] = ["unicorn/no-useless-spread", "unicorn/prefer-negative-index", "unicorn/prefer-string-slice"];
 /// Always `low`: `no-for-loop`'s for-of fix changes behaviour on strings
 /// (UTF-16 units against code points) and unicorn cannot tell strings from arrays.
 const NO_FOR_LOOP: &str = "unicorn/no-for-loop";
@@ -192,15 +190,16 @@ const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
 
 /// `low` for `no-for-loop`, the ES2023 copy rules, a `substring()` finding
 /// of `prefer-string-slice` (its fix `s.slice(Math.max(0, start))` is longer and
-/// `substring` is not deprecated), a `FIX_GATED` rule without an autofix and a
-/// `NULLISH` finding where `??` may change the result (no `nullishSafe`),
-/// else `high`. `result` is the driver's record of the finding.
+/// `substring` is not deprecated), any `unicorn/*` finding without an autofix
+/// (the driver's `fixable`: nothing mechanical to apply, a suggestion alone
+/// does not count) and a `NULLISH` finding where `??` may change the result
+/// (no `nullishSafe`), else `high`. `result` is the driver's record of the finding.
 fn confidence_for(rule: &str, result: &Value) -> Confidence {
     let flag = |k: &str| result.get(k).and_then(Value::as_bool).unwrap_or(false);
     let message = result.get("message").and_then(Value::as_str).unwrap_or("");
     let substring = rule == "unicorn/prefer-string-slice" && message.contains("`String#substring()`");
     let nullish = rule == NULLISH && !flag("nullishSafe");
-    if rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || substring || nullish || FIX_GATED.contains(&rule) && !flag("fixable") {
+    if rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || substring || nullish || rule.starts_with("unicorn/") && !flag("fixable") {
         Confidence::Low
     } else {
         Confidence::High
@@ -1025,6 +1024,10 @@ fn names_newer_shorthand(message: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Shortening rules: no browser API of their own (no BCD keys). Like every
+    /// unicorn rule, `high` only when the `ESLint` message carries a fix.
+    const FIX_GATED: [&str; 3] = ["unicorn/no-useless-spread", "unicorn/prefer-negative-index", "unicorn/prefer-string-slice"];
+
     fn rule_def(id: &str) -> &'static Rule {
         RULES.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("{id}"))
     }
@@ -1053,7 +1056,12 @@ mod tests {
         assert_eq!(c("unicorn/no-useless-spread", false, ""), Confidence::Low);
         assert_eq!(c("unicorn/no-array-sort", true, ""), Confidence::Low);
         assert_eq!(c("unicorn/no-array-reverse", false, ""), Confidence::Low);
-        assert_eq!(c("unicorn/prefer-at", false, ""), Confidence::High);
+        // Every unicorn rule: no autofix, nothing mechanical to apply, so `low`.
+        assert_eq!(c("unicorn/prefer-at", true, ""), Confidence::High);
+        assert_eq!(c("unicorn/prefer-at", false, ""), Confidence::Low);
+        for r in RULES.iter().filter(|r| r.id.starts_with("unicorn/")) {
+            assert_eq!(c(r.id, false, ""), Confidence::Low, "{}", r.id);
+        }
         let (substr, substring) = ("Prefer `String#slice()` over `String#substr()`.", "Prefer `String#slice()` over `String#substring()`.");
         assert_eq!(c("unicorn/prefer-string-slice", true, substr), Confidence::High);
         assert_eq!(c("unicorn/prefer-string-slice", false, substr), Confidence::Low);

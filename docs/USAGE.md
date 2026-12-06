@@ -300,7 +300,7 @@ least one high-confidence `modern` finding on the changed lines, stdout gets
 one JSON object:
 
 ```json
-{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"modern-tara: 2 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:\nsrc/app.py:6 PTH118: `os.path.join()` should be replaced by `Path` with `/` operator\nsrc/app.py:7 PTH118: `os.path.join()` should be replaced by `Path` with `/` operator\nAlso on changed lines, not listed: 1 low-confidence finding(s)."}}
+{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"modern-tara: 2 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:\nsrc/app.py:6 UP018: Unnecessary `str` call (rewrite as a literal)\nsrc/app.py:7 UP018: Unnecessary `str` call (rewrite as a literal)\nAlso on changed lines, not listed: 1 low-confidence finding(s)."}}
 ```
 
 At most ten findings are listed, then `… and <k> more`. The last line counts
@@ -382,15 +382,28 @@ Paths are repo-relative with `/`. Kinds:
 
 Confidence:
 
-- **high**: every finding of a rule engine (ruff, clippy, `dotnet format`,
-  ESLint, stylelint, @eslint/css, PSScriptAnalyzer, `go fix`), and ast-grep
-  catalogue rules whose pattern is the old form itself.
-- **low**: ast-grep catalogue heuristics, where the old form is often right
-  where it is. The level is `metadata.confidence` in each `rules/*.yml` rule
+- **high**: only a finding whose fix is exact, mechanical and
+  behaviour-preserving, so it can be applied without a human judging it:
+  ruff with a `safe` fix (any code), clippy with a suggestion that is
+  `MachineApplicable` in every part (any lint but `allow_attributes`), an
+  ESLint unicorn rule with an autofix, and the findings of `dotnet format`,
+  stylelint, @eslint/css, PSScriptAnalyzer, `go fix` and the other ESLint
+  rules outside the exceptions below; plus ast-grep catalogue rules whose
+  pattern is the old form itself.
+- **low**: everything a human must judge. ruff without a `safe` fix (PTH118's
+  `Path` is not a `str`, SIM108's ternary fix is unsafe), clippy without a
+  `MachineApplicable` suggestion (`needless_range_loop`, a `manual_let_else`
+  clippy cannot write out) and always `allow_attributes` (`#[expect]` breaks
+  `-D warnings` where a `cfg` hides the linted code), an ESLint unicorn rule
+  without an autofix (`prefer-top-level-await`, `prefer-module`, …), and
+  ast-grep catalogue heuristics, where the old form is often right where it
+  is. The level is `metadata.confidence` in each `rules/*.yml` rule
   (a rule without it counts as `low`). Low today: `csharp-datetime-now`,
   `csharp-httpclient-per-call`, `csharp-new-random`, `python-asyncio-gather`,
   `javascript-http-client-package` and its `typescript-` and `tsx-` twins,
-  `go-ioutil-readdir`, `go-math-rand-v2`, `rust-oncelock-static-lazylock-captures`.
+  `go-ioutil-readdir`, `go-math-rand-v2`, `rust-strip-unwrap-or-trim` (it
+  matches `Path::strip_prefix` too, which has no `trim_prefix`),
+  `rust-oncelock-static-lazylock-captures` and `rust-oncelock-static-lazylock-pub`.
   Also low: the shortening families without a mechanical fix (see
   [Shortening rules](#shortening-rules)), stylelint `declaration-block-no-redundant-longhand-properties`
   (see [Rule selection](#rule-selection)), `go/omitzero` (its fix changes
@@ -551,21 +564,22 @@ shorthands newer than their longhands (`inset`, `inset-block`, `inset-inline`,
 Rules that turn long code into a shorter construct are kept too, with one
 principle: a finding is `high` only when its tool's own fix is mechanical and
 safe, otherwise `low` (a warning that never stops `--gate`). Every finding is
-`modern`. The families that existed before 0.6.0 keep their confidence.
+`modern`. The same gate holds for the older families too: every ruff code,
+every clippy lint and every unicorn rule (see [JSON](#json)).
 
 | stack | rules | `high` when | `low` otherwise |
 |---|---|---|---|
-| Python | ruff `PERF101 PERF102 PERF401 PERF403 C4 RUF005 RUF015 RUF017 PLR1714 PLR1730 PLR1733 PLR1736 FLY002` | the JSON record has a `fix` with `applicability: "safe"` | the fix is `unsafe` or `display`, or there is none (ruff makes a fix unsafe when a comment sits inside it) |
-| Rust | clippy `SHORTENING` in `src/stacks/rust.rs`: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, unnecessary_fold, iter_nth_zero, len_zero, single_char_pattern, implicit_clone, collapsible_else_if, unnecessary_lazy_evaluations, redundant_closure | a child span has `suggestion_applicability: "MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`) |
+| Python | ruff `PERF101 PERF102 PERF401 PERF403 C4 RUF005 RUF015 RUF017 PLR1714 PLR1730 PLR1733 PLR1736 FLY002` (and every other code) | the JSON record has a `fix` with `applicability: "safe"` | the fix is `unsafe` or `display`, or there is none (ruff makes a fix unsafe when a comment sits inside it) |
+| Rust | clippy `SHORTENING` in `src/stacks/rust.rs`: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, unnecessary_fold, iter_nth_zero, len_zero, single_char_pattern, implicit_clone, collapsible_else_if, unnecessary_lazy_evaluations, redundant_closure (and every other lint) | the message has a suggestion and every child span's `suggestion_applicability` is `"MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`), no suggestion at all, and `allow_attributes` always |
 | C# | IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, CA1829 CA1865 CA1847 CA1858 CA1872 | always (Roslyn code fixes are mechanical) | - |
 | C# | CA1866 | never | always: its fix swaps a culture-aware string comparison for an ordinal char one (`"\u00ADabc".StartsWith("a")` is true, `StartsWith('a')` false) |
-| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings) | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
+| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other unicorn rule | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
 | JS/TS | unicorn `prefer-string-slice` on `substring()` | never | always: its fix `s.slice(Math.max(0, start))` is longer and `substring` is not deprecated |
 | JS/TS | unicorn `no-for-loop` | never | always: its for-of fix changes behaviour on strings (UTF-16 units against code points) and unicorn cannot tell strings from arrays |
 | JS/TS | unicorn `no-array-sort`, `no-array-reverse` (`toSorted`/`toReversed`, ES2023) | never | always: there is no autofix and the mutation may be intended |
 
-`manual_ok_or` and `iter_kv_map` are in the same spirit but were already kept
-(`manual_*`, `MODERN_EXTRA`), so they stay `high`. `option_map_unit_fn` is not run:
+`manual_ok_or` and `iter_kv_map` are in the same spirit and were already kept
+(`manual_*`, `MODERN_EXTRA`), under the same gate. `option_map_unit_fn` is not run:
 its fix is longer and clashes with `redundant_closure`.
 
 Known limits. CA1829 (`Count()` instead of the `Count` property) also fires on
@@ -844,7 +858,8 @@ script makes a Vue component async, needing `<Suspense>`, and is experimental
 in Svelte). A component that does not parse is unscanned. The rules:
 
 - unicorn (`prefer-module` is reduced to one finding per file: its first use on
-  a changed line, with the number of uses): prefer-at, prefer-structured-clone,
+  a changed line, with the number of uses; every unicorn finding is `high`
+  only with an ESLint `fix`, else `low`): prefer-at, prefer-structured-clone,
   prefer-node-protocol, prefer-string-replace-all, prefer-array-find,
   prefer-array-flat-map, prefer-array-some, prefer-includes,
   prefer-number-properties, prefer-global-this, prefer-module,
@@ -1130,11 +1145,18 @@ file, an `Error:`/`ERROR:` line on stderr or a failed run makes the stack
 `error`, never clean): C# `new HttpClient()`
 in a method, `DateTime.UtcNow/Now` → `TimeProvider`, `new Random()` →
 `Random.Shared` (all low); Rust `strip_prefix(..).unwrap_or(s | &s)` →
-`trim_prefix` (1.100), `static X: OnceLock<T>` filled by `get_or_init` and never `.set()` in the
-file → `LazyLock` (1.80; high, but `rust-oncelock-static-lazylock-captures`, low, when
-the call sits in a function with parameters the closure may capture),
+`trim_prefix` (1.100; low: ast-grep cannot see types, and `Path::strip_prefix`
+matches too), `static X: OnceLock<T>` filled by `get_or_init` and never
+`.set()`, `.try_insert()`, `.get()`, `.get_mut()`, `.take()` or `.into_inner()`
+in the file → `LazyLock` (1.80; high for a private static, but
+`rust-oncelock-static-lazylock-captures`, low, when a `get_or_init` may
+capture: it sits in a function with parameters, or its argument names a
+`let`, `for`, `if let`/`while let`, match-arm, parameter or closure-parameter
+binding of its function (lower-case names; a heuristic that errs towards
+low), and `rust-oncelock-static-lazylock-pub`, low, for a static with a
+visibility such as `pub` or `pub(crate)`, which another file may `.set()`),
 `(std::time::)Duration::from_secs(x * 60 | 60 * x | x * 3600 | 3600 * x)` → `from_mins`/`from_hours` (1.91; no other `x * 60`;
-clippy's duration_suboptimal_units only fires on constants) (all high); Python
+clippy's duration_suboptimal_units only fires on constants; high); Python
 `asyncio.gather` → `TaskGroup` (3.11, low); JS/TS axios / node-fetch → global
 `fetch` (low); Go (`metadata.gate: go`, read from go.mod; a rule on
 `pkg.Name` text holds only in a file that imports the std package under its

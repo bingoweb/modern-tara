@@ -233,8 +233,8 @@ fn python_shortening_rules_are_high_only_with_a_safe_fix() {
     assert_eq!(confidences(&v, "RUF015"), ["low"]);
     assert_eq!(confidences(&v, "C411"), ["low"]);
     assert_eq!(confidences(&v, "PERF102"), ["low"]);
-    // The older families keep `high`.
-    assert_eq!(confidences(&v, "PTH118"), ["high"]);
+    // The older families too: PTH118 has no fix (`Path` is not a `str`), so `low`.
+    assert_eq!(confidences(&v, "PTH118"), ["low"]);
     let rules: Vec<&str> = report["rules"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for id in ["PERF101", "PERF102", "PERF401", "PERF403", "C4", "RUF005", "RUF015", "RUF017", "PLR1714", "PLR1730", "PLR1733", "PLR1736", "FLY002"] {
         assert!(rules.contains(&id), "{id} in {rules:?}");
@@ -697,7 +697,7 @@ fn plain_folder_with_files_and_all_lines() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let guard = TempRepo(dir.clone());
-    fs::write(dir.join("bench.py"), "import os\nx = os.path.join('a', 'b')\n").unwrap();
+    fs::write(dir.join("bench.py"), "import os\nx = str('a')\n").unwrap();
     let (code, v) = scan(&guard.0, &["--files", "bench.py", "--all-lines"]);
     assert_eq!(v["change"]["mode"], "files");
     let report = &v["stacks"][0];
@@ -705,7 +705,7 @@ fn plain_folder_with_files_and_all_lines() {
         eprintln!("js: skipped ({})", report["message"]);
         return;
     }
-    assert!(v["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "PTH118" && f["line"] == 2), "{v}");
+    assert!(v["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "UP018" && f["line"] == 2), "{v}");
     assert_eq!(code, 1);
     let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(entries.len(), 1, "plain folder gained files: {entries:?}");
@@ -720,7 +720,7 @@ fn turkish_absolute_files_path_in_plain_folder() {
     fs::create_dir_all(&dir).unwrap();
     let guard = TempRepo(dir.clone());
     let file = dir.join("İİ.py");
-    fs::write(&file, "import os\nx = os.path.join('a', 'b')\n").unwrap();
+    fs::write(&file, "import os\nx = str('a')\n").unwrap();
     let file_arg = file.to_string_lossy().into_owned();
     let (code, v) = scan(&guard.0, &["--files", &file_arg, "--all-lines"]);
     assert_ne!(code, 101);
@@ -774,7 +774,7 @@ fn repo_subdir_in_other_case_limits_files() {
     fs::create_dir_all(dir.join("sub")).unwrap();
     let guard = TempRepo(dir.clone());
     for f in ["top.py", "sub/a.py"] {
-        fs::write(dir.join(f), "import os\nx = os.path.join('a', 'b')\n").unwrap();
+        fs::write(dir.join(f), "import os\nx = str('a')\n").unwrap();
     }
     git(&dir, &["init", "-q", "-b", "main"]);
     git(&dir, &["add", "-A"]);
@@ -965,7 +965,7 @@ fn js_to_sorted_follows_the_es_target() {
 /// `--gate`: a high-confidence `modern` finding stops the gate (exit 1).
 #[test]
 fn gate_stops_on_high_confidence_modern() {
-    let r = python_repo("gate-high", ">=3.12", "import os\n\nx = os.path.join('a', 'b')\n");
+    let r = python_repo("gate-high", ">=3.12", "import os\n\nx = str('a')\n");
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python", "--gate"]);
     if v["stacks"][0]["status"] != "ok" {
         eprintln!("python: {}", v["stacks"][0]["message"]);
@@ -1012,11 +1012,11 @@ fn gate_passes_on_low_confidence_and_needs_newer() {
     }
 }
 
-const OLD_JOIN: &str = "import os\n\nx = os.path.join('a', 'b')\n";
-const JOIN_RULE: &str = "PTH118";
+const OLD_STR: &str = "import os\n\nx = str('a')\n";
+const STR_RULE: &str = "UP018";
 
 fn waiver_file(extra: &str) -> String {
-    format!("[[waiver]]\nrule = \"{JOIN_RULE}\"\npaths = [\"*.py\"]\nreason = \"legacy paths\"\ncard = \"MT7\"\n{extra}")
+    format!("[[waiver]]\nrule = \"{STR_RULE}\"\npaths = [\"*.py\"]\nreason = \"legacy paths\"\ncard = \"MT7\"\n{extra}")
 }
 
 /// Whether the python stack of a `--stacks python` run did not run (tool missing).
@@ -1039,14 +1039,14 @@ fn warnings_of(v: &Value) -> Vec<String> {
 
 #[test]
 fn waiver_takes_a_finding_out_of_the_count() {
-    let r = python_repo_with("waive", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &waiver_file(""))]);
+    let r = python_repo_with("waive", ">=3.12", OLD_STR, &[("modern-tara.toml", &waiver_file(""))]);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
     if python_unusable(&v) {
         return;
     }
     assert_eq!(v["findings"].as_array().unwrap().len(), 0, "{v}");
-    assert_eq!(rules_of(&v["waived"]), vec![JOIN_RULE], "{v}");
-    assert_eq!(v["waived"][0]["waiver"], serde_json::json!({"index": 1, "rule": JOIN_RULE, "reason": "legacy paths", "card": "MT7"}));
+    assert_eq!(rules_of(&v["waived"]), vec![STR_RULE], "{v}");
+    assert_eq!(v["waived"][0]["waiver"], serde_json::json!({"index": 1, "rule": STR_RULE, "reason": "legacy paths", "card": "MT7"}));
     assert_eq!(v["waived"][0]["file"], "app.py");
     assert_eq!(code, 0, "{v}");
     let (gated, _) = scan(&r.0, &["--all-lines", "--stacks", "python", "--gate"]);
@@ -1061,35 +1061,35 @@ fn waiver_takes_a_finding_out_of_the_count() {
 
 #[test]
 fn expired_waiver_counts_again_with_a_warning() {
-    let r = python_repo_with("expired", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &waiver_file("expires = \"2020-01-01\"\n"))]);
+    let r = python_repo_with("expired", ">=3.12", OLD_STR, &[("modern-tara.toml", &waiver_file("expires = \"2020-01-01\"\n"))]);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python", "--gate"]);
     if python_unusable(&v) {
         return;
     }
-    assert_eq!(rules_of(&v["findings"]), vec![JOIN_RULE], "{v}");
+    assert_eq!(rules_of(&v["findings"]), vec![STR_RULE], "{v}");
     assert_eq!(v["waived"].as_array().unwrap().len(), 0);
     assert_eq!(code, 1, "{v}");
     assert_eq!(v["waivers"]["entries"][0]["status"], "expired");
     assert_eq!(v["waivers"]["entries"][0]["expires"], "2020-01-01");
-    assert_eq!(warnings_of(&v), vec![format!("waiver 1 ({JOIN_RULE}) expired on 2020-01-01 (card MT7); its findings count again")]);
+    assert_eq!(warnings_of(&v), vec![format!("waiver 1 ({STR_RULE}) expired on 2020-01-01 (card MT7); its findings count again")]);
     let (_, _, stderr) = scan_raw(&r.0, &["--all-lines", "--stacks", "python"]);
     assert!(stderr.contains("modern-tara: warning: waiver 1"), "{stderr}");
 }
 
 #[test]
 fn no_waivers_ignores_the_file_and_waivers_reads_another() {
-    let r = python_repo_with("nowaive", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &waiver_file(""))]);
+    let r = python_repo_with("nowaive", ">=3.12", OLD_STR, &[("modern-tara.toml", &waiver_file(""))]);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python", "--no-waivers"]);
     if python_unusable(&v) {
         return;
     }
     assert_eq!(code, 1, "{v}");
-    assert_eq!(rules_of(&v["findings"]), vec![JOIN_RULE]);
+    assert_eq!(rules_of(&v["findings"]), vec![STR_RULE]);
     assert_eq!(v["waived"], serde_json::json!([]));
     assert!(v["waivers"]["file"].is_null() && v["waivers"]["entries"].as_array().unwrap().is_empty(), "{v}");
 
     // Another file, outside the repository; the repository file has its own waiver, which is ignored.
-    let bare = python_repo_with("otherfile", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &waiver_file("").replace("legacy paths", "from the repository"))]);
+    let bare = python_repo_with("otherfile", ">=3.12", OLD_STR, &[("modern-tara.toml", &waiver_file("").replace("legacy paths", "from the repository"))]);
     let outside = std::env::temp_dir().join(format!("mt-test-waivers-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir_all(&outside).unwrap();
     let _guard = TempRepo(outside.clone());
@@ -1099,7 +1099,7 @@ fn no_waivers_ignores_the_file_and_waivers_reads_another() {
     let (code, v) = scan(&bare.0, &["--all-lines", "--stacks", "python", "--waivers", &path_text]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["waivers"]["file"], path_text.as_str());
-    assert_eq!(rules_of(&v["waived"]), vec![JOIN_RULE]);
+    assert_eq!(rules_of(&v["waived"]), vec![STR_RULE]);
     assert_eq!(v["waived"][0]["waiver"]["reason"], "legacy paths", "the --waivers file replaces the repository list");
 
     let missing = outside.join("missing.toml").to_string_lossy().into_owned();
@@ -1114,18 +1114,18 @@ fn no_waivers_ignores_the_file_and_waivers_reads_another() {
 #[test]
 fn waiver_whose_paths_do_not_match_waives_nothing() {
     let text = waiver_file("").replace("[\"*.py\"]", "[\"lib/*.py\"]");
-    let r = python_repo_with("nomatch", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &text)]);
+    let r = python_repo_with("nomatch", ">=3.12", OLD_STR, &[("modern-tara.toml", &text)]);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
     if python_unusable(&v) {
         return;
     }
     assert_eq!(code, 1, "{v}");
-    assert_eq!(rules_of(&v["findings"]), vec![JOIN_RULE]);
+    assert_eq!(rules_of(&v["findings"]), vec![STR_RULE]);
     assert_eq!(v["waivers"]["entries"][0]["matched"], 0);
-    assert_eq!(warnings_of(&v), vec![format!("waiver 1 ({JOIN_RULE}) matched nothing")], "{v}");
+    assert_eq!(warnings_of(&v), vec![format!("waiver 1 ({STR_RULE}) matched nothing")], "{v}");
 
     // A diff scan: an unmatched waiver is normal and says nothing.
-    fs::write(r.0.join("new.py"), OLD_JOIN).unwrap();
+    fs::write(r.0.join("new.py"), OLD_STR).unwrap();
     let (code, v) = scan(&r.0, &["--stacks", "python"]);
     assert_eq!(code, 1, "{v}");
     assert_eq!(v["findings"][0]["file"], "new.py");
@@ -1135,7 +1135,7 @@ fn waiver_whose_paths_do_not_match_waives_nothing() {
 #[test]
 fn malformed_waiver_file_is_a_tool_error_naming_the_entry() {
     let text = format!("{}\n[[waiver]]\nrule = \"X\"\npaths = [\"a\"]\nreason = \"r\"\ncolour = \"red\"\n", waiver_file(""));
-    let r = python_repo_with("badwaiver", ">=3.12", OLD_JOIN, &[("modern-tara.toml", &text)]);
+    let r = python_repo_with("badwaiver", ">=3.12", OLD_STR, &[("modern-tara.toml", &text)]);
     let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", "--stacks", "python"]);
     assert_eq!(code, 2, "{stdout}{stderr}");
     assert!(stdout.is_empty(), "no JSON on a tool error: {stdout}");
@@ -1148,7 +1148,7 @@ fn malformed_waiver_file_is_a_tool_error_naming_the_entry() {
 #[test]
 fn waiver_is_read_from_the_scanned_revision() {
     let r = python_repo_with("revwaiver", ">=3.12", "x = 1\n", &[("modern-tara.toml", &waiver_file(""))]);
-    fs::write(r.0.join("more.py"), OLD_JOIN).unwrap();
+    fs::write(r.0.join("more.py"), OLD_STR).unwrap();
     git(&r.0, &["add", "-A"]);
     git(&r.0, &["commit", "-q", "--no-verify", "-m", "two"]);
     fs::remove_file(r.0.join("modern-tara.toml")).unwrap();
@@ -1158,19 +1158,19 @@ fn waiver_is_read_from_the_scanned_revision() {
         return;
     }
     assert_eq!(code, 0, "the committed waiver applies to the revision: {v}");
-    assert_eq!(rules_of(&v["waived"]), vec![JOIN_RULE], "{v}");
+    assert_eq!(rules_of(&v["waived"]), vec![STR_RULE], "{v}");
     assert_eq!(v["waivers"]["file"], "modern-tara.toml");
 
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
     assert_eq!(code, 1, "the work tree has no waiver file: {v}");
-    assert_eq!(rules_of(&v["findings"]), vec![JOIN_RULE]);
+    assert_eq!(rules_of(&v["findings"]), vec![STR_RULE]);
     assert!(v["waivers"]["file"].is_null());
 }
 
 #[test]
 fn files_globs_with_classes_and_braces() {
-    let extra = [("lib.py", OLD_JOIN), ("zeta.py", OLD_JOIN), ("notes.md", "x\n")];
-    let r = python_repo_with("globs", ">=3.12", OLD_JOIN, &extra);
+    let extra = [("lib.py", OLD_STR), ("zeta.py", OLD_STR), ("notes.md", "x\n")];
+    let r = python_repo_with("globs", ">=3.12", OLD_STR, &extra);
     let files_of = |v: &Value| v["stacks"][0]["files"].clone();
 
     let (_, v) = scan(&r.0, &["--all-lines", "--stacks", "python", "--files", "[a-l]*.py"]);
@@ -1505,7 +1505,7 @@ fn parse_errors_are_unscanned_files() {
             ("package.json", "{\"name\":\"p\",\"private\":true,\"type\":\"module\"}\n"),
             ("broken.js", "const = ;\n"),
             ("fine.js", "var x = 1;\nconsole.log(x);\n"),
-            ("bad.py", "import os\nx = os.path.join('a', 'b')\ndef (:\n"),
+            ("bad.py", "import os\nx = str('a')\ndef (:\n"),
             ("broken.ps1", "function f {\n  Get-Date\n"),
         ],
     );
@@ -1569,7 +1569,7 @@ fn all_lines_alone_scans_every_file() {
     ] {
         let p = dir.join(f);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, OLD_JOIN).unwrap();
+        fs::write(p, OLD_STR).unwrap();
     }
     let (code, v) = scan(&guard.0, &["--all-lines", "--stacks", "python"]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["a.py", "src/bin/s.py", "sub/b.py"]), "{v}");
@@ -1578,8 +1578,8 @@ fn all_lines_alone_scans_every_file() {
     }
 
     let r = python_repo_with("all-untracked", ">=3.12", "x = 1\n", &[(".gitignore", "ignored.py\n")]);
-    fs::write(r.0.join("new.py"), OLD_JOIN).unwrap();
-    fs::write(r.0.join("ignored.py"), OLD_JOIN).unwrap();
+    fs::write(r.0.join("new.py"), OLD_STR).unwrap();
+    fs::write(r.0.join("ignored.py"), OLD_STR).unwrap();
     let (_, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py", "new.py"]), "{v}");
 }
@@ -1621,14 +1621,14 @@ fn inline_suppressions_do_not_hide_findings() {
         "suppress",
         &[
             ("pyproject.toml", "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.12\"\n"),
-            ("app.py", "import os\n\nx = os.path.join('a', 'b')  # noqa: PTH118\ny = os.path.join('c', 'd')  # noqa\n"),
+            ("app.py", "import os\n\nx = str('a')  # noqa: UP018\ny = str('c')  # noqa\n"),
             ("package.json", "{\"name\":\"s\",\"private\":true,\"type\":\"module\"}\n"),
             ("a.js", "/* eslint-disable */\nvar a = 1;\n// eslint-disable-next-line no-var\nvar b = 2;\nconsole.log(a, b);\n"),
         ],
     );
     let (_, v) = scan(&r.0, &["--all-lines", "--stacks", "python,js"]);
     if stack_of(&v, "python")["status"] == "ok" {
-        let lines: Vec<u64> = findings_in(&v, "app.py").into_iter().filter(|(rule, _)| rule == JOIN_RULE).map(|(_, l)| l).collect();
+        let lines: Vec<u64> = findings_in(&v, "app.py").into_iter().filter(|(rule, _)| rule == STR_RULE).map(|(_, l)| l).collect();
         assert_eq!(lines, vec![3, 4], "{v}");
         let rules = rule_list(&v, "python");
         for r in ["UP", "FURB", "PTH", "SIM", "python-asyncio-gather"] {
@@ -1651,11 +1651,11 @@ fn inline_suppressions_do_not_hide_findings() {
 fn range_with_three_dots_uses_the_merge_base() {
     let r = python_repo("three-dots", ">=3.12", "x = 1\n");
     git(&r.0, &["checkout", "-q", "-b", "topic"]);
-    fs::write(r.0.join("topic.py"), OLD_JOIN).unwrap();
+    fs::write(r.0.join("topic.py"), OLD_STR).unwrap();
     git(&r.0, &["add", "-A"]);
     git(&r.0, &["commit", "-q", "--no-verify", "-m", "topic"]);
     git(&r.0, &["checkout", "-q", "main"]);
-    fs::write(r.0.join("app.py"), OLD_JOIN).unwrap();
+    fs::write(r.0.join("app.py"), OLD_STR).unwrap();
     git(&r.0, &["add", "-A"]);
     git(&r.0, &["commit", "-q", "--no-verify", "-m", "main moves on"]);
     let (_, v) = scan(&r.0, &["--range", "main...topic", "--stacks", "python"]);
@@ -1677,7 +1677,7 @@ fn range_with_three_dots_uses_the_merge_base() {
 #[test]
 fn long_file_lists_are_chunked() {
     let deep = format!("{}/{}", "d".repeat(60), "e".repeat(60));
-    let files: Vec<(String, &str)> = (0..600).map(|i| (format!("{deep}/module_with_a_long_name_{i:04}.py"), OLD_JOIN)).collect();
+    let files: Vec<(String, &str)> = (0..600).map(|i| (format!("{deep}/module_with_a_long_name_{i:04}.py"), OLD_STR)).collect();
     let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
     let r = plain_repo("chunks", &refs);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
@@ -1686,7 +1686,7 @@ fn long_file_lists_are_chunked() {
         return;
     }
     assert_eq!(report["status"], "ok", "{}", report["message"]);
-    let found = v["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == JOIN_RULE).count();
+    let found = v["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == STR_RULE).count();
     assert_eq!(found, 600, "{}", report["message"]);
     assert_eq!(code, 1);
 }
@@ -1722,7 +1722,7 @@ fn powershell_suppress_message_does_not_hide_findings() {
 #[test]
 fn python_file_that_is_not_utf8_is_unscanned() {
     let r = python_repo("non-utf8", ">=3.12", "x = 1\n");
-    fs::write(r.0.join("latin.py"), b"# \xfe\xfd\nimport os\nx = os.path.join('a', 'b')\n").unwrap();
+    fs::write(r.0.join("latin.py"), b"# \xfe\xfd\nimport os\nx = str('a')\n").unwrap();
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python", "--gate"]);
     if stack_of(&v, "python")["status"] != "ok" {
         eprintln!("python: {}", stack_of(&v, "python")["message"]);
@@ -2014,7 +2014,7 @@ fn binary_changes_of_stack_files_are_scanned_whole() {
         ],
     );
     commit_all(&r.0, "base");
-    write_files(&r.0, &[("s.ps1", &ps_change), ("gen.py", OLD_JOIN.as_bytes()), ("logo.png", b"\x89PNG\0\x01")]);
+    write_files(&r.0, &[("s.ps1", &ps_change), ("gen.py", OLD_STR.as_bytes()), ("logo.png", b"\x89PNG\0\x01")]);
     commit_all(&r.0, "change");
     let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "powershell,python", "--gate"], &[]);
     assert_eq!(stack_of(&v, "powershell")["files"], serde_json::json!(["s.ps1"]), "{v}");
@@ -2027,7 +2027,7 @@ fn binary_changes_of_stack_files_are_scanned_whole() {
         assert!(findings_in(&v, "s.ps1").contains(&("PSAvoidUsingWMICmdlet".to_string(), 2)), "{v}");
     }
     if python_ok {
-        assert!(findings_in(&v, "gen.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+        assert!(findings_in(&v, "gen.py").contains(&(STR_RULE.to_string(), 3)), "{v}");
     }
     if shell_ok || python_ok {
         assert_eq!(code, 1, "{stderr}");
@@ -2043,7 +2043,7 @@ fn changed_files_the_copy_cannot_hold_are_unscanned() {
     write_files(&r.0, &[("README", b"x\n")]);
     commit_all(&r.0, "base");
     // git refuses such names in the index on Windows; a tree from another OS can hold them.
-    common::commit_tree(&r.0, "change", &[("Mod.py", OLD_JOIN.as_bytes()), ("mod.py", b"x = 1\n"), ("a:b.py", OLD_JOIN.as_bytes())]);
+    common::commit_tree(&r.0, "change", &[("Mod.py", OLD_STR.as_bytes()), ("mod.py", b"x = 1\n"), ("a:b.py", OLD_STR.as_bytes())]);
     let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &[]);
     let report = stack_of(&v, "python");
     assert_eq!(report["files"], serde_json::json!(["Mod.py", "a:b.py", "mod.py"]), "{v}");
@@ -2067,10 +2067,10 @@ fn changed_files_the_copy_cannot_hold_are_unscanned() {
         assert!(findings_in(&v, file).is_empty(), "no finding on a file that was not copied: {v}");
     }
     if !ignores_case {
-        assert!(findings_in(&v, "Mod.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+        assert!(findings_in(&v, "Mod.py").contains(&(STR_RULE.to_string(), 3)), "{v}");
     }
     if !cfg!(windows) {
-        assert!(findings_in(&v, "a:b.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+        assert!(findings_in(&v, "a:b.py").contains(&(STR_RULE.to_string(), 3)), "{v}");
     }
     let high = v["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "modern" && f["confidence"] == "high");
     assert_eq!(code, if high { 1 } else { 2 }, "{stderr}");
@@ -2083,7 +2083,7 @@ fn changed_files_the_copy_cannot_hold_are_unscanned() {
 fn tool_lines_are_turned_into_git_lines() {
     let base = "import os\n# a\rb = 1\nx = 1\n";
     let js_base = "// note\u{2028}more\nconst a = 1;\n";
-    let py_change = format!("{base}y = os.path.join('a', 'b')\n");
+    let py_change = format!("{base}y = str('a')\n");
     let js_change = format!("{js_base}var b = a;\nconsole.log(b);\n");
     let r = files_repo(
         "lone-cr",
@@ -2095,7 +2095,7 @@ fn tool_lines_are_turned_into_git_lines() {
     let py_ok = stack_of(&v, "python")["status"] == "ok";
     let js_ok = stack_of(&v, "js")["status"] == "ok";
     if py_ok {
-        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
+        assert_eq!(findings_in(&v, "app.py"), vec![(STR_RULE.to_string(), 4)], "{v}");
     }
     if js_ok {
         assert!(findings_in(&v, "app.js").contains(&("no-var".to_string(), 3)), "{v}");
@@ -2143,15 +2143,15 @@ fn empty_stacks_list_is_refused_and_left_out_stacks_are_counted() {
 /// Python stack: it is scanned whole. A rename inside one stack adds nothing.
 #[test]
 fn rename_into_a_stack_is_scanned_whole() {
-    let same = format!("{OLD_JOIN}# same\n");
-    let r = files_repo("rename", &[("pyproject.toml", PYPROJECT), ("notes.txt", OLD_JOIN), ("same.py", &same)], &[]);
+    let same = format!("{OLD_STR}# same\n");
+    let r = files_repo("rename", &[("pyproject.toml", PYPROJECT), ("notes.txt", OLD_STR), ("same.py", &same)], &[]);
     git(&r.0, &["mv", "notes.txt", "tool.py"]);
     git(&r.0, &["mv", "same.py", "moved.py"]);
     git(&r.0, &["commit", "-q", "--no-verify", "-m", "rename"]);
     let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &[]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["tool.py"]), "{v}");
     if stack_of(&v, "python")["status"] == "ok" {
-        assert_eq!(findings_in(&v, "tool.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(findings_in(&v, "tool.py"), vec![(STR_RULE.to_string(), 3)], "{v}");
         assert_eq!(code, 1, "{stderr}");
     }
 }
@@ -2191,7 +2191,7 @@ fn users_diff_settings_do_not_widen_the_changed_lines() {
         (1..=20)
             .map(|i| match i {
                 1 => "import os\n".to_string(),
-                12 => "y = os.path.join('a', 'b')\n".to_string(),
+                12 => "y = str('a')\n".to_string(),
                 5 | 9 if changed => format!("v{i} = {}\n", i * 10),
                 _ => format!("v{i} = {i}\n"),
             })
@@ -2231,12 +2231,12 @@ fn worktree_mode_leaves_dependency_and_build_folders_out() {
     write_files(
         &r.0,
         &[
-            ("app.py", b"import os\n\nx = 1\ny = os.path.join('a', 'b')\n"),
-            ("new.py", OLD_JOIN.as_bytes()),
-            ("src/bin/keep.py", OLD_JOIN.as_bytes()),
-            ("node_modules/dep/dep.py", OLD_JOIN.as_bytes()),
-            (".venv/lib/site.py", OLD_JOIN.as_bytes()),
-            ("target/debug/out.py", OLD_JOIN.as_bytes()),
+            ("app.py", b"import os\n\nx = 1\ny = str('a')\n"),
+            ("new.py", OLD_STR.as_bytes()),
+            ("src/bin/keep.py", OLD_STR.as_bytes()),
+            ("node_modules/dep/dep.py", OLD_STR.as_bytes()),
+            (".venv/lib/site.py", OLD_STR.as_bytes()),
+            ("target/debug/out.py", OLD_STR.as_bytes()),
         ],
     );
     let (code, v) = scan(&r.0, &["--stacks", "python"]);
@@ -2244,8 +2244,8 @@ fn worktree_mode_leaves_dependency_and_build_folders_out() {
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py", "new.py", "src/bin/keep.py"]), "{v}");
     assert_eq!(v["change"]["changed_lines"], 1, "{v}");
     if stack_of(&v, "python")["status"] == "ok" {
-        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
-        assert_eq!(findings_in(&v, "new.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(findings_in(&v, "app.py"), vec![(STR_RULE.to_string(), 4)], "{v}");
+        assert_eq!(findings_in(&v, "new.py"), vec![(STR_RULE.to_string(), 3)], "{v}");
         assert_eq!(code, 1);
     }
 }
@@ -2254,16 +2254,16 @@ fn worktree_mode_leaves_dependency_and_build_folders_out() {
 #[test]
 fn staged_mode_scans_the_index() {
     let r = files_repo("staged", &[("pyproject.toml", PYPROJECT), ("app.py", "import os\n\nx = 1\n")], &[]);
-    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\ny = os.path.join('a', 'b')\n")]);
+    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\ny = str('a')\n")]);
     git(&r.0, &["add", "app.py"]);
     // The work tree moves on after staging; the index stays what is scanned.
-    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\n"), ("loose.py", OLD_JOIN.as_bytes())]);
+    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\n"), ("loose.py", OLD_STR.as_bytes())]);
     let (code, v) = scan(&r.0, &["--staged", "--stacks", "python"]);
     assert_eq!((v["change"]["mode"].as_str(), v["change"]["to"].as_str()), (Some("staged"), Some("index")), "{v}");
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py"]), "{v}");
     assert_eq!(v["change"]["changed_lines"], 1, "{v}");
     if stack_of(&v, "python")["status"] == "ok" {
-        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
+        assert_eq!(findings_in(&v, "app.py"), vec![(STR_RULE.to_string(), 4)], "{v}");
         assert_eq!(code, 1);
     }
 }
@@ -2273,16 +2273,16 @@ fn staged_mode_scans_the_index() {
 #[test]
 fn unborn_head_diffs_against_the_empty_tree() {
     let r = empty_repo("unborn");
-    write_files(&r.0, &[("pyproject.toml", PYPROJECT.as_bytes()), ("staged.py", OLD_JOIN.as_bytes())]);
+    write_files(&r.0, &[("pyproject.toml", PYPROJECT.as_bytes()), ("staged.py", OLD_STR.as_bytes())]);
     git(&r.0, &["add", "pyproject.toml", "staged.py"]);
-    write_files(&r.0, &[("loose.py", OLD_JOIN.as_bytes())]);
+    write_files(&r.0, &[("loose.py", OLD_STR.as_bytes())]);
     let (_, v) = scan(&r.0, &["--stacks", "python"]);
     assert_eq!(v["change"]["from"], "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "{v}");
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["loose.py", "staged.py"]), "{v}");
     let (code, v) = scan(&r.0, &["--staged", "--stacks", "python"]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["staged.py"]), "{v}");
     if stack_of(&v, "python")["status"] == "ok" {
-        assert_eq!(findings_in(&v, "staged.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(findings_in(&v, "staged.py"), vec![(STR_RULE.to_string(), 3)], "{v}");
         assert_eq!(code, 1);
     }
 }
@@ -2294,7 +2294,7 @@ fn repo_subdir_limits_a_range_scan() {
     let r = files_repo(
         "subdir-range",
         &[("pyproject.toml", PYPROJECT), ("sub/a.py", "x = 1\n"), ("top.py", "x = 1\n")],
-        &[("sub/a.py", OLD_JOIN), ("top.py", OLD_JOIN), ("sub2/c.py", OLD_JOIN)],
+        &[("sub/a.py", OLD_STR), ("top.py", OLD_STR), ("sub2/c.py", OLD_STR)],
     );
     let (_, v) = scan(&r.0.join("sub"), &["--range", "HEAD~1..HEAD", "--stacks", "python"]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["sub/a.py"]), "{v}");
@@ -2305,7 +2305,7 @@ fn repo_subdir_limits_a_range_scan() {
 /// `safe.directory` with the work tree's top, never with a subfolder.
 #[test]
 fn git_safe_from_a_subfolder_trusts_the_top_level() {
-    let r = files_repo("git-safe", &[("sub/a.py", "x = 1\n")], &[("sub/a.py", OLD_JOIN)]);
+    let r = files_repo("git-safe", &[("sub/a.py", "x = 1\n")], &[("sub/a.py", OLD_STR)]);
     let sub = r.0.join("sub");
     // git's own switch for "owned by someone else" (its test suite uses it).
     // The machine's git config stays out: GitHub's Ubuntu image trusts every
@@ -2335,7 +2335,7 @@ fn no_arguments_is_a_usage_error() {
 /// (the stack ended as an internal error).
 #[test]
 fn a_huge_timeout_is_no_panic() {
-    let r = python_repo("huge-timeout", ">=3.12", OLD_JOIN);
+    let r = python_repo("huge-timeout", ">=3.12", OLD_STR);
     let (code, v, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python", "--timeout", "18446744073709551615"], &[]);
     let report = stack_of(&v, "python");
     assert_ne!(report["status"], "error", "{v}");
@@ -2347,11 +2347,11 @@ fn a_huge_timeout_is_no_panic() {
 /// `.pyw` (a Python script without a console) belongs to the Python stack.
 #[test]
 fn pyw_files_are_python() {
-    let r = python_repo_with("pyw", ">=3.12", "x = 1\n", &[("gui.pyw", OLD_JOIN)]);
+    let r = python_repo_with("pyw", ">=3.12", "x = 1\n", &[("gui.pyw", OLD_STR)]);
     let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
     assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py", "gui.pyw"]), "{v}");
     if stack_of(&v, "python")["status"] == "ok" {
-        assert_eq!(findings_in(&v, "gui.pyw"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(findings_in(&v, "gui.pyw"), vec![(STR_RULE.to_string(), 3)], "{v}");
         assert_eq!(code, 1);
     }
 }

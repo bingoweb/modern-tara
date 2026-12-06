@@ -184,14 +184,14 @@ fn have_python() -> bool {
     missing.is_empty()
 }
 
-/// `os.path.join` is PTH118, a high-confidence modern finding on any Python.
-const OLD_PY: &str = "import os\n\nprint(\"a\")\nprint(os.path.join(\"x\", \"y\"))\n";
+/// `str("x")` is UP018, a high-confidence modern finding on any Python (its fix is safe).
+const OLD_PY: &str = "import os\n\nprint(\"a\")\nprint(str(\"x\"))\n";
 
 #[test]
 fn other_tools_notebooks_and_stray_arguments_say_nothing() {
     let s = Scratch::new("other-tools");
     committed(&s.repo(), &[("app.py", OLD_PY)]);
-    write(&s.repo(), &[("app.py", &format!("{OLD_PY}print(os.path.join(\"p\", \"q\"))\n"))]);
+    write(&s.repo(), &[("app.py", &format!("{OLD_PY}print(str(\"q\"))\n"))]);
     let file = s.file("app.py").to_string_lossy().into_owned();
     for tool in ["Bash", "Read", "Grep", "NotebookEdit", "TodoWrite"] {
         s.run(&[], &payload(tool, &file, &s.repo()), &[]).assert_silent();
@@ -261,7 +261,7 @@ fn ignored_files_and_untracked_dependency_or_build_output_say_nothing() {
     for rel in ["target/kept.py", "bin/kept.py", "obj/kept.py", "src/new.py", "src/bin/new.py"] {
         write(&s.repo(), &[(rel, OLD_PY)]);
         let text = s.edit("Write", rel).context();
-        assert!(text.contains(&format!("\n{rel}:4 PTH118: ")), "{rel}: {text}");
+        assert!(text.contains(&format!("\n{rel}:4 UP018: ")), "{rel}: {text}");
     }
     assert_eq!(s.log(), "", "{}", s.log());
 }
@@ -321,7 +321,7 @@ fn a_file_a_link_leads_out_of_the_work_tree_says_nothing() {
         return;
     }
     let real = s.run(&[], &payload("Edit", &other.join("lib").join("app.py").to_string_lossy(), &other), &[]);
-    assert!(real.context().contains("\nlib/app.py:4 PTH118: "), "{}", real.stdout);
+    assert!(real.context().contains("\nlib/app.py:4 UP018: "), "{}", real.stdout);
 }
 
 /// The path as written may differ from the file's in letter case. Where the
@@ -342,7 +342,7 @@ fn a_path_in_another_letter_case_is_the_file_where_case_is_ignored() {
         return;
     }
     let run = s.run(&[], &payload("Edit", &shouted.to_string_lossy(), &s.repo()), &[]);
-    assert!(run.context().contains("\nsrc/app.py:4 PTH118: "), "{}", run.stdout);
+    assert!(run.context().contains("\nsrc/app.py:4 UP018: "), "{}", run.stdout);
     assert_eq!(s.log(), "");
 }
 
@@ -361,7 +361,7 @@ fn a_rename_that_changes_only_the_letter_case_is_scanned() {
     write(&s.repo(), &[("app.py", OLD_PY)]);
     let context = s.edit("Edit", "app.py").context();
     let name = if cfg!(windows) { "App.py" } else { "app.py" };
-    assert!(context.contains(&format!(" in {name} on changed lines")) && context.contains(&format!("\n{name}:4 PTH118: ")), "{context}");
+    assert!(context.contains(&format!(" in {name} on changed lines")) && context.contains(&format!("\n{name}:4 UP018: ")), "{context}");
     assert_eq!(s.log(), "");
 }
 
@@ -405,7 +405,7 @@ fn rust_go_csharp_powershell_and_other_files_say_nothing() {
 }
 
 /// A stack that ends in `error` prints nothing, even next to findings: ruff
-/// reports PTH118, then the python stack fails on a home without its
+/// reports UP018, then the python stack fails on a home without its
 /// catalogue rules (`rules/python.yml`).
 #[test]
 fn a_stack_that_ends_in_error_says_nothing() {
@@ -447,9 +447,9 @@ fn a_component_prints_one_stack_findings_when_the_other_leaves_it_unscanned() {
     assert!(log.contains("css left src/Old.vue unscanned: ") && log.contains("stylus"), "{log}");
 }
 
-/// The edit's lines against HEAD: the twelve new `os.path.join` calls (ten
+/// The edit's lines against HEAD: the twelve new `str()` calls (ten
 /// listed, two counted), the low-confidence `asyncio.gather` counted, the
-/// committed `os.path.join` on line 5 left out. The same with a relative
+/// committed `str()` call on line 5 left out. The same with a relative
 /// path and `MultiEdit`.
 #[test]
 fn a_planted_construct_on_a_changed_line_is_reported() {
@@ -458,9 +458,9 @@ fn a_planted_construct_on_a_changed_line_is_reported() {
     }
     let s = Scratch::new("planted");
     committed(&s.repo(), &[("src/app.py", OLD_PY)]);
-    let mut text = String::from("import asyncio\nimport os\n\nprint(\"a\")\nprint(os.path.join(\"x\", \"y\"))\n");
+    let mut text = String::from("import asyncio\nimport os\n\nprint(\"a\")\nprint(str(\"x\"))\n");
     for i in 0..12 {
-        writeln!(text, "print(os.path.join(\"p\", \"{i}\"))").unwrap();
+        writeln!(text, "print(str(\"{i}\"))").unwrap();
     }
     text.push_str("async def m(a, b):\n    await asyncio.gather(a, b)\n");
     write(&s.repo(), &[("src/app.py", &text)]);
@@ -469,7 +469,7 @@ fn a_planted_construct_on_a_changed_line_is_reported() {
     let lines: Vec<&str> = context.lines().collect();
     assert_eq!(lines[0], "modern-tara: 12 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:", "{context}");
     for (i, line) in lines[1..=10].iter().enumerate() {
-        assert!(line.starts_with(&format!("src/app.py:{} PTH118: ", i + 6)) && line.contains("os.path.join"), "{context}");
+        assert!(line.starts_with(&format!("src/app.py:{} UP018: ", i + 6)) && line.contains("`str`"), "{context}");
     }
     assert_eq!(&lines[11..], ["… and 2 more", "Also on changed lines, not listed: 1 low-confidence finding(s)."], "{context}");
     assert_eq!(s.log(), "");
@@ -497,10 +497,10 @@ fn the_same_construct_on_an_unchanged_line_says_nothing() {
 #[test]
 fn an_unchanged_file_starts_no_scan_and_a_broken_waiver_file_is_logged() {
     let s = Scratch::new("broken-waivers");
-    committed(&s.repo(), &[("modern-tara.toml", "[[waiver]]\nrule = \"PTH118\"\nbogus = 1\n"), ("app.py", OLD_PY)]);
+    committed(&s.repo(), &[("modern-tara.toml", "[[waiver]]\nrule = \"UP018\"\nbogus = 1\n"), ("app.py", OLD_PY)]);
     s.edit("Edit", "app.py").assert_silent();
     assert_eq!(s.log(), "", "a scan would have read the broken file");
-    write(&s.repo(), &[("app.py", &format!("{OLD_PY}print(os.path.join(\"p\", \"q\"))\n"))]);
+    write(&s.repo(), &[("app.py", &format!("{OLD_PY}print(str(\"q\"))\n"))]);
     s.edit("Edit", "app.py").assert_silent();
     let log = s.log();
     assert_eq!(log.lines().count(), 1, "{log}");
@@ -514,11 +514,11 @@ fn waivers_are_honoured() {
         return;
     }
     let s = Scratch::new("waived");
-    let waiver = "[[waiver]]\nrule = \"PTH118\"\npaths = [\"src/*.py\"]\nreason = \"pathlib comes with the next series\"\n";
+    let waiver = "[[waiver]]\nrule = \"UP018\"\npaths = [\"src/*.py\"]\nreason = \"pathlib comes with the next series\"\n";
     committed(&s.repo(), &[("modern-tara.toml", waiver), ("src/app.py", "print(1)\n"), ("other/app.py", "print(1)\n")]);
     write(&s.repo(), &[("src/app.py", OLD_PY), ("other/app.py", OLD_PY)]);
     s.edit("Write", "src/app.py").assert_silent();
-    assert!(s.edit("Write", "other/app.py").context().contains("\nother/app.py:4 PTH118: "), "the waiver's paths only");
+    assert!(s.edit("Write", "other/app.py").context().contains("\nother/app.py:4 UP018: "), "the waiver's paths only");
     assert_eq!(s.log(), "");
 }
 

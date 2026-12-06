@@ -23,8 +23,8 @@ const CHECK: &str = "Runner check";
 const CHOOSE: &str = "Choose the range";
 const DOWNLOAD: &str = "Download and verify modern-tara";
 const SCAN: &str = "Scan";
-/// A Python file with one high-confidence modern finding (ruff PTH118).
-const RED: &str = "import os.path\n\nprint(os.path.join(\"a\", \"b\"))\n";
+/// A Python file with one high-confidence modern finding (ruff UP018, whose fix is safe).
+const RED: &str = "import os.path\n\nprint(str(\"a\"))\n";
 
 fn available() -> bool {
     let ok = |program: &str, args: &[&str]| Command::new(program).args(args).output().is_ok_and(|o| o.status.success());

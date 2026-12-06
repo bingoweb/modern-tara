@@ -24,13 +24,16 @@ impl Kind {
     }
 }
 
-/// How sure the rule is that the old form should change. `--gate` stops
-/// only on `High` `modern` findings.
+/// Whether the finding's fix can be applied without a human judging it.
+/// `--gate` stops only on `High` `modern` findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
-    /// A rule engine's own rule, or a catalogue rule that matches the old form exactly.
+    /// The fix is exact, mechanical and behaviour-preserving: the tool's own
+    /// safe fix (ruff `safe`, clippy `MachineApplicable`, an `ESLint` autofix,
+    /// a Roslyn code fix), or a catalogue rule that matches the old form exactly.
     High,
-    /// A catalogue heuristic: the old form is often right where it is.
+    /// Anything a human must judge: no fix, an unsafe or partial one, or a
+    /// catalogue heuristic where the old form is often right where it is.
     Low,
 }
 

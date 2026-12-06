@@ -24,7 +24,7 @@ Hiçbir kuralın yakalamadığı birkaç kalıp için ast-grep kuralları da var
 - **needs-newer**: daha iyi yapı var ama sürüm sabitini yükseltmek gerekiyor; bulgu, hangi sabitin neye çıkacağını da söyler.
 - **baseline**: kullanılan bir özellik, projenin hedeflediği tarayıcılarda ya da Node sürümünde henüz olmayabilir.
 
-Her bulgunun bir de güven düzeyi var. Kural motorlarından gelenler kesin, sezgisel kalıplar düşük güvenli sayılır.
+Her bulgunun bir de güven düzeyi var. Yalnızca düzeltmesi birebir, mekanik ve kodun davranışını değiştirmeyen bulgular kesin sayılır: aracın kendi güvenli düzeltmesi olanlar (ruff'ın `safe` düzeltmesi, clippy'nin `MachineApplicable` önerisi, ESLint'in otomatik düzeltmesi gibi) ve eski biçimi birebir yakalayan ast-grep kuralları. Bir insanın değerlendirmesi gereken her bulgunun güven düzeyi düşüktür.
 
 ## Kullanım
 
@@ -34,7 +34,7 @@ modern-tara scan --repo . --range origin/main..HEAD --gate
 modern-tara scan --repo . --files src/app.py --all-lines
 ```
 
-`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` ve düşük güvenli bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
+`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
 
 Kısa yazılışlar: `-q` (`--quiet`), `-V` ve `version` (`--version`), `-h` ve `help` (`--help`). Değer alan bir seçenek iki kez verilirse komut 2 ile çıkar; `--seçenek=değer` biçimi de kabul edilir.
 
@@ -50,7 +50,7 @@ expires = "2027-03-01"
 
 ## Claude Code kancası
 
-Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS ya da Python dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# taraması projeyi derlediği için, PowerShell taraması da kesin `modern` bulgu vermediği için (WMI kuralı düşük güvenli, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (yapılandırma dosyalarını bulmak için deponun dosya listesi yine okunur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
+Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS ya da Python dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# taraması projeyi derlediği için, PowerShell taraması da kesin `modern` bulgu vermediği için (WMI kuralının güven düzeyi düşük, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (yapılandırma dosyalarını bulmak için deponun dosya listesi yine okunur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
 
 `~/.claude/settings.json` içinde:
 
