@@ -99,6 +99,8 @@ runs:
               }
             }
           }
+          # GIT_CONFIG would make git config read that one file only, hiding the global and system extraheaders.
+          Remove-Item Env:GIT_CONFIG -ErrorAction Ignore
           $origins = @(Get-HeaderOrigin)
           $files = @()
           # The scanned checkout's own config (git finds it through a .git file and commondir too).

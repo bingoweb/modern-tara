@@ -917,17 +917,10 @@ fn checkout(work: &Work, name: &str) -> PathBuf {
     repo
 }
 
-/// The runner check of an opted-in `pull_request_target` job whose
-/// workspace is `repo`, the machine's git config (`config`) kept out, `extra` added.
+/// The runner check of an opted-in `pull_request_target` job in `repo`, the
+/// machine's git config (`config`) kept out, `extra` added (a name in `extra` wins).
 fn opted_in_check(work: &Work, config: &str, repo: &Path, extra: &[(&str, &str)]) -> Run {
-    let workspace = repo.display().to_string();
-    let mut env = vec![
-        ("GITHUB_EVENT_NAME", "pull_request_target"),
-        ("MT_ALLOW_PRT", "true"),
-        ("GIT_CONFIG_GLOBAL", config),
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GITHUB_WORKSPACE", workspace.as_str()),
-    ];
+    let mut env = vec![("GITHUB_EVENT_NAME", "pull_request_target"), ("MT_ALLOW_PRT", "true"), ("GIT_CONFIG_GLOBAL", config), ("GIT_CONFIG_NOSYSTEM", "1")];
     env.extend_from_slice(extra);
     run_step(work, CHECK, repo, &env)
 }
@@ -1041,9 +1034,7 @@ fn pull_request_target_opt_in_reads_every_file_a_token_could_be_in() {
     git(&after, &["config", "--add", ELSEWHERE, &slashed(&second)]);
     refused(&work, &config, &after, &[], "second.config");
 
-    // A file git cannot read is no proof of "no credential". (A checkout git
-    // refuses to open for dubious ownership stops the same way, but a test
-    // cannot give a folder another owner without admin rights.)
+    // A malformed include is no proof of "no credential".
     let broken = work.path("broken.config");
     fs::write(&broken, "garbage[[\n").unwrap();
     let unread = checkout(&work, "unread");
@@ -1066,6 +1057,25 @@ fn pull_request_target_opt_in_reads_every_file_a_token_could_be_in() {
     let run = opted_in_check(&work, &config, &clean, &[]);
     assert_eq!(run.code, 0, "{}", run.out);
 
+    // A job-level GIT_CONFIG would make git read that one file only, hiding
+    // the global config's extraheader.
+    let global = work.path("global-creds.gitconfig");
+    credential_config(&global, None);
+    let global_text = global.display().to_string();
+    let only = work.path("only.gitconfig");
+    fs::write(&only, "").unwrap();
+    let only_text = only.display().to_string();
+    refused(&work, &config, &clean, &[("GIT_CONFIG_GLOBAL", global_text.as_str()), ("GIT_CONFIG", only_text.as_str())], "global-creds.gitconfig");
+
+    // A checkout git refuses to open (owned by another user) may still hold
+    // a token in its .git/config: the check stops, it never passes.
+    let foreign = checkout(&work, "foreign");
+    git(&foreign, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    let run = opted_in_check(&work, &config, &foreign, &[("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("rev-parse") && run.out.contains("did not run"), "{}", run.out);
+    assert!(!run.out.contains(TOKEN), "the credential must not be printed: {}", run.out);
+
     // Another checkout of the job made with v6 and later keeps its token in
     // RUNNER_TEMP, under the name actions/checkout gives it.
     credential_config(&work.path("runner").join("git-credentials-0d1e.config"), None);
@@ -1082,10 +1092,18 @@ fn pull_request_target_opt_in_reads_a_worktree_checkout() {
     let work = Work::new();
     let config = isolated_git_config(&work);
     let shared = checkout(&work, "shared");
-    git(&shared, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
     let wt = work.path("wt");
     git(&shared, &["worktree", "add", "-q", &slashed(&wt), "-b", "wt"]);
+    // The direct one: git's own view from the worktree finds it.
+    git(&shared, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
     refused(&work, &config, &wt, &[], &named(&shared.join(".git").join("config")));
+    // Behind an include whose condition never holds, only reading the common
+    // folder's config (not the worktree's own folder) finds it.
+    git(&shared, &["config", "--unset-all", "http.extraheader"]);
+    let creds = work.path("shared-creds.config");
+    credential_config(&creds, None);
+    git(&shared, &["config", ELSEWHERE, &slashed(&creds)]);
+    refused(&work, &config, &wt, &[], "shared-creds.config");
 
     let pointer = work.path("pointer");
     fs::create_dir_all(&pointer).unwrap();
