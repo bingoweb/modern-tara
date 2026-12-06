@@ -1,7 +1,7 @@
 //! Python: ruff's stable UP, FURB, PTH and SIM rules, and the families that
 //! turn long code into a shorter construct (`SHORTENING`), at the project's
-//! `requires-python`, then at 3.15; findings only the newer targets show are
-//! `needs-newer`, with the first version that enables them.
+//! Python pin (see [`pin_for`]), then at 3.15; findings only the newer targets
+//! show are `needs-newer`, with the first version that enables them.
 
 use super::{Ctx, astgrep};
 use crate::change::{self, Change};
@@ -21,10 +21,40 @@ const SHORTENING: [&str; 13] =
 /// Oldest target ruff accepts.
 const RUFF_MIN: (u32, u32) = (3, 7);
 
+/// What a Python pin is called in an `upgrade`, and how its new value reads.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PinKind {
+    /// `target-version` of the nearest ruff config; the value reads `py312`.
+    RuffTarget,
+    RequiresPython,
+    Poetry,
+    SetupCfg,
+    PythonVersionFile,
+    Unknown,
+}
+
+impl PinKind {
+    fn name(self) -> &'static str {
+        match self {
+            PinKind::RuffTarget => "ruff target-version",
+            PinKind::RequiresPython | PinKind::Unknown => "requires-python",
+            PinKind::Poetry => "poetry python",
+            PinKind::SetupCfg => "setup.cfg python_requires",
+            PinKind::PythonVersionFile => ".python-version",
+        }
+    }
+
+    /// The pin's value that would enable `(major, minor)`.
+    fn value_for(self, (major, minor): (u32, u32)) -> String {
+        if self == PinKind::RuffTarget { format!("py{major}{minor}") } else { format!(">={major}.{minor}") }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Pin {
-    /// Where it came from: `pyproject.toml path`, `.python-version path`, or "".
+    /// Where it came from: the file's path (`pyproject.toml`, `.python-version`, ...), or "".
     source: String,
+    kind: PinKind,
     spec: String,
     min: Option<(u32, u32)>,
 }
@@ -89,7 +119,10 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
             let newest_hits = match ruff_run(ctx, &ruff, &copy, members, NEWEST_PYTHON) {
                 Ok((h, _)) => h,
                 Err(e) => {
-                    report.note(format!("needs-newer pass failed: {e}"));
+                    report.warn(format!(
+                        "python: the needs-newer pass (ruff at py{}{}) failed, so there are no needs-newer findings for {}: {e}",
+                        NEWEST_PYTHON.0, NEWEST_PYTHON.1, pin.source
+                    ));
                     continue;
                 }
             };
@@ -106,13 +139,12 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
                     }
                 }
             }
-            let pin_name = if pin.source.ends_with(".python-version") { ".python-version" } else { "requires-python" };
             for h in &extra {
                 let to = first_seen.get(&h.key()).copied().unwrap_or(NEWEST_PYTHON);
                 let upgrade = Upgrade {
-                    pin: pin_name.into(),
+                    pin: pin.kind.name().into(),
                     from: pin.spec.clone(),
-                    to: format!(">={}.{}", to.0, to.1),
+                    to: pin.kind.value_for(to),
                     note: format!("ruff reports it from target py{}{}; newest stable Python is {}.{}", to.0, to.1, NEWEST_PYTHON.0, NEWEST_PYTHON.1),
                 };
                 report.findings.push(h.finding(Kind::NeedsNewer, Some(upgrade)));
@@ -120,22 +152,29 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         }
     }
 
+    // The catalogue rules are part of the scan: without them the stack is not clean.
+    let rule_ids = astgrep::rule_ids(&ctx.home, "requires-python");
+    if !ctx.home.join("rules").join("python.yml").is_file() || rule_ids.is_empty() {
+        report.fail(format!("{}: rules/python.yml is missing or has no requires-python rule, so the catalogue rules cannot run.", ctx.home.display()));
+        return report;
+    }
     match astgrep::scan(ctx, &copy, files) {
         Ok(Some(matches)) => {
-            report.ran(astgrep::rule_ids(&ctx.home, "requires-python"));
+            report.ran(rule_ids);
             for m in matches.into_iter().filter(|m| m.gate == "requires-python") {
                 let pin = pin_for(ctx.change, &m.file);
                 let min = pins::major_minor(&m.min);
                 let below = matches!((pin.min, min), (Some(have), Some(need)) if have < need);
                 let note = format!("newest stable Python is {}.{}", NEWEST_PYTHON.0, NEWEST_PYTHON.1);
                 let mut f = astgrep::to_finding("python", m, Some(&pin.spec), below, &note);
-                if let Some(u) = &mut f.upgrade {
-                    u.to = format!(">={}", u.to);
+                if let (Some(u), Some(to)) = (&mut f.upgrade, min) {
+                    u.pin = pin.kind.name().into();
+                    u.to = pin.kind.value_for(to);
                 }
                 report.findings.push(f);
             }
         }
-        Ok(None) => report.note("ast-grep not found: catalogue rules skipped."),
+        Ok(None) => report.fail("ast-grep not found: the catalogue rules cannot run (install it with scripts/install-tools.ps1 or scripts/install-tools.sh)."),
         Err(e) => report.fail(e),
     }
     report
@@ -236,26 +275,92 @@ fn lint_failures(stderr: &str, files: &[String]) -> Vec<(String, String)> {
     failures.filter_map(|f| files.iter().find_map(|file| f.strip_prefix(&format!("{file}: ")).map(|why| (file.clone(), why.to_string())))).collect()
 }
 
-/// Nearest `pyproject.toml` with `requires-python`, else `.python-version`.
+/// The Python a file is written for. The first source that applies wins:
+///
+/// 1. `target-version` of the ruff config ruff itself would load for the file
+///    (`.ruff.toml`, `ruff.toml`, else `pyproject.toml` with a `[tool.ruff]`
+///    table, in the nearest folder that has one; `extend` is followed). ruff
+///    takes it over `requires-python`, so the pin does too, and the scan's
+///    `ruff --isolated` would not read it.
+/// 2. then folder by folder from the file's own up: `pyproject.toml`
+///    `project.requires-python`, `[tool.poetry.dependencies] python`,
+///    `setup.cfg` `[options] python_requires`, `.python-version`.
+///
+/// A value that cannot be read falls through to the next source; no source
+/// at all is "unknown" (assumed newest).
 fn pin_for(change: &Change, file: &str) -> Pin {
-    for dir in change::ancestors(change::parent(file)) {
-        let pyproject = change::join(&dir, "pyproject.toml");
-        if change.exists(&pyproject)
-            && let Some(text) = change.read_text(&pyproject)
-            && let Ok(table) = text.parse::<toml::Table>()
-            && let Some(spec) = table.get("project").and_then(|p| p.get("requires-python")).and_then(|v| v.as_str())
-        {
-            return Pin { source: pyproject, spec: spec.to_string(), min: pins::requires_python_min(spec) };
+    let dirs = change::ancestors(change::parent(file));
+    if let Some(pin) = ruff_target_pin(change, &dirs) {
+        return pin;
+    }
+    for dir in &dirs {
+        let pyproject = change::join(dir, "pyproject.toml");
+        let table = change.exists(&pyproject).then(|| change.read_text(&pyproject)).flatten().and_then(|t| t.parse::<toml::Table>().ok());
+        if let Some(table) = &table {
+            if let Some(spec) = table.get("project").and_then(|p| p.get("requires-python")).and_then(|v| v.as_str()) {
+                return Pin { source: pyproject, kind: PinKind::RequiresPython, spec: spec.to_string(), min: pins::requires_python_min(spec) };
+            }
+            let python = table.get("tool").and_then(|t| t.get("poetry")).and_then(|p| p.get("dependencies")).and_then(|d| d.get("python"));
+            let spec = python.and_then(|v| v.as_str().or_else(|| v.get("version")?.as_str()));
+            if let Some(spec) = spec
+                && let Some(min) = pins::poetry_python_min(spec)
+            {
+                return Pin { source: pyproject, kind: PinKind::Poetry, spec: spec.to_string(), min: Some(min) };
+            }
         }
-        let pv = change::join(&dir, ".python-version");
+        let setup_cfg = change::join(dir, "setup.cfg");
+        if change.exists(&setup_cfg)
+            && let Some(spec) = change.read_text(&setup_cfg).and_then(|t| pins::setup_cfg_python_requires(&t))
+            && let Some(min) = pins::requires_python_min(&spec)
+        {
+            return Pin { source: setup_cfg, kind: PinKind::SetupCfg, spec, min: Some(min) };
+        }
+        let pv = change::join(dir, ".python-version");
         if change.exists(&pv)
             && let Some(text) = change.read_text(&pv)
         {
             let min = pins::python_version_file(&text);
-            return Pin { source: pv, spec: text.lines().next().unwrap_or("").trim().to_string(), min };
+            return Pin { source: pv, kind: PinKind::PythonVersionFile, spec: text.lines().next().unwrap_or("").trim().to_string(), min };
         }
     }
-    Pin { source: String::new(), spec: "unknown".into(), min: None }
+    Pin { source: String::new(), kind: PinKind::Unknown, spec: "unknown".into(), min: None }
+}
+
+/// The `target-version` of the nearest ruff config of `dirs` (nearest first).
+fn ruff_target_pin(change: &Change, dirs: &[String]) -> Option<Pin> {
+    for dir in dirs {
+        for name in [".ruff.toml", "ruff.toml", "pyproject.toml"] {
+            let path = change::join(dir, name);
+            if !change.exists(&path) {
+                continue;
+            }
+            let Some(table) = ruff_table(change, &path) else { continue };
+            // ruff does not merge with a farther config: this one decides.
+            let (source, spec) = target_version(change, path, &table, 0)?;
+            let min = pins::ruff_target_version(&spec)?;
+            return Some(Pin { source, kind: PinKind::RuffTarget, spec, min: Some(min) });
+        }
+    }
+    None
+}
+
+/// The ruff settings of a config file: the whole `ruff.toml`, or the
+/// `[tool.ruff]` table of a `pyproject.toml` (none without one).
+fn ruff_table(change: &Change, path: &str) -> Option<toml::Table> {
+    let table: toml::Table = change.read_text(path)?.parse().ok()?;
+    if change::file_name(path) == "pyproject.toml" { table.get("tool")?.get("ruff")?.as_table().cloned() } else { Some(table) }
+}
+
+/// `target-version` of `table`, else of the file its `extend` names (inside
+/// the repository, at most 8 deep): `(config path, value)`.
+fn target_version(change: &Change, path: String, table: &toml::Table, depth: u32) -> Option<(String, String)> {
+    if let Some(v) = table.get("target-version").and_then(|v| v.as_str()) {
+        return Some((path, v.to_string()));
+    }
+    let extend = table.get("extend").and_then(|v| v.as_str()).filter(|_| depth < 8)?;
+    let next = change::normalize(&change::join(change::parent(&path), extend))?;
+    let base = ruff_table(change, &next).filter(|_| change.exists(&next))?;
+    target_version(change, next, &base, depth + 1)
 }
 
 #[cfg(test)]
@@ -274,6 +379,124 @@ mod tests {
         assert_eq!(confidence_for("UP006", false), Confidence::High);
         assert_eq!(confidence_for("PTH118", false), Confidence::High);
         assert_eq!(confidence_for("SIM108", false), Confidence::High);
+    }
+
+    #[test]
+    fn poetry_constraints_give_their_lower_bound() {
+        let min = pins::poetry_python_min;
+        assert_eq!(min("^3.8"), Some((3, 8)));
+        assert_eq!(min("^3.8.1"), Some((3, 8)));
+        assert_eq!(min("^3"), Some((3, 0)));
+        assert_eq!(min("~3.9"), Some((3, 9)));
+        assert_eq!(min("~=3.10"), Some((3, 10)));
+        assert_eq!(min(">=3.8,<4.0"), Some((3, 8)));
+        assert_eq!(min(">=3.8 <4.0"), Some((3, 8)));
+        assert_eq!(min(">= 3.9, < 4"), Some((3, 9)));
+        assert_eq!(min(">3.8"), Some((3, 8)));
+        assert_eq!(min("3.11.*"), Some((3, 11)));
+        assert_eq!(min("3.11"), Some((3, 11)));
+        assert_eq!(min("==3.12"), Some((3, 12)));
+        assert_eq!(min("^3.9 || ^3.11"), Some((3, 9)));
+        assert_eq!(min(">=3.8,!=3.9.0,<4"), Some((3, 8)));
+        // No lower bound: unknown, never a guess.
+        assert_eq!(min("*"), None);
+        assert_eq!(min("<4"), None);
+        assert_eq!(min(">=3.8 || <3"), None);
+        assert_eq!(min(""), None);
+        assert_eq!(min("not a version"), None);
+    }
+
+    #[test]
+    fn ruff_target_versions_and_setup_cfg() {
+        assert_eq!(pins::ruff_target_version("py38"), Some((3, 8)));
+        assert_eq!(pins::ruff_target_version("py312"), Some((3, 12)));
+        assert_eq!(pins::ruff_target_version(" py315 "), Some((3, 15)));
+        assert_eq!(pins::ruff_target_version("py3"), None);
+        assert_eq!(pins::ruff_target_version("3.12"), None);
+        assert_eq!(pins::ruff_target_version("pyx12"), None);
+        let cfg = "[metadata]\npython_requires = >=3.1\n\n[options]\nzip_safe = False\nPython-Requires : >=3.9 , <4\n";
+        assert_eq!(pins::setup_cfg_python_requires(cfg).as_deref(), Some(">=3.9 , <4"));
+        assert_eq!(pins::setup_cfg_python_requires("[options]\npython_requires = >=3.8\n").as_deref(), Some(">=3.8"));
+        assert_eq!(pins::setup_cfg_python_requires("[metadata]\npython_requires = >=3.8\n"), None);
+        assert_eq!(pins::setup_cfg_python_requires("[options]\npython_requires =\n"), None);
+    }
+
+    /// `pin_for` over a plain folder holding `files`: `(kind name, spec, min)`.
+    fn pin_in(files: &[(&str, &str)], file: &str) -> (&'static str, String, Option<(u32, u32)>) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("usta-mt-rustpy-pin-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in files {
+            let target = dir.join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, text).unwrap();
+        }
+        let change = Change::new(dir.clone(), crate::change::Source::Dir, BTreeMap::new(), Value::Null);
+        let pin = pin_for(&change, file);
+        let _ = std::fs::remove_dir_all(&dir);
+        (pin.kind.name(), pin.spec, pin.min)
+    }
+
+    #[test]
+    fn the_pin_follows_ruff_then_requires_python_then_poetry_then_setup_cfg_then_python_version() {
+        let requires = ("pyproject.toml", "[project]\nrequires-python = \">=3.10\"\n");
+        let poetry = ("pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.9\"\n");
+        let setup = ("setup.cfg", "[options]\npython_requires = >=3.8\n");
+        let version = (".python-version", "3.7.2\n");
+        assert_eq!(pin_in(&[poetry_in_same(), setup, version], "a.py"), ("requires-python", ">=3.10".into(), Some((3, 10))));
+        assert_eq!(pin_in(&[poetry, setup, version], "a.py"), ("poetry python", "^3.9".into(), Some((3, 9))));
+        assert_eq!(pin_in(&[setup, version], "a.py"), ("setup.cfg python_requires", ">=3.8".into(), Some((3, 8))));
+        assert_eq!(pin_in(&[version], "a.py"), (".python-version", "3.7.2".into(), Some((3, 7))));
+        assert_eq!(pin_in(&[], "a.py"), ("requires-python", "unknown".into(), None));
+        // Poetry's `python = { version = ... }` table form.
+        let table = ("pyproject.toml", "[tool.poetry.dependencies]\npython = { version = \"~3.11\" }\n");
+        assert_eq!(pin_in(&[table], "a.py").2, Some((3, 11)));
+        // The nearest folder wins, not the strongest source.
+        assert_eq!(pin_in(&[requires, ("sub/.python-version", "3.8\n")], "sub/a.py").0, ".python-version");
+        // A pyproject.toml that gives no Python falls through.
+        assert_eq!(pin_in(&[("pyproject.toml", "[project]\nname = \"x\"\n"), version], "a.py").0, ".python-version");
+    }
+
+    fn poetry_in_same() -> (&'static str, &'static str) {
+        // Both `project.requires-python` and Poetry's table in one file: requires-python wins.
+        ("pyproject.toml", "[project]\nrequires-python = \">=3.10\"\n[tool.poetry.dependencies]\npython = \"^3.9\"\n")
+    }
+
+    #[test]
+    fn ruff_target_version_is_read_from_the_config_ruff_would_load() {
+        let requires = ("pyproject.toml", "[project]\nrequires-python = \">=3.13\"\n");
+        let spec = |files: &[(&str, &str)], file: &str| pin_in(files, file);
+        let ruff = |text: &'static str| ("ruff.toml", text);
+        assert_eq!(spec(&[requires, ruff("target-version = \"py38\"\n")], "a.py"), ("ruff target-version", "py38".into(), Some((3, 8))));
+        // `.ruff.toml` is read before `ruff.toml`, which is read before pyproject.toml.
+        assert_eq!(spec(&[ruff("target-version = \"py38\"\n"), (".ruff.toml", "target-version = \"py310\"\n")], "a.py").2, Some((3, 10)));
+        let tool = ("pyproject.toml", "[project]\nrequires-python = \">=3.13\"\n[tool.ruff]\ntarget-version = \"py39\"\n");
+        assert_eq!(spec(&[tool], "a.py").2, Some((3, 9)));
+        assert_eq!(spec(&[tool, ruff("target-version = \"py311\"\n")], "a.py").2, Some((3, 11)), "ruff.toml before pyproject.toml");
+        // A pyproject.toml without [tool.ruff] is not a ruff config.
+        assert_eq!(spec(&[requires], "a.py").0, "requires-python");
+        // A config without target-version leaves the choice to requires-python, and a farther config is not merged in.
+        let no_target = ("pyproject.toml", "[project]\nrequires-python = \">=3.13\"\n[tool.ruff]\nline-length = 100\n");
+        assert_eq!(
+            spec(&[no_target, ruff("target-version = \"py38\"\n")], "sub/a.py"),
+            ("ruff target-version", "py38".into(), Some((3, 8))),
+            "ruff.toml is read before pyproject.toml in the same folder"
+        );
+        assert_eq!(spec(&[no_target], "a.py").0, "requires-python");
+        assert_eq!(spec(&[("sub/ruff.toml", "line-length = 100\n"), ruff("target-version = \"py38\"\n"), requires], "sub/a.py").0, "requires-python");
+        // `extend` is followed inside the repository.
+        let child = ("sub/ruff.toml", "extend = \"../base.toml\"\nline-length = 90\n");
+        assert_eq!(spec(&[child, ("base.toml", "target-version = \"py312\"\n")], "sub/a.py").2, Some((3, 12)));
+        // An unreadable target-version is no pin.
+        assert_eq!(spec(&[requires, ruff("target-version = \"nope\"\n")], "a.py").0, "requires-python");
+    }
+
+    #[test]
+    fn a_pin_names_itself_and_its_new_value() {
+        assert_eq!(PinKind::RuffTarget.value_for((3, 12)), "py312");
+        assert_eq!(PinKind::Poetry.value_for((3, 12)), ">=3.12");
+        assert_eq!(PinKind::PythonVersionFile.name(), ".python-version");
+        assert_eq!(PinKind::RequiresPython.name(), "requires-python");
     }
 
     #[test]

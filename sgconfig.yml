@@ -1,3 +1,16 @@
 # ast-grep project file for modern-tara's catalogue rules (rules/*.yml).
 ruleDirs:
   - rules
+# ast-grep picks a file's language by its extension, in lower case only, and
+# skips a file it has no language for without a word: `.pyw` (a python-stack
+# file) and upper-case extensions (`APP.PY`, `Main.JS`; the stacks lower-case
+# them) would get no catalogue rule at all. These globs give every extension
+# the stacks send here its language, in any letter case.
+languageGlobs:
+  python: ["*.[pP][yY]", "*.[pP][yY][iIwW]"]
+  javascript: ["*.[jJ][sS]", "*.[mMcC][jJ][sS]", "*.[jJ][sS][xX]"]
+  typescript: ["*.[tT][sS]", "*.[mMcC][tT][sS]"]
+  tsx: ["*.[tT][sS][xX]"]
+  rust: ["*.[rR][sS]"]
+  csharp: ["*.[cC][sS]"]
+  go: ["*.[gG][oO]"]

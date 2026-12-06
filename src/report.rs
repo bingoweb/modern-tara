@@ -96,10 +96,11 @@ impl Finding {
 /// The exit code: `1` when a finding counts (with `gate`, only high-confidence
 /// `modern` findings count; the rest are warnings), else `2` when a stack
 /// failed (with `gate` also when one did not scan all its touched files, see
-/// [`StackReport::incomplete`]), else `0`.
-pub fn exit_code(findings: &[Finding], stacks: &[StackReport], gate: bool) -> i32 {
+/// [`StackReport::incomplete`], or when `left_out` names a touched stack
+/// `--stacks` left out and `--allow-skipped` does not name), else `0`.
+pub fn exit_code(findings: &[Finding], stacks: &[StackReport], left_out: &NoStack, gate: bool) -> i32 {
     let counted = if gate { findings.iter().any(Finding::stops_gate) } else { !findings.is_empty() };
-    let failed = stacks.iter().any(|s| s.status == Status::Error || (gate && s.incomplete()));
+    let failed = stacks.iter().any(|s| s.status == Status::Error || (gate && s.incomplete())) || (gate && !left_out.is_empty());
     if counted {
         1
     } else if failed {
@@ -233,12 +234,17 @@ pub fn tidy(findings: &mut Vec<Finding>) {
 }
 
 /// What a scan adds next to the findings: waived findings (as JSON, with their
-/// `waiver`), the `waivers` object and the warning texts.
+/// `waiver`), the `waivers` object, the warning texts, the changed files no
+/// stack takes (per extension) and those of stacks `--stacks` left out (per
+/// stack), all of them and those `--allow-skipped` does not name.
 pub struct Extras<'a> {
     pub waived: &'a [Value],
     pub waivers: &'a Value,
     pub warnings: &'a [String],
     pub no_stack: &'a NoStack,
+    pub excluded: &'a NoStack,
+    /// The part of `excluded` that stops `--gate`.
+    pub left_out: &'a NoStack,
 }
 
 pub fn document(version: &str, repo: &str, change: &Value, stacks: &[StackReport], findings: &[Finding], extras: &Extras) -> Value {
@@ -253,6 +259,11 @@ pub fn document(version: &str, repo: &str, change: &Value, stacks: &[StackReport
         "waivers": extras.waivers,
         "warnings": extras.warnings,
         "no_stack": {"files": extras.no_stack.values().sum::<usize>(), "extensions": extras.no_stack},
+        "excluded": {
+            "files": extras.excluded.values().sum::<usize>(),
+            "stacks": extras.excluded,
+            "left_out": extras.left_out.keys().collect::<Vec<_>>(),
+        },
     })
 }
 
@@ -270,18 +281,11 @@ fn counts<'a>(findings: impl Iterator<Item = &'a Finding>) -> String {
 
 /// A few lines for a human: per stack, status, counts per kind and
 /// confidence, time. `gate` is the `--gate` exit code: a final line says
-/// whether the gate passed or what failed it. `warnings` print before the
-/// totals line; `waived` is how many findings a waiver took out; `no_stack`
-/// counts the changed files no stack takes.
-pub fn summary(
-    stacks: &[StackReport],
-    findings: &[Finding],
-    waived: usize,
-    warnings: &[String],
-    total_ms: u64,
-    gate: Option<i32>,
-    no_stack: &NoStack,
-) -> String {
+/// whether the gate passed or what failed it. From `extras`: the warnings
+/// print before the totals line, the number of waived findings, the changed
+/// files no stack takes and those of stacks `--stacks` left out.
+pub fn summary(stacks: &[StackReport], findings: &[Finding], extras: &Extras, total_ms: u64, gate: Option<i32>) -> String {
+    let (waived, warnings, no_stack) = (extras.waived.len(), extras.warnings, extras.no_stack);
     let mut out = String::new();
     for s in stacks {
         let mut counts = counts(findings.iter().filter(|f| f.stack == s.stack));
@@ -311,6 +315,10 @@ pub fn summary(
         let by: Vec<String> = no_stack.iter().map(|(ext, n)| format!("{ext} {n}")).collect();
         let _ = writeln!(out, "modern-tara: {} changed file(s) match no stack ({})", no_stack.values().sum::<usize>(), by.join(", "));
     }
+    if !extras.excluded.is_empty() {
+        let by: Vec<String> = extras.excluded.iter().map(|(stack, n)| format!("{stack} {n}")).collect();
+        let _ = writeln!(out, "modern-tara: {} changed file(s) left out by --stacks ({})", extras.excluded.values().sum::<usize>(), by.join(", "));
+    }
     for w in warnings {
         let _ = writeln!(out, "modern-tara: warning: {w}");
     }
@@ -327,7 +335,7 @@ pub fn summary(
             let _ = writeln!(out, "modern-tara: gate stopped ({n} high-confidence modern findings)");
         }
         Some(2) => {
-            let why: Vec<String> = stacks
+            let mut why: Vec<String> = stacks
                 .iter()
                 .filter_map(|s| match s.status {
                     Status::Error => Some(format!("{} error", s.stack)),
@@ -336,8 +344,9 @@ pub fn summary(
                     _ => None,
                 })
                 .collect();
+            why.extend(extras.left_out.iter().map(|(stack, n)| format!("{stack} {n} left out by --stacks")));
             if !why.is_empty() {
-                let _ = writeln!(out, "modern-tara: gate failed ({}; --allow-skipped <stack> accepts skipped or unscanned)", why.join(", "));
+                let _ = writeln!(out, "modern-tara: gate failed ({}; --allow-skipped <stack> accepts skipped, unscanned or left out)", why.join(", "));
             }
         }
         _ => {}
@@ -376,7 +385,14 @@ mod tests {
         s.newest("python", "3.15");
         s.tool = "ruff 0.17.6".into();
         let f = vec![finding("a.py", 3, Kind::Modern), finding("a.py", 4, Kind::NeedsNewer)];
-        let none = Extras { waived: &[], waivers: &json!({"file": null, "entries": []}), warnings: &[], no_stack: &NoStack::new() };
+        let none = Extras {
+            waived: &[],
+            waivers: &json!({"file": null, "entries": []}),
+            warnings: &[],
+            no_stack: &NoStack::new(),
+            excluded: &NoStack::new(),
+            left_out: &NoStack::new(),
+        };
         let doc = document("0.1.0", "C:/r", &json!({"mode": "range"}), &[s], &f, &none);
         assert_eq!(doc["tool"], "modern-tara");
         assert_eq!(doc["waived"], json!([]));
@@ -402,6 +418,15 @@ mod tests {
         f
     }
 
+    /// Placeholder waived findings: `summary` only counts them.
+    static WAIVED: [Value; 2] = [Value::Null, Value::Null];
+    static NO_WAIVERS: Value = Value::Null;
+
+    /// `Extras` with `waived` waived findings and the rest as given.
+    fn extras<'a>(waived: usize, warnings: &'a [String], no_stack: &'a NoStack, excluded: &'a NoStack) -> Extras<'a> {
+        Extras { waived: &WAIVED[..waived], waivers: &NO_WAIVERS, warnings, no_stack, excluded, left_out: excluded }
+    }
+
     #[test]
     fn gate_counts_only_high_confidence_modern() {
         let high = vec![finding("a.py", 1, Kind::Modern), low(finding("a.py", 2, Kind::Modern))];
@@ -409,13 +434,13 @@ mod tests {
         let ok = [StackReport::new("python", vec!["a.py".into()])];
         let mut failed = ok.clone();
         failed[0].fail("boom");
-        assert_eq!(exit_code(&high, &ok, true), 1);
-        assert_eq!(exit_code(&warnings, &ok, true), 0);
-        assert_eq!(exit_code(&warnings, &ok, false), 1, "without --gate every finding counts");
-        assert_eq!(exit_code(&warnings, &failed, true), 2, "a failed stack is a tool error");
-        assert_eq!(exit_code(&high, &failed, true), 1);
-        assert_eq!(exit_code(&[], &ok, true), 0);
-        assert_eq!(exit_code(&[], &failed, false), 2);
+        assert_eq!(exit_code(&high, &ok, &NoStack::new(), true), 1);
+        assert_eq!(exit_code(&warnings, &ok, &NoStack::new(), true), 0);
+        assert_eq!(exit_code(&warnings, &ok, &NoStack::new(), false), 1, "without --gate every finding counts");
+        assert_eq!(exit_code(&warnings, &failed, &NoStack::new(), true), 2, "a failed stack is a tool error");
+        assert_eq!(exit_code(&high, &failed, &NoStack::new(), true), 1);
+        assert_eq!(exit_code(&[], &ok, &NoStack::new(), true), 0);
+        assert_eq!(exit_code(&[], &failed, &NoStack::new(), false), 2);
     }
 
     #[test]
@@ -430,24 +455,27 @@ mod tests {
         let high = vec![finding("a.py", 1, Kind::Modern)];
         for s in [&skipped, &partial] {
             let one = std::slice::from_ref(s);
-            assert_eq!(exit_code(&[], one, true), 2, "{}", s.stack);
-            assert_eq!(exit_code(&[], one, false), 0, "{}: without --gate only reported", s.stack);
-            assert_eq!(exit_code(&high, one, true), 1, "findings that stop the gate come first");
+            assert_eq!(exit_code(&[], one, &NoStack::new(), true), 2, "{}", s.stack);
+            assert_eq!(exit_code(&[], one, &NoStack::new(), false), 0, "{}: without --gate only reported", s.stack);
+            assert_eq!(exit_code(&high, one, &NoStack::new(), true), 1, "findings that stop the gate come first");
             let mut allowed = s.clone();
             allowed.allowed = true;
-            assert_eq!(exit_code(&[], &[allowed], true), 0);
+            assert_eq!(exit_code(&[], &[allowed], &NoStack::new(), true), 0);
         }
-        assert_eq!(exit_code(&[], &[empty], true), 0, "a stack with no touched file never fails");
+        assert_eq!(exit_code(&[], &[empty], &NoStack::new(), true), 0, "a stack with no touched file never fails");
         let mut error = StackReport::new("css", vec!["a.css".into()]);
         error.fail("stylelint crashed");
         error.allowed = true;
-        assert_eq!(exit_code(&[], &[error], true), 2, "--allow-skipped never covers an error");
+        assert_eq!(exit_code(&[], &[error], &NoStack::new(), true), 2, "--allow-skipped never covers an error");
 
-        let text = summary(&[skipped.clone(), partial.clone()], &[], 0, &[], 10, Some(2), &NoStack::from([("html".into(), 2)]));
+        let text = summary(&[skipped.clone(), partial.clone()], &[], &extras(0, &[], &NoStack::from([("html".into(), 2)]), &NoStack::new()), 10, Some(2));
         assert!(text.contains("no findings, 2 unscanned"), "{text}");
         assert!(text.contains("modern-tara: rust unscanned: a.rs: no Cargo.toml above it\n"), "{text}");
         assert!(text.contains("modern-tara: 2 changed file(s) match no stack (html 2)\n"), "{text}");
-        assert!(text.ends_with("modern-tara: gate failed (js skipped, rust 1 unscanned; --allow-skipped <stack> accepts skipped or unscanned)\n"), "{text}");
+        assert!(
+            text.ends_with("modern-tara: gate failed (js skipped, rust 1 unscanned; --allow-skipped <stack> accepts skipped, unscanned or left out)\n"),
+            "{text}"
+        );
         let json = partial.to_json();
         assert_eq!(json["unscanned"], json!([{"file": "a.rs", "reason": "no Cargo.toml above it"}]));
     }
@@ -461,13 +489,14 @@ mod tests {
             low(finding("a.py", 3, Kind::Modern)),
             finding("a.py", 4, Kind::NeedsNewer),
         ];
-        let text = summary(std::slice::from_ref(&s), &f, 0, &[], 1500, Some(1), &NoStack::new());
+        let none = NoStack::new();
+        let text = summary(std::slice::from_ref(&s), &f, &extras(0, &[], &none, &none), 1500, Some(1));
         assert!(text.contains("2 modern high, 1 modern low, 1 needs-newer high"), "{text}");
         assert!(text.contains("modern-tara: 4 findings (2 modern high, 1 modern low, 1 needs-newer high) in 1.5s"), "{text}");
         assert!(text.ends_with("modern-tara: gate stopped (2 high-confidence modern findings)\n"), "{text}");
-        let passed = summary(std::slice::from_ref(&s), &f[2..], 0, &[], 0, Some(0), &NoStack::new());
+        let passed = summary(std::slice::from_ref(&s), &f[2..], &extras(0, &[], &none, &none), 0, Some(0));
         assert!(passed.ends_with("modern-tara: gate passed\n"), "{passed}");
-        assert!(!summary(&[s], &[], 0, &[], 0, None, &NoStack::new()).contains("modern-tara: gate"));
+        assert!(!summary(&[s], &[], &extras(0, &[], &none, &none), 0, None).contains("modern-tara: gate"));
         assert_eq!(Confidence::parse("HIGH"), Confidence::High);
         assert_eq!(Confidence::parse(""), Confidence::Low);
     }
@@ -477,16 +506,64 @@ mod tests {
         let s = StackReport::new("python", vec!["a.py".into()]);
         let f = vec![finding("a.py", 1, Kind::Modern), finding("a.py", 2, Kind::NeedsNewer)];
         let warnings = vec!["--files x* matches nothing".to_string(), "waiver 1 (UP006) matched nothing".to_string()];
-        let text = summary(std::slice::from_ref(&s), &f, 2, &warnings, 1200, None, &NoStack::new());
+        let none = NoStack::new();
+        let text = summary(std::slice::from_ref(&s), &f, &extras(2, &warnings, &none, &none), 1200, None);
         assert!(text.contains("modern-tara: 2 findings (1 modern high, 1 needs-newer high), 2 waived in 1.2s\n"), "{text}");
         let totals = text.find("modern-tara: 2 findings").unwrap();
         let first = text.find("modern-tara: warning: --files x* matches nothing\n").unwrap();
         let second = text.find("modern-tara: warning: waiver 1 (UP006) matched nothing\n").unwrap();
         assert!(first < second && second < totals, "{text}");
-        let zero = summary(std::slice::from_ref(&s), &[], 2, &[], 1200, None, &NoStack::new());
+        let zero = summary(std::slice::from_ref(&s), &[], &extras(2, &[], &none, &none), 1200, None);
         assert!(zero.ends_with("modern-tara: 0 findings, 2 waived in 1.2s\n"), "{zero}");
-        let none = summary(&[s], &[], 0, &[], 1200, None, &NoStack::new());
+        let none = summary(&[s], &[], &extras(0, &[], &none, &none), 1200, None);
         assert!(none.ends_with("modern-tara: 0 findings in 1.2s\n") && !none.contains("waived"), "{none}");
+    }
+
+    /// Changed files of stacks `--stacks` left out are counted in the JSON
+    /// and on stderr, never silently gone.
+    #[test]
+    fn left_out_stacks_are_counted() {
+        let excluded = NoStack::from([("rust".into(), 2), ("go".into(), 1)]);
+        let none = NoStack::new();
+        let with = extras(0, &[], &none, &excluded);
+        let doc = document("0", "r", &json!({}), &[], &[], &with);
+        assert_eq!(doc["excluded"], json!({"files": 3, "stacks": {"go": 1, "rust": 2}, "left_out": ["go", "rust"]}));
+        assert_eq!(document("0", "r", &json!({}), &[], &[], &extras(0, &[], &none, &none))["excluded"], json!({"files": 0, "stacks": {}, "left_out": []}));
+        let text = summary(&[], &[], &with, 0, None);
+        assert!(text.contains("modern-tara: 3 changed file(s) left out by --stacks (go 1, rust 2)\n"), "{text}");
+        assert!(!summary(&[], &[], &extras(0, &[], &none, &none), 0, None).contains("left out"));
+    }
+
+    /// `--stacks python --gate` with a touched `.rs` used to pass (user
+    /// decision 2026-12-06): a left-out stack stops the gate with exit 2
+    /// unless `--allow-skipped` names it; a finding that stops the gate comes first.
+    #[test]
+    fn a_left_out_stack_stops_the_gate() {
+        let ok = [StackReport::new("python", vec!["a.py".into()])];
+        let rust = NoStack::from([("rust".into(), 2)]);
+        let none = NoStack::new();
+        assert_eq!(exit_code(&[], &ok, &rust, true), 2);
+        assert_eq!(exit_code(&[], &[], &rust, true), 2, "also when no selected stack has a touched file");
+        assert_eq!(exit_code(&[], &ok, &rust, false), 0, "without --gate only reported");
+        assert_eq!(exit_code(&[finding("a.py", 1, Kind::Modern)], &ok, &rust, true), 1);
+        assert_eq!(exit_code(&[], &ok, &none, true), 0, "allowed (or nothing left out)");
+        let blocking = Extras { left_out: &rust, ..extras(0, &[], &none, &rust) };
+        let text = summary(&ok, &[], &blocking, 0, Some(2));
+        assert!(
+            text.ends_with("modern-tara: gate failed (rust 2 left out by --stacks; --allow-skipped <stack> accepts skipped, unscanned or left out)\n"),
+            "{text}"
+        );
+        let allowed = Extras { left_out: &none, ..extras(0, &[], &none, &rust) };
+        assert!(summary(&ok, &[], &allowed, 0, Some(0)).ends_with("modern-tara: gate passed\n"));
+        // The JSON names the stacks that stop the gate, not only how many files.
+        let doc = document("0", "r", &json!({}), &ok, &[], &blocking);
+        assert_eq!(doc["excluded"]["left_out"], json!(["rust"]), "{doc}");
+        let doc = document("0", "r", &json!({}), &ok, &[], &allowed);
+        assert_eq!(doc["excluded"], json!({"files": 2, "stacks": {"rust": 2}, "left_out": []}), "allowed: counted, stops nothing: {doc}");
+        let go = NoStack::from([("go".into(), 1)]);
+        let both = NoStack::from([("go".into(), 1), ("rust".into(), 2)]);
+        let half = Extras { left_out: &go, ..extras(0, &[], &none, &both) };
+        assert_eq!(document("0", "r", &json!({}), &ok, &[], &half)["excluded"]["left_out"], json!(["go"]), "--allow-skipped rust");
     }
 
     #[test]

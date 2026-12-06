@@ -1,12 +1,16 @@
 //! The composite action's steps, run the way a GitHub runner runs them: the
 //! `run:` block of a step is cut out of `action.yml` by plain text parsing,
 //! saved as a script and started with `pwsh -command ". '<script>'"`, with the
-//! step's `env:` names set by hand. Repositories are built at test time; a
-//! shallow clone stands in for `actions/checkout` with its default depth. The
-//! download step runs only as far as its version check (a dead proxy keeps
-//! it off the network). A machine without `pwsh` or `git` skips every test.
+//! step's `env:` names set by hand. A step that reads another step's output
+//! (`${{ steps.<id>.outputs.<name> }}`) gets what that step wrote to its
+//! `GITHUB_OUTPUT` file. Repositories are built at test time; a shallow clone
+//! stands in for `actions/checkout` with its default depth. The download step
+//! runs only as far as its version check (a dead proxy keeps it off the
+//! network), or on a local archive. A machine without `pwsh` or `git` skips
+//! every test.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +19,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 const ZEROS: &str = "0000000000000000000000000000000000000000";
+const CHECK: &str = "Runner check";
+const CHOOSE: &str = "Choose the range";
+const DOWNLOAD: &str = "Download and verify modern-tara";
+const SCAN: &str = "Scan";
+/// A Python file with one high-confidence modern finding (ruff PTH118).
+const RED: &str = "import os.path\n\nprint(os.path.join(\"a\", \"b\"))\n";
 
 fn available() -> bool {
     let ok = |program: &str, args: &[&str]| Command::new(program).args(args).output().is_ok_and(|o| o.status.success());
@@ -25,13 +35,31 @@ fn available() -> bool {
     have
 }
 
+fn action_text() -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("action.yml")).unwrap()
+}
+
 /// The lines of `action.yml` between the step called `name` and the next one.
-fn step_lines(name: &str) -> Vec<String> {
-    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("action.yml")).unwrap();
+fn find_step(name: &str) -> Option<Vec<String>> {
+    let text = action_text();
     let header = format!("    - name: {name}");
-    let lines = text.lines().skip_while(|l| l.trim_end() != header).skip(1).take_while(|l| !l.starts_with("    - ")).map(str::to_string).collect::<Vec<_>>();
+    let mut lines = text.lines().skip_while(|l| l.trim_end() != header);
+    lines.next()?;
+    Some(lines.take_while(|l| !l.starts_with("    - ")).map(str::to_string).collect())
+}
+
+fn step_lines(name: &str) -> Vec<String> {
+    let lines = find_step(name).unwrap_or_default();
     assert!(!lines.is_empty(), "no step called {name} in action.yml");
     lines
+}
+
+fn has_step(name: &str) -> bool {
+    find_step(name).is_some()
+}
+
+fn step_id(name: &str) -> Option<String> {
+    step_lines(name).iter().find_map(|l| l.strip_prefix("      id: ").map(|id| id.trim().to_string()))
 }
 
 /// The step's `run: |` block with its indentation removed.
@@ -52,11 +80,28 @@ fn run_block(name: &str) -> String {
     out
 }
 
-/// The names under the step's `env:`.
-fn env_names(name: &str) -> Vec<String> {
+/// The names and values under the step's `env:`.
+fn env_entries(name: &str) -> Vec<(String, String)> {
     let lines = step_lines(name);
-    let at = lines.iter().position(|l| l.trim_end() == "      env:").unwrap_or_else(|| panic!("step {name} has no env block"));
-    lines[at + 1..].iter().take_while(|l| l.starts_with("        ")).filter_map(|l| l.trim().split_once(':').map(|(k, _)| k.to_string())).collect()
+    let Some(at) = lines.iter().position(|l| l.trim_end() == "      env:") else {
+        return Vec::new();
+    };
+    lines[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("        "))
+        .filter_map(|l| l.trim().split_once(':').map(|(k, v)| (k.to_string(), v.trim().to_string())))
+        .collect()
+}
+
+fn env_names(name: &str) -> Vec<String> {
+    env_entries(name).into_iter().map(|(k, _)| k).collect()
+}
+
+/// `steps.<id>.outputs.<name>` of an env value `${{ steps.<id>.outputs.<name> }}`, as `<id>.<name>`.
+fn step_output_ref(value: &str) -> Option<String> {
+    let inner = value.strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    let (id, name) = inner.strip_prefix("steps.")?.split_once(".outputs.")?;
+    Some(format!("{id}.{name}"))
 }
 
 struct Work(PathBuf);
@@ -107,6 +152,8 @@ fn url(dir: &Path) -> String {
 fn init(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
+    // GitHub serves a commit by its id even after a force push left it unreachable.
+    git(dir, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
 }
 
 /// A commit that appends a line to `notes.md`; its id.
@@ -118,6 +165,16 @@ fn commit(dir: &Path, line: &str) -> String {
     fs::write(&file, text).unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "--no-verify", "-m", line]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A commit that writes `path` with `text`; its id.
+fn commit_file(dir: &Path, path: &str, text: &str) -> String {
+    let file = dir.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, text).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--no-verify", "-m", path]);
     git(dir, &["rev-parse", "HEAD"])
 }
 
@@ -145,33 +202,49 @@ fn forked(origin: &Path) -> (String, String, String) {
     (a, b, c)
 }
 
+/// `main`: A - B - E; `branch`: B - C (adds the red `app.py`) - D (notes only).
+/// Returns (B, C, D, E), `main` checked out.
+fn branched(origin: &Path, branch: &str) -> (String, String, String, String) {
+    init(origin);
+    commit(origin, "a");
+    let b = commit(origin, "b");
+    git(origin, &["checkout", "-q", "-b", branch]);
+    let c = commit_file(origin, "app.py", RED);
+    let d = commit(origin, "d");
+    git(origin, &["checkout", "-q", "main"]);
+    let e = commit(origin, "e");
+    (b, c, d, e)
+}
+
 struct Run {
     code: i32,
     out: String,
     report: Option<Value>,
+    /// Every output the steps wrote, as `<step id>.<name>`.
+    outputs: HashMap<String, String>,
 }
 
-/// Runs the `run:` block of `step` in `repo` under the form GitHub uses.
-fn run_step(work: &Work, step: &str, repo: &Path, env: &[(&str, &str)]) -> Run {
-    let script = work.path("step.ps1");
-    fs::write(&script, run_block(step)).unwrap();
+/// The values every step gets unless a test gives its own.
+fn default_vars(work: &Work, repo: &Path) -> Vec<(String, String)> {
     let runner = work.path("runner");
-    let report = runner.join("modern-tara.json");
-    let _ = fs::remove_file(&report);
-    let summary = runner.join("job-summary.md");
-    let output = runner.join("output.txt");
     let sha = git_cmd(repo, &["rev-parse", "HEAD"]);
     let mut head = String::from_utf8_lossy(&sha.stdout).trim().to_string();
     if head.is_empty() {
         head = "1111111111111111111111111111111111111111".into();
     }
     let bin = env!("CARGO_BIN_EXE_modern-tara");
-    let mut vars: Vec<(&str, String)> = vec![
-        ("GITHUB_EVENT_NAME", "push".into()),
+    let vars = [
+        ("GITHUB_EVENT_NAME", "push".to_string()),
         ("GITHUB_SHA", head),
+        ("GITHUB_REF", "refs/heads/main".into()),
+        ("GITHUB_ACTION_PATH", env!("CARGO_MANIFEST_DIR").into()),
+        // As `uses: ./` would have it: the action's checkout is the workspace.
+        ("GITHUB_WORKSPACE", env!("CARGO_MANIFEST_DIR").into()),
+        ("RUNNER_OS", if cfg!(windows) { "Windows" } else { "Linux" }.into()),
+        ("RUNNER_ARCH", "X64".into()),
         ("RUNNER_TEMP", runner.display().to_string()),
-        ("GITHUB_STEP_SUMMARY", summary.display().to_string()),
-        ("GITHUB_OUTPUT", output.display().to_string()),
+        ("GITHUB_STEP_SUMMARY", runner.join("job-summary.md").display().to_string()),
+        ("GITHUB_OUTPUT", runner.join("output.txt").display().to_string()),
         ("MT_EXE", bin.into()),
         ("MODERN_TARA_HOME", env!("CARGO_MANIFEST_DIR").into()),
         ("MODERN_TARA_CACHE", work.path("cache").display().to_string()),
@@ -179,35 +252,107 @@ fn run_step(work: &Work, step: &str, repo: &Path, env: &[(&str, &str)]) -> Run {
         ("MT_ARGS", "--stacks python".into()),
         ("MT_WAIVERS", String::new()),
         ("MT_ALLOW_SKIPPED", String::new()),
+        ("MT_ALLOW_PRT", "false".into()),
+        ("MT_TEST_EVENT", String::new()),
         ("MT_PR_BASE", String::new()),
         ("MT_PR_HEAD", String::new()),
+        ("MT_MG_BASE", String::new()),
+        ("MT_MG_HEAD", String::new()),
         ("MT_BEFORE", String::new()),
+        ("MT_DEFAULT_BRANCH", "main".into()),
         ("MT_VERSION", String::new()),
+        ("MT_ARCHIVE", String::new()),
         ("MT_ACTION_REF", String::new()),
         ("MT_ACTION_REPO", String::new()),
         ("GH_TOKEN", String::new()),
         ("HTTP_PROXY", "http://127.0.0.1:9".into()),
         ("HTTPS_PROXY", "http://127.0.0.1:9".into()),
     ];
+    vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+/// Runs the `run:` blocks of `steps` in order in `repo`, under the form GitHub
+/// uses, and stops at the first one that fails.
+fn run_steps(work: &Work, steps: &[&str], repo: &Path, env: &[(&str, &str)]) -> Run {
+    run_steps_with(work, steps, repo, env, "")
+}
+
+/// [`run_steps`] with `preamble` (PowerShell) run first in each step: stand-in
+/// functions there win over cmdlets and programs of the same name. A `PATH`
+/// in `env` replaces the test's own (the modern-tara build folder still comes first).
+fn run_steps_with(work: &Work, steps: &[&str], repo: &Path, env: &[(&str, &str)], preamble: &str) -> Run {
+    let runner = work.path("runner");
+    let report = runner.join("modern-tara.json");
+    let _ = fs::remove_file(&report);
+    let output = runner.join("output.txt");
+    let mut vars = default_vars(work, repo);
     for (k, v) in env {
         vars.retain(|(name, _)| name != k);
-        vars.push((k, (*v).to_string()));
+        vars.push(((*k).to_string(), (*v).to_string()));
     }
-    // A new input in the step must get a value here, or the test would run it empty.
-    for name in env_names(step) {
-        assert!(vars.iter().any(|(k, _)| *k == name) || name == "GH_TOKEN", "step {step} reads {name}: give it a value in tests/action.rs");
+    let bin = env!("CARGO_BIN_EXE_modern-tara");
+    let mut outputs: HashMap<String, String> = HashMap::new();
+    let mut text = String::new();
+    let mut code = 0;
+    for step in steps {
+        let script = work.path("step.ps1");
+        fs::write(&script, format!("{preamble}{}", run_block(step))).unwrap();
+        let _ = fs::remove_file(&output);
+        let mut step_vars = vars.clone();
+        for (name, value) in env_entries(step) {
+            if let Some(key) = step_output_ref(&value) {
+                // What the test gives wins, then what an earlier step wrote, then the default.
+                let given = env.iter().any(|(k, _)| *k == name);
+                let have = step_vars.iter().any(|(k, _)| *k == name);
+                if let Some(written) = outputs.get(&key).filter(|_| !given) {
+                    step_vars.retain(|(k, _)| *k != name);
+                    step_vars.push((name, written.clone()));
+                } else if !have {
+                    step_vars.push((name, String::new()));
+                }
+            } else {
+                // A new input in the step must get a value here, or the test would run it empty.
+                assert!(step_vars.iter().any(|(k, _)| *k == name) || name == "GH_TOKEN", "step {step} reads {name}: give it a value in tests/action.rs");
+            }
+        }
+        let mut cmd = Command::new("pwsh");
+        cmd.args(["-NoProfile", "-NonInteractive", "-command"]).arg(format!(". '{}'", script.display())).current_dir(repo);
+        // The job's own tokens never reach a test step unless the test sets them.
+        for name in ["GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"] {
+            cmd.env_remove(name);
+        }
+        for (k, v) in &step_vars {
+            cmd.env(k, v);
+        }
+        let given = env.iter().find(|(k, _)| *k == "PATH").map(|(_, v)| std::ffi::OsString::from(v));
+        cmd.env("PATH", prepend_to(Path::new(bin).parent().unwrap(), given.or_else(|| std::env::var_os("PATH"))));
+        let out = cmd.output().expect("pwsh");
+        text.push_str(&String::from_utf8_lossy(&out.stdout));
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        if let (Some(id), Ok(written)) = (step_id(step), fs::read_to_string(&output)) {
+            for line in written.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    outputs.insert(format!("{id}.{k}"), v.to_string());
+                }
+            }
+        }
+        code = out.status.code().unwrap_or(-1);
+        if code != 0 {
+            break;
+        }
     }
-    let mut cmd = Command::new("pwsh");
-    cmd.args(["-NoProfile", "-NonInteractive", "-command"]).arg(format!(". '{}'", script.display())).current_dir(repo);
-    for (k, v) in &vars {
-        cmd.env(k, v);
-    }
-    cmd.env("PATH", prepend_path(Path::new(bin).parent().unwrap()));
-    let out = cmd.output().expect("pwsh");
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
     let report = fs::read(&report).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    Run { code: out.status.code().unwrap_or(-1), out: flatten(&text), report }
+    Run { code, out: flatten(&text), report, outputs }
+}
+
+fn run_step(work: &Work, step: &str, repo: &Path, env: &[(&str, &str)]) -> Run {
+    run_steps(work, &[step], repo, env)
+}
+
+/// The range step (when the action has one) and the scan, as a job runs them.
+fn scan(work: &Work, repo: &Path, env: &[(&str, &str)]) -> Run {
+    let steps: Vec<&str> = [CHOOSE, SCAN].into_iter().filter(|s| has_step(s)).collect();
+    run_steps(work, &steps, repo, env)
 }
 
 /// pwsh prints a thrown message as a block that it word-wraps to the console
@@ -262,8 +407,13 @@ fn wrapped_error_text_is_joined_whatever_the_console_width() {
 }
 
 fn prepend_path(dir: &Path) -> std::ffi::OsString {
+    prepend_to(dir, std::env::var_os("PATH"))
+}
+
+/// `dir`, then the folders of `path`.
+fn prepend_to(dir: &Path, path: Option<std::ffi::OsString>) -> std::ffi::OsString {
     let mut parts = vec![dir.to_path_buf()];
-    parts.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    parts.extend(std::env::split_paths(&path.unwrap_or_default()));
     std::env::join_paths(parts).unwrap()
 }
 
@@ -272,11 +422,53 @@ fn change(run: &Run) -> &Value {
     &report["change"]
 }
 
+/// Asserts a scan of `from...to` (a merge base) and that it did not pass.
+fn assert_merge_base_scan(run: &Run, from: &str, to: &str) {
+    let ch = change(run);
+    assert_eq!(ch["merge_base"], true, "{}", run.out);
+    assert_eq!(ch["from"], from, "{}", run.out);
+    assert_eq!(ch["to"], to, "{}", run.out);
+    // The red app.py is in the change: findings (1) or no ruff here (2), never 0.
+    assert_ne!(run.code, 0, "{}", run.out);
+}
+
+/// Asserts a scan of every file of commit `sha` and that it did not pass.
+fn assert_whole_commit_scan(run: &Run, sha: &str) {
+    let ch = change(run);
+    assert_eq!(ch["all_lines"], true, "{}", run.out);
+    assert_eq!(ch["to"], sha, "{}", run.out);
+    assert_ne!(run.code, 0, "{}", run.out);
+}
+
 #[test]
 fn steps_are_found() {
-    assert!(run_block("Scan").contains("$host.SetShouldExit($code)"));
-    assert!(env_names("Scan").contains(&"MT_RANGE".to_string()));
-    assert!(run_block("Download and verify modern-tara").contains("-lt [version]'0.5.0'"));
+    assert!(run_block(SCAN).contains("$host.SetShouldExit($code)"));
+    assert!(env_names(SCAN).contains(&"MT_ARGS".to_string()));
+    assert!(env_names(CHOOSE).contains(&"MT_RANGE".to_string()));
+    assert!(run_block(DOWNLOAD).contains("-lt [version]'0.5.0'"));
+    assert_eq!(step_id(CHOOSE).as_deref(), Some("range"));
+}
+
+/// A script that does not parse ends its step with exit 1, the code for
+/// findings, before its `trap` exists; `"$name: x"` is such a script.
+#[test]
+fn every_run_block_parses() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let names: Vec<String> = action_text().lines().filter_map(|l| l.strip_prefix("    - name: ").map(str::to_string)).collect();
+    let mut checked = 0;
+    for name in names.iter().filter(|n| step_lines(n).iter().any(|l| l.trim_end() == "      run: |")) {
+        let script = work.path("parse.ps1");
+        fs::write(&script, run_block(name)).unwrap();
+        let check = "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT, [ref]$null, [ref]$errors); $errors | ForEach-Object { \"line $($_.Extent.StartLineNumber): $($_.Message)\" }";
+        let out = Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", check]).env("SCRIPT", &script).output().expect("pwsh");
+        let errors = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && errors.trim().is_empty(), "step {name} does not parse: {errors}");
+        checked += 1;
+    }
+    assert!(checked >= 5, "only {checked} run blocks found");
 }
 
 #[test]
@@ -288,7 +480,7 @@ fn pull_request_on_a_depth_one_clone_reaches_the_merge_base() {
     let origin = work.path("origin");
     let (a, b, c) = forked(&origin);
     let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
-    let run = run_step(&work, "Scan", &clone, &[("GITHUB_EVENT_NAME", "pull_request"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)]);
+    let run = scan(&work, &clone, &[("GITHUB_EVENT_NAME", "pull_request"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)]);
     assert_eq!(run.code, 0, "{}", run.out);
     let ch = change(&run);
     assert_eq!(ch["merge_base"], true, "{}", run.out);
@@ -297,21 +489,20 @@ fn pull_request_on_a_depth_one_clone_reaches_the_merge_base() {
 }
 
 #[test]
-fn push_with_an_all_zero_before_scans_the_last_commit() {
+fn push_creating_the_default_branch_scans_every_file_of_the_commit() {
     if !available() {
         return;
     }
     let work = Work::new();
     let origin = work.path("origin");
     init(&origin);
-    commit(&origin, "a");
-    let b = commit(&origin, "b");
+    commit_file(&origin, "app.py", RED);
+    commit(&origin, "b");
     let c = commit(&origin, "c");
     let clone = shallow_clone(&work, &origin, &[]);
-    let run = run_step(&work, "Scan", &clone, &[("MT_BEFORE", ZEROS)]);
-    assert_eq!(run.code, 0, "{}", run.out);
-    assert_eq!(change(&run)["from"], b.as_str());
-    assert_eq!(change(&run)["to"], c.as_str());
+    // Before 0.7.0 this was c~1..c: notes.md only, and the red app.py passed.
+    let run = scan(&work, &clone, &[("MT_BEFORE", ZEROS)]);
+    assert_whole_commit_scan(&run, &c);
 }
 
 #[test]
@@ -326,10 +517,180 @@ fn push_scans_from_before() {
     commit(&origin, "b");
     let c = commit(&origin, "c");
     let clone = shallow_clone(&work, &origin, &[]);
-    let run = run_step(&work, "Scan", &clone, &[("MT_BEFORE", &a)]);
+    let run = scan(&work, &clone, &[("MT_BEFORE", &a)]);
     assert_eq!(run.code, 0, "{}", run.out);
+    assert_eq!(change(&run)["merge_base"], false);
     assert_eq!(change(&run)["from"], a.as_str());
     assert_eq!(change(&run)["to"], c.as_str());
+}
+
+#[test]
+fn force_push_to_the_default_branch_scans_from_the_merge_base() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    let b = commit_file(&origin, "app.py", RED);
+    // A reword: the same tree under a new id, pushed with --force.
+    git(&origin, &["commit", "-q", "--amend", "--no-verify", "-m", "reworded"]);
+    let reworded = git(&origin, &["rev-parse", "HEAD"]);
+    let clone = shallow_clone(&work, &origin, &[]);
+    // b..reworded is an empty diff: the red app.py would pass unseen.
+    let run = scan(&work, &clone, &[("MT_BEFORE", &b)]);
+    assert_merge_base_scan(&run, &a, &reworded);
+}
+
+#[test]
+fn force_push_whose_old_commit_is_gone_scans_every_file() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit_file(&origin, "app.py", RED);
+    let b = commit(&origin, "b");
+    let clone = shallow_clone(&work, &origin, &[]);
+    let run = scan(&work, &clone, &[("MT_BEFORE", "3333333333333333333333333333333333333333")]);
+    assert_whole_commit_scan(&run, &b);
+}
+
+#[test]
+fn force_push_onto_an_unrelated_history_scans_every_file() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let b = commit(&origin, "b");
+    git(&origin, &["checkout", "-q", "--orphan", "other"]);
+    git(&origin, &["rm", "-q", "-r", "--cached", "."]);
+    fs::remove_file(origin.join("notes.md")).unwrap();
+    let x = commit_file(&origin, "app.py", RED);
+    git(&origin, &["branch", "-q", "-M", "other", "main"]);
+    let clone = shallow_clone(&work, &origin, &[]);
+    let run = scan(&work, &clone, &[("MT_BEFORE", &b)]);
+    assert_whole_commit_scan(&run, &x);
+}
+
+#[test]
+fn new_branch_is_scanned_against_the_default_branch() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (b, _, d, _) = branched(&origin, "feature");
+    // A single-branch depth-1 clone: origin/main is not there at all.
+    let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
+    // Before 0.7.0 this was d~1..d: notes.md only, and the red app.py of c passed.
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/heads/feature"), ("MT_BEFORE", ZEROS)]);
+    assert_merge_base_scan(&run, &b, &d);
+}
+
+#[test]
+fn push_to_a_branch_is_scanned_against_the_default_branch_not_before() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (b, c, d, _) = branched(&origin, "feature");
+    let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
+    // A red push (c) and then an unrelated one (d): c..d alone would be green.
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/heads/feature"), ("MT_BEFORE", &c)]);
+    assert_merge_base_scan(&run, &b, &d);
+    // The default branch name from origin when the event has none.
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/heads/feature"), ("MT_BEFORE", &c), ("MT_DEFAULT_BRANCH", "")]);
+    assert_merge_base_scan(&run, &b, &d);
+    // A tag is not the default branch either.
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/tags/v9.9.9"), ("MT_BEFORE", ZEROS)]);
+    assert_merge_base_scan(&run, &b, &d);
+}
+
+#[test]
+fn branch_with_no_history_in_common_with_the_default_branch_scans_every_file() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    git(&origin, &["checkout", "-q", "--orphan", "pages"]);
+    git(&origin, &["rm", "-q", "-r", "--cached", "."]);
+    fs::remove_file(origin.join("notes.md")).unwrap();
+    let x = commit_file(&origin, "app.py", RED);
+    git(&origin, &["checkout", "-q", "main"]);
+    let clone = shallow_clone(&work, &origin, &["--branch", "pages"]);
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/heads/pages"), ("MT_BEFORE", ZEROS)]);
+    assert_whole_commit_scan(&run, &x);
+}
+
+#[test]
+fn merge_group_is_scanned_against_its_base() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let queue = "gh-readonly-queue/main/pr-7-0123456789abcdef";
+    let (b, _, d, _) = branched(&origin, queue);
+    let clone = shallow_clone(&work, &origin, &["--branch", queue]);
+    let run =
+        scan(&work, &clone, &[("GITHUB_EVENT_NAME", "merge_group"), ("GITHUB_REF", &format!("refs/heads/{queue}")), ("MT_MG_BASE", &b), ("MT_MG_HEAD", &d)]);
+    assert_merge_base_scan(&run, &b, &d);
+}
+
+#[test]
+fn workflow_dispatch_scans_a_branch_against_the_default_branch_and_the_default_branch_whole() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (b, _, d, _) = branched(&origin, "feature");
+    let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
+    let run = scan(&work, &clone, &[("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/feature")]);
+    assert_merge_base_scan(&run, &b, &d);
+    // On the default branch there is no change to compare with: every file of the commit.
+    let tip = commit_file(&origin, "app.py", RED);
+    let work = Work::new();
+    let clone = shallow_clone(&work, &origin, &[]);
+    let run = scan(&work, &clone, &[("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/main")]);
+    assert_whole_commit_scan(&run, &tip);
+}
+
+#[test]
+fn test_event_input_replaces_the_workflow_event() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (b, _, d, _) = branched(&origin, "feature");
+    let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
+    let event = work.path("event.json");
+    let json = serde_json::json!({"event_name": "push", "sha": d, "ref": "refs/heads/feature", "before": ZEROS, "default_branch": "main"});
+    fs::write(&event, json.to_string()).unwrap();
+    // The workflow's own event says pull request, with commits that do not exist.
+    let run = scan(
+        &work,
+        &clone,
+        &[
+            ("MT_TEST_EVENT", &event.display().to_string()),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_SHA", ZEROS),
+            ("MT_PR_BASE", "4444444444444444444444444444444444444444"),
+            ("MT_PR_HEAD", "5555555555555555555555555555555555555555"),
+        ],
+    );
+    assert_merge_base_scan(&run, &b, &d);
 }
 
 #[test]
@@ -342,7 +703,7 @@ fn push_of_a_root_commit_scans_every_line() {
     init(&origin);
     commit(&origin, "a");
     let clone = shallow_clone(&work, &origin, &[]);
-    let run = run_step(&work, "Scan", &clone, &[("MT_BEFORE", ZEROS)]);
+    let run = scan(&work, &clone, &[("MT_BEFORE", ZEROS)]);
     assert_eq!(run.code, 0, "{}", run.out);
     assert_eq!(change(&run)["all_lines"], true, "{}", run.out);
 }
@@ -356,7 +717,7 @@ fn explicit_three_dot_range_on_a_shallow_clone_finds_the_merge_base() {
     let origin = work.path("origin");
     let (a, _, c) = forked(&origin);
     let clone = shallow_clone(&work, &origin, &["--no-single-branch", "--branch", "feature"]);
-    let run = run_step(&work, "Scan", &clone, &[("MT_RANGE", "origin/main...HEAD")]);
+    let run = scan(&work, &clone, &[("MT_RANGE", "origin/main...HEAD")]);
     assert_eq!(run.code, 0, "{}", run.out);
     assert_eq!(change(&run)["merge_base"], true);
     assert_eq!(change(&run)["from"], a.as_str());
@@ -375,9 +736,24 @@ fn explicit_two_dot_range_is_used_as_given() {
     let b = commit(&origin, "b");
     let clone = work.path("clone");
     git(&work.0, &["clone", "-q", &url(&origin), "clone"]);
-    let run = run_step(&work, "Scan", &clone, &[("MT_RANGE", &format!("{a}..{b}"))]);
+    let run = scan(&work, &clone, &[("MT_RANGE", &format!("{a}..{b}"))]);
     assert_eq!(run.code, 0, "{}", run.out);
     assert_eq!(change(&run)["merge_base"], false);
+}
+
+#[test]
+fn range_input_that_looks_like_an_option_is_refused() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let run = scan(&work, &origin, &[("MT_RANGE", "--output=x..HEAD")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("range must be"), "{}", run.out);
+    assert!(!origin.join("x..HEAD").exists());
 }
 
 #[test]
@@ -393,10 +769,34 @@ fn failed_history_fetch_names_the_fix() {
     let clone = shallow_clone(&work, &origin, &[]);
     git(&clone, &["remote", "set-url", "origin", &url(&work.path("gone"))]);
     for env in [vec![], vec![("MT_RANGE", "HEAD~1...HEAD")]] {
-        let run = run_step(&work, "Scan", &clone, &env);
-        assert_ne!(run.code, 0, "{}", run.out);
+        let run = scan(&work, &clone, &env);
+        // Not a finding: the change could not be read, so exit 2.
+        assert_eq!(run.code, 2, "{}", run.out);
         assert!(run.out.contains("could not fetch the full history from origin"), "{}", run.out);
         assert!(run.out.contains("fetch-depth: 0"), "{}", run.out);
+    }
+}
+
+#[test]
+fn history_that_stays_shallow_is_exit_2() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let full = work.path("full");
+    let (_, b, c) = forked(&full);
+    // origin is itself a depth-1 clone: `git fetch --unshallow` from it exits 0 and leaves the clone shallow.
+    git(&work.0, &["clone", "-q", "--depth", "1", "--no-single-branch", &url(&full), "origin"]);
+    let clone = shallow_clone(&work, &work.path("origin"), &["--no-single-branch"]);
+    for env in [
+        vec![("MT_BEFORE", ZEROS)],
+        vec![("GITHUB_EVENT_NAME", "pull_request"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)],
+        vec![("MT_RANGE", "origin/main...origin/feature")],
+    ] {
+        let run = scan(&work, &clone, &env);
+        assert_eq!(run.code, 2, "{env:?}: {}", run.out);
+        assert!(run.out.contains("still shallow"), "{env:?}: {}", run.out);
+        assert!(run.report.is_none(), "{env:?}: {}", run.out);
     }
 }
 
@@ -412,10 +812,127 @@ fn failed_pull_request_fetch_names_the_fix() {
     // The pull request head is not in the clone, and origin cannot be reached.
     git(&work.0, &["clone", "-q", "--single-branch", "--branch", "main", &url(&origin), "clone"]);
     git(&clone, &["remote", "set-url", "origin", &url(&work.path("gone"))]);
-    let run = run_step(&work, "Scan", &clone, &[("GITHUB_EVENT_NAME", "pull_request"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)]);
-    assert_ne!(run.code, 0, "{}", run.out);
+    let run = scan(&work, &clone, &[("GITHUB_EVENT_NAME", "pull_request"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)]);
+    assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("could not fetch the pull request commits"), "{}", run.out);
     assert!(run.out.contains("fetch-depth: 0"), "{}", run.out);
+}
+
+#[test]
+fn pull_request_commits_already_in_a_full_clone_need_no_fetch() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (a, b, c) = forked(&origin);
+    let clone = work.path("clone");
+    // fetch-depth: 0 with persist-credentials: false on a private repository: origin answers nothing.
+    git(&work.0, &["clone", "-q", "--no-single-branch", &url(&origin), "clone"]);
+    git(&clone, &["remote", "set-url", "origin", &url(&work.path("gone"))]);
+    let run = scan(&work, &clone, &[("GITHUB_EVENT_NAME", "pull_request_target"), ("MT_PR_BASE", &b), ("MT_PR_HEAD", &c)]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert_eq!(change(&run)["from"], a.as_str());
+    assert_eq!(change(&run)["to"], c.as_str());
+}
+
+#[test]
+fn failed_default_branch_fetch_is_exit_2() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    branched(&origin, "feature");
+    let clone = work.path("clone");
+    git(&work.0, &["clone", "-q", "--single-branch", "--branch", "feature", &url(&origin), "clone"]);
+    git(&clone, &["remote", "set-url", "origin", &url(&work.path("gone"))]);
+    let run = scan(&work, &clone, &[("GITHUB_REF", "refs/heads/feature"), ("MT_BEFORE", ZEROS)]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("default branch"), "{}", run.out);
+    assert!(run.report.is_none(), "{}", run.out);
+}
+
+#[test]
+fn pull_request_target_is_refused_without_the_opt_in() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let config = isolated_git_config(&work);
+    let env = |event: &'static str, allow: &'static str| {
+        [("GITHUB_EVENT_NAME", event), ("MT_ALLOW_PRT", allow), ("GIT_CONFIG_GLOBAL", config.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")]
+    };
+    let run = run_step(&work, CHECK, &repo, &env("pull_request_target", "false"));
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("pull_request_target"), "{}", run.out);
+    assert!(run.out.contains("allow-pull-request-target"), "{}", run.out);
+    // Every other event, and an empty input, run as before.
+    for (event, allow) in [("pull_request", "false"), ("push", ""), ("pull_request", "true")] {
+        let run = run_step(&work, CHECK, &repo, &env(event, allow));
+        assert_eq!(run.code, 0, "{event} {allow}: {}", run.out);
+    }
+    let run = run_step(&work, CHECK, &repo, &env("push", "yes"));
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("allow-pull-request-target must be true or false"), "{}", run.out);
+}
+
+/// An empty file for `GIT_CONFIG_GLOBAL`, so the machine's git config stays out.
+fn isolated_git_config(work: &Work) -> String {
+    let empty = work.path("empty.gitconfig");
+    fs::write(&empty, "").unwrap();
+    empty.display().to_string()
+}
+
+#[test]
+fn pull_request_target_opt_in_refuses_a_credential_the_build_could_read() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let config = isolated_git_config(&work);
+    let base = [("GITHUB_EVENT_NAME", "pull_request_target"), ("MT_ALLOW_PRT", "true"), ("GIT_CONFIG_GLOBAL", config.as_str()), ("GIT_CONFIG_NOSYSTEM", "1")];
+
+    let clean = work.path("clean");
+    init(&clean);
+    commit(&clean, "a");
+    let run = run_step(&work, CHECK, &clean, &base);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains("allow-pull-request-target"), "{}", run.out);
+
+    // actions/checkout before v6: the token in .git/config.
+    let old = work.path("old");
+    init(&old);
+    commit(&old, "a");
+    git(&old, &["config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0"]);
+    let run = run_step(&work, CHECK, &old, &base);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
+    assert!(!run.out.contains("eC1hY2Nlc3MtdG9rZW46c2VjcmV0"), "the credential must not be printed: {}", run.out);
+
+    // actions/checkout v6: a separate file, included for this repository only.
+    let new = work.path("new");
+    init(&new);
+    commit(&new, "a");
+    let creds = work.path("git-credentials.config");
+    fs::write(&creds, "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0\n").unwrap();
+    let gitdir = new.join(".git").display().to_string().replace('\\', "/");
+    git(&new, &["config", &format!("includeIf.gitdir:{gitdir}.path"), &creds.display().to_string().replace('\\', "/")]);
+    let run = run_step(&work, CHECK, &new, &base);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
+
+    // A token in the environment reaches the build as well.
+    for name in ["GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+        let mut env = base.to_vec();
+        env.push((name, "x"));
+        let run = run_step(&work, CHECK, &clean, &env);
+        assert_eq!(run.code, 2, "{name}: {}", run.out);
+        assert!(run.out.contains(name), "{name}: {}", run.out);
+    }
 }
 
 #[test]
@@ -428,7 +945,7 @@ fn version_older_than_the_action_is_refused() {
         let repo = work.path("repo");
         init(&repo);
         commit(&repo, "a");
-        let run = run_step(&work, "Download and verify modern-tara", &repo, &[("MT_VERSION", old)]);
+        let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", old)]);
         assert_ne!(run.code, 0, "{old}: {}", run.out);
         assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{old}: {}", run.out);
         assert!(run.out.contains("--allow-skipped"), "{old}: {}", run.out);
@@ -444,7 +961,7 @@ fn version_from_the_action_ref_is_checked_too() {
     let repo = work.path("repo");
     init(&repo);
     commit(&repo, "a");
-    let run = run_step(&work, "Download and verify modern-tara", &repo, &[("MT_ACTION_REF", "v0.3.2")]);
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ACTION_REF", "v0.3.2")]);
     assert_ne!(run.code, 0, "{}", run.out);
     assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{}", run.out);
 }
@@ -461,25 +978,128 @@ fn version_from_0_5_0_passes_the_check() {
         let repo = work.path("repo");
         init(&repo);
         commit(&repo, "a");
-        let run = run_step(&work, "Download and verify modern-tara", &repo, &[("MT_VERSION", ok)]);
+        let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", ok)]);
         assert_ne!(run.code, 0, "{ok}: the download cannot work here: {}", run.out);
         assert!(!run.out.contains("0.5.0 or newer"), "{ok}: {}", run.out);
     }
 }
 
-/// A stand-in for `modern-tara` that ends with `code`.
-fn stub(work: &Work, code: i32) -> PathBuf {
+#[test]
+fn action_pinned_to_a_commit_runs_the_release_named_in_its_cargo_toml() {
+    if !available() {
+        return;
+    }
+    let sha = "0f2053b40af9ea00c022ef3c16c70b517d5ad81c";
+    for (version, refused) in [("0.7.0", false), ("0.4.0", true)] {
+        let work = Work::new();
+        let repo = work.path("repo");
+        init(&repo);
+        commit(&repo, "a");
+        // The runner unpacks the action at `_actions/<owner>/<repo>/<sha>`.
+        let action = work.path(sha);
+        fs::create_dir_all(&action).unwrap();
+        fs::write(
+            action.join("Cargo.toml"),
+            format!("[package]\nname = \"modern-tara\"\nversion = \"{version}\"\n\n[dependencies]\nx = {{ version = \"9.9.9\" }}\n"),
+        )
+        .unwrap();
+        let path = action.display().to_string();
+        for env in [vec![("MT_ACTION_REF", sha), ("GITHUB_ACTION_PATH", path.as_str())], vec![("GITHUB_ACTION_PATH", path.as_str())]] {
+            let run = run_step(&work, DOWNLOAD, &repo, &env);
+            assert_eq!(run.code, 2, "{version}: {}", run.out);
+            assert!(!run.out.contains("set the version input"), "{version}: {}", run.out);
+            if refused {
+                assert!(run.out.contains("needs modern-tara 0.5.0 or newer"), "{version}: {}", run.out);
+            } else {
+                assert!(run.out.contains(&format!("release v{version}")), "{version}: {}", run.out);
+                assert!(run.out.contains(sha), "{version}: {}", run.out);
+            }
+        }
+    }
+}
+
+#[test]
+fn attestation_is_bound_to_the_release_workflow_its_tag_and_hosted_runners() {
+    let block = run_block(DOWNLOAD);
+    for needle in [
+        "'--signer-workflow', 'bingoweb/modern-tara/.github/workflows/release.yml'",
+        "'--source-ref', \"refs/tags/$version\"",
+        "'--source-digest', $digest",
+        "'--deny-self-hosted-runners'",
+    ] {
+        assert!(block.contains(needle), "the download step lacks {needle}");
+    }
+}
+
+/// A modern-tara release zip for this runner, built from a stand-in
+/// executable, and its `SHA256SUMS` next to it; the zip's path.
+fn local_archive(work: &Work, sums_ok: bool) -> PathBuf {
+    let (target, exe) = if cfg!(windows) { ("x86_64-pc-windows-msvc", "modern-tara.exe") } else { ("x86_64-unknown-linux-gnu", "modern-tara") };
+    let stage = work.path("stage");
+    fs::create_dir_all(stage.join("scripts")).unwrap();
+    fs::write(stage.join(exe), "stand-in").unwrap();
+    fs::write(stage.join("sgconfig.yml"), "ruleDirs: [rules]\n").unwrap();
+    let dist = work.path("dist");
+    fs::create_dir_all(&dist).unwrap();
+    let zip = dist.join(format!("modern-tara-{target}.zip"));
+    let script = "$ErrorActionPreference = 'Stop'; Compress-Archive -Path (Join-Path $env:STAGE '*') -DestinationPath $env:ZIP; (Get-FileHash -LiteralPath $env:ZIP -Algorithm SHA256).Hash.ToLowerInvariant()";
+    let out = Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", script]).env("STAGE", &stage).env("ZIP", &zip).output().expect("pwsh");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !sums_ok {
+        hash = hash.replace(|c: char| c != '0', "0");
+    }
+    fs::write(dist.join("SHA256SUMS"), format!("{hash}  modern-tara-{target}.zip\n")).unwrap();
+    zip
+}
+
+#[test]
+fn archive_input_runs_a_local_zip_checked_against_its_sha256sums() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let zip_text = zip.display().to_string();
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ARCHIVE", &zip_text)]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains("provenance is not checked"), "{}", run.out);
+    let exe = PathBuf::from(run.outputs.get("download.exe").unwrap_or_else(|| panic!("no exe output: {}", run.out)));
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "stand-in");
+    let home = PathBuf::from(&run.outputs["download.home"]);
+    assert!(home.join("sgconfig.yml").is_file(), "{}", home.display());
+
+    // Not with a version as well: which one would run?
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ARCHIVE", &zip_text), ("MT_VERSION", "v0.7.0")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+
+    let work = Work::new();
+    let zip = local_archive(&work, false);
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ARCHIVE", &zip.display().to_string())]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("SHA256SUMS says"), "{}", run.out);
+}
+
+/// A stand-in for `modern-tara` that prints `text` to stderr and ends with `code`.
+fn stub_saying(work: &Work, code: i32, text: &str) -> PathBuf {
     if cfg!(windows) {
         let path = work.path(format!("stub{code}.cmd").as_str());
-        fs::write(&path, format!("@echo modern-tara: stub summary 1>&2\r\n@exit /b {code}\r\n")).unwrap();
+        fs::write(&path, format!("@echo {text} 1>&2\r\n@exit /b {code}\r\n")).unwrap();
         path
     } else {
         let path = work.path(format!("stub{code}.sh").as_str());
-        fs::write(&path, format!("#!/bin/sh\necho 'modern-tara: stub summary' >&2\nexit {code}\n")).unwrap();
+        fs::write(&path, format!("#!/bin/sh\necho '{text}' >&2\nexit {code}\n")).unwrap();
         let chmod = Command::new("chmod").arg("0755").arg(&path).status().expect("chmod");
         assert!(chmod.success());
         path
     }
+}
+
+fn stub(work: &Work, code: i32) -> PathBuf {
+    stub_saying(work, code, "modern-tara: stub summary")
 }
 
 #[test]
@@ -493,12 +1113,31 @@ fn exit_code_of_the_scan_reaches_the_job() {
     commit(&origin, "a");
     for code in [0, 1, 2, 3] {
         let exe = stub(&work, code);
-        let run = run_step(&work, "Scan", &origin, &[("MT_EXE", &exe.display().to_string())]);
+        let run = scan(&work, &origin, &[("MT_EXE", &exe.display().to_string())]);
         assert_eq!(run.code, code, "{}", run.out);
         assert!(run.out.contains("stub summary"), "{}", run.out);
         let summary = fs::read_to_string(work.path("runner").join("job-summary.md")).unwrap();
         assert!(summary.contains("stub summary"), "{summary}");
     }
+}
+
+#[test]
+fn job_summary_fence_is_longer_than_any_backtick_run_in_the_text() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let exe = stub_saying(&work, 0, "modern-tara: python unscanned: a```b.py");
+    let summary = work.path("runner").join("job-summary.md");
+    let run = scan(&work, &origin, &[("MT_EXE", &exe.display().to_string())]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let text = fs::read_to_string(&summary).unwrap().replace("\r\n", "\n");
+    assert!(text.starts_with("````text\n"), "{text}");
+    assert!(text.trim_end().ends_with("\n````"), "{text}");
+    assert!(text.contains("a```b.py"), "{text}");
 }
 
 #[test]
@@ -511,7 +1150,7 @@ fn a_failed_scan_is_exit_2() {
     init(&origin);
     commit(&origin, "a");
     commit(&origin, "b");
-    let run = run_step(&work, "Scan", &origin, &[("MT_RANGE", "no-such-commit..HEAD")]);
+    let run = scan(&work, &origin, &[("MT_RANGE", "no-such-commit..HEAD")]);
     assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("not a commit in this clone: no-such-commit (shallow clone? use fetch-depth: 0)"), "{}", run.out);
 }
@@ -525,7 +1164,7 @@ fn a_job_without_a_checkout_fails_instead_of_scanning_nothing() {
     // No repository at all: the folder is empty and git fails everywhere.
     let empty = work.path("empty");
     fs::create_dir_all(&empty).unwrap();
-    let run = run_step(&work, "Scan", &empty, &[("MT_BEFORE", ZEROS)]);
+    let run = scan(&work, &empty, &[("MT_BEFORE", ZEROS)]);
     assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("run actions/checkout before this action"), "{}", run.out);
     assert!(run.report.is_none(), "{}", run.out);
@@ -533,9 +1172,159 @@ fn a_job_without_a_checkout_fails_instead_of_scanning_nothing() {
     let origin = work.path("origin");
     init(&origin);
     commit(&origin, "a");
-    let run = run_step(&work, "Scan", &origin, &[("GITHUB_SHA", "2222222222222222222222222222222222222222"), ("MT_BEFORE", ZEROS)]);
-    assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("run actions/checkout before this action"), "{}", run.out);
+    for before in [ZEROS, ""] {
+        let run = scan(&work, &origin, &[("GITHUB_SHA", "2222222222222222222222222222222222222222"), ("MT_BEFORE", before)]);
+        assert_eq!(run.code, 2, "{}", run.out);
+        assert!(run.out.contains("run actions/checkout before this action"), "{}", run.out);
+    }
+}
+
+#[test]
+fn install_parts_follow_the_changed_files() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let base = commit(&origin, "a");
+    let cases: [(&str, &str, &str, &str); 6] = [
+        ("docs/readme.md", "", "ast-grep", "false"),
+        ("src/app.py", "", "ast-grep,ruff", "false"),
+        ("tools/x.psm1", "", "ast-grep,PSScriptAnalyzer", "false"),
+        ("web/App.vue", "", "ast-grep,npm", "true"),
+        ("lib/a.ts", "", "ast-grep,npm", "true"),
+        // --files can name what the range does not show; every part then.
+        ("docs/other.md", "--files src/app.py", "ast-grep,ruff,PSScriptAnalyzer,npm", "true"),
+    ];
+    for (file, args, parts, node) in cases {
+        git(&origin, &["reset", "-q", "--hard", &base]);
+        commit_file(&origin, file, "x\n");
+        let run = run_steps(&work, &[CHOOSE], &origin, &[("MT_BEFORE", &base), ("MT_ARGS", args)]);
+        assert_eq!(run.code, 0, "{file}: {}", run.out);
+        assert_eq!(run.outputs.get("range.parts").map(String::as_str), Some(parts), "{file}: {:?}", run.outputs);
+        assert_eq!(run.outputs.get("range.node").map(String::as_str), Some(node), "{file}: {:?}", run.outputs);
+    }
+    // A push creating the branch (all-zero before): every file of the commit
+    // is listed from the commit itself, so the parts follow a file its last change left alone.
+    git(&origin, &["reset", "-q", "--hard", &base]);
+    commit_file(&origin, "tools/x.ps1", "x\n");
+    commit(&origin, "notes only");
+    let run = run_steps(&work, &[CHOOSE], &origin, &[("MT_BEFORE", ZEROS), ("MT_ARGS", "")]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert_eq!(run.outputs.get("range.all-lines").map(String::as_str), Some("true"), "{:?}", run.outputs);
+    assert_eq!(run.outputs.get("range.parts").map(String::as_str), Some("ast-grep,PSScriptAnalyzer"), "{:?}", run.outputs);
+}
+
+#[test]
+fn the_action_adds_nothing_to_the_job_path() {
+    assert!(!action_text().contains("GITHUB_PATH"), "a GITHUB_PATH entry stays for every later step of the job");
+    // setup-node does add Node 26 for good, so only when the change has files the npm set lints.
+    let node = step_lines("Node 26 for the npm set");
+    assert!(node.iter().any(|l| l.trim() == "if: steps.range.outputs.node == 'true'"), "{node:?}");
+    assert!(node.iter().any(|l| l.contains("uses: actions/setup-node@")), "{node:?}");
+}
+
+/// A stand-in `npm` first on PATH that prints its arguments.
+fn fake_npm(work: &Work) -> PathBuf {
+    let dir = work.path("fake-bin");
+    fs::create_dir_all(&dir).unwrap();
+    if cfg!(windows) {
+        fs::write(dir.join("npm.cmd"), "@echo fake npm %*\r\n@exit /b 0\r\n").unwrap();
+    } else {
+        let path = dir.join("npm");
+        fs::write(&path, "#!/bin/sh\necho \"fake npm $*\"\n").unwrap();
+        assert!(Command::new("chmod").arg("0755").arg(&path).status().expect("chmod").success());
+    }
+    dir
+}
+
+/// A tool home with the install scripts, `tools.toml` and a `js/` whose lock
+/// holds `a` 1.0.0 and the optional `b`; `node_modules` holds `a` at `installed`.
+fn tool_home(work: &Work, installed: Option<&str>) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let home = work.path("home");
+    fs::create_dir_all(home.join("scripts")).unwrap();
+    fs::create_dir_all(home.join("js")).unwrap();
+    for f in ["install-tools.ps1", "install-tools.sh"] {
+        fs::copy(src.join("scripts").join(f), home.join("scripts").join(f)).unwrap();
+    }
+    fs::copy(src.join("tools.toml"), home.join("tools.toml")).unwrap();
+    fs::write(home.join("js").join("package.json"), r#"{"name":"t","private":true,"devDependencies":{"a":"1.0.0"}}"#).unwrap();
+    let lock = r#"{"name":"t","lockfileVersion":3,"packages":{"":{"devDependencies":{"a":"1.0.0"}},"node_modules/a":{"version":"1.0.0","dev":true},"node_modules/b":{"version":"2.0.0","dev":true,"optional":true}}}"#;
+    fs::write(home.join("js").join("package-lock.json"), lock).unwrap();
+    if let Some(v) = installed {
+        let nm = home.join("js").join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(
+            nm.join(".package-lock.json"),
+            format!(r#"{{"name":"t","lockfileVersion":3,"packages":{{"node_modules/a":{{"version":"{v}","dev":true}}}}}}"#),
+        )
+        .unwrap();
+    }
+    home
+}
+
+#[test]
+fn install_tools_ps1_runs_npm_ci_only_when_node_modules_differs_from_the_lock() {
+    if !available() {
+        return;
+    }
+    for (installed, runs) in [(Some("1.0.0"), false), (Some("0.9.0"), true), (None, true)] {
+        let work = Work::new();
+        let home = tool_home(&work, installed);
+        let bin = fake_npm(&work);
+        let script = home.join("scripts").join("install-tools.ps1");
+        let out = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&script)
+            .args(["-Only", "npm"])
+            .env("PATH", prepend_path(&bin))
+            .env("NODE_ENV", "production")
+            .output()
+            .expect("pwsh");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{installed:?}: {text}");
+        if runs {
+            // NODE_ENV=production would leave out the devDependencies without --include=dev.
+            assert!(text.contains("fake npm ci --ignore-scripts --include=dev"), "{installed:?}: {text}");
+        } else {
+            assert!(text.contains("npm set: already installed") && !text.contains("fake npm"), "{installed:?}: {text}");
+        }
+    }
+}
+
+#[test]
+fn install_tools_sh_runs_only_the_parts_asked_for() {
+    // Not on Windows, where `bash` may be WSL's; the script reads the npm locks with node.
+    let runs = |program: &str| Command::new(program).arg("--version").output().is_ok_and(|o| o.status.success());
+    if cfg!(windows) || !available() || !runs("bash") || !runs("node") {
+        return;
+    }
+    for (installed, runs) in [(Some("1.0.0"), false), (Some("0.9.0"), true)] {
+        let work = Work::new();
+        let home = tool_home(&work, installed);
+        let bin = fake_npm(&work);
+        let out = Command::new("bash")
+            .arg(home.join("scripts").join("install-tools.sh"))
+            .args(["--only", "npm"])
+            .env("PATH", prepend_path(&bin))
+            .output()
+            .expect("bash");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{installed:?}: {text}");
+        assert!(!text.contains("ruff") && !text.contains("ast-grep") && !text.contains("PSScriptAnalyzer"), "{installed:?}: {text}");
+        if runs {
+            assert!(text.contains("fake npm ci --ignore-scripts --include=dev"), "{installed:?}: {text}");
+        } else {
+            assert!(text.contains("npm set: already installed"), "{installed:?}: {text}");
+        }
+    }
+    let work = Work::new();
+    let home = tool_home(&work, None);
+    let out = Command::new("bash").arg(home.join("scripts").join("install-tools.sh")).args(["--only", "ruff,nope"]).output().expect("bash");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown part: nope"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// A stand-in for `modern-tara` that writes its arguments, space-separated, to `args.txt` next to it.
@@ -560,8 +1349,8 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     let work = Work::new();
     let origin = work.path("origin");
     init(&origin);
-    commit(&origin, "a");
-    commit(&origin, "b");
+    let a = commit(&origin, "a");
+    let b = commit(&origin, "b");
     fs::write(origin.join("waivers.toml"), "").unwrap();
     let exe = echo_stub(&work);
     let exe = exe.display().to_string();
@@ -571,21 +1360,15 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     };
     let has = |args: &[String], pair: &[&str]| args.windows(pair.len()).any(|w| w.iter().map(String::as_str).eq(pair.iter().copied()));
 
-    let run = run_step(
+    let run = scan(
         &work,
-        "Scan",
         &origin,
-        &[
-            ("MT_EXE", &exe),
-            ("MT_BEFORE", ZEROS),
-            ("MT_ARGS", "--stacks rust,python  --quiet"),
-            ("MT_WAIVERS", "waivers.toml"),
-            ("MT_ALLOW_SKIPPED", "js,rust"),
-        ],
+        &[("MT_EXE", &exe), ("MT_BEFORE", &a), ("MT_ARGS", "--stacks rust,python  --quiet"), ("MT_WAIVERS", "waivers.toml"), ("MT_ALLOW_SKIPPED", "js,rust")],
     );
     let got = args(&run);
     let report = work.path("runner").join("modern-tara.json").display().to_string();
     assert_eq!(&got[..3], ["scan", "--repo", "."], "{got:?}");
+    assert!(has(&got, &["--range", &format!("{a}..{b}")]), "{got:?}");
     assert!(has(&got, &["--stacks", "rust,python", "--quiet"]), "{got:?}");
     assert!(has(&got, &["--waivers", "waivers.toml"]), "{got:?}");
     assert!(has(&got, &["--allow-skipped", "js,rust"]), "{got:?}");
@@ -594,13 +1377,511 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     let output = fs::read_to_string(work.path("runner").join("output.txt")).unwrap();
     assert!(output.lines().any(|l| l == format!("report={report}")), "{output}");
 
-    // Empty inputs add nothing.
-    let run = run_step(&work, "Scan", &origin, &[("MT_EXE", &exe), ("MT_BEFORE", ZEROS), ("MT_ARGS", "")]);
+    // Every file of the commit: its own range, with --all-lines.
+    let run = scan(&work, &origin, &[("MT_EXE", &exe), ("MT_BEFORE", ZEROS), ("MT_ARGS", "")]);
     let got = args(&run);
+    assert!(has(&got, &["--range", &format!("{b}..{b}"), "--all-lines"]), "{got:?}");
+    // Empty inputs add nothing.
     assert!(!got.iter().any(|a| a == "--waivers" || a == "--allow-skipped"), "{got:?}");
 
     // A waivers file that is not there stops the step.
-    let run = run_step(&work, "Scan", &origin, &[("MT_EXE", &exe), ("MT_BEFORE", ZEROS), ("MT_WAIVERS", "missing.toml")]);
-    assert_ne!(run.code, 0, "{}", run.out);
+    let run = scan(&work, &origin, &[("MT_EXE", &exe), ("MT_BEFORE", ZEROS), ("MT_WAIVERS", "missing.toml")]);
+    assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("waivers file 'missing.toml' not found"), "{}", run.out);
+}
+
+const INSTALL: &str = "Install the pinned tools";
+
+/// Each stack's extensions, read from the source of `stacks::extensions`
+/// (`"python" => &["py", "pyi", "pyw"],` lines), never copied by hand.
+fn stack_extensions() -> Vec<(String, Vec<String>)> {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("stacks").join("mod.rs")).unwrap();
+    let body = source.split_once("pub fn extensions(").expect("no `pub fn extensions` in src/stacks/mod.rs").1;
+    let body = &body[..body.find("_ => &[]").expect("no `_ => &[]` arm in extensions")];
+    let quoted = |text: &str| -> Vec<String> { text.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+    let mut out = Vec::new();
+    for line in body.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+        let Some((stack, list)) = line.split_once("=> &[") else { continue };
+        let names = quoted(stack);
+        assert_eq!(names.len(), 1, "cannot read the stack of `{line}`");
+        out.push((names[0].clone(), quoted(list)));
+    }
+    assert!(out.len() >= 7 && out.iter().all(|(_, e)| !e.is_empty()), "{out:?}");
+    out
+}
+
+/// The install part a stack's files need besides ast-grep, and whether Node comes with it.
+fn install_part(stack: &str) -> Option<&'static str> {
+    match stack {
+        "python" => Some("ruff"),
+        "js" | "css" => Some("npm"),
+        "powershell" => Some("PSScriptAnalyzer"),
+        "csharp" | "rust" | "go" => None,
+        other => panic!("tests/action.rs: name the install part of the new stack {other}"),
+    }
+}
+
+/// `.pyw` used to install no ruff and `.psd1`/`.sass` tools nothing scans:
+/// the action's extension list was copied by hand. Every stack extension
+/// must bring its part, and every extension the action names must be a stack's.
+#[test]
+fn every_stack_extension_installs_its_tools_and_nothing_else_is_named() {
+    let stacks = stack_extensions();
+    let all: Vec<&String> = stacks.iter().flat_map(|(_, e)| e).collect();
+    let choose = run_block(CHOOSE);
+    let named: Vec<String> = choose
+        .lines()
+        .filter(|l| l.contains("& $touches"))
+        .flat_map(|l| l.split('\'').skip(1).step_by(2).filter(|t| t.starts_with('.')).map(|t| t[1..].to_string()).collect::<Vec<_>>())
+        .collect();
+    assert!(!named.is_empty(), "no `& $touches` lists in the range step");
+    for ext in &named {
+        assert!(all.contains(&ext), ".{ext} installs a tool, but no stack scans it");
+    }
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let mut parent = commit(&origin, "a");
+    for (stack, exts) in &stacks {
+        let part = install_part(stack);
+        for ext in exts {
+            let sha = commit_file(&origin, &format!("src/{stack}/file.{ext}"), "x\n");
+            let run = run_steps(&work, &[CHOOSE], &origin, &[("MT_BEFORE", &parent), ("GITHUB_SHA", &sha), ("MT_ARGS", "")]);
+            parent = sha;
+            assert_eq!(run.code, 0, ".{ext}: {}", run.out);
+            let want = part.map_or_else(|| "ast-grep".to_string(), |p| format!("ast-grep,{p}"));
+            assert_eq!(run.outputs.get("range.parts"), Some(&want), ".{ext} ({stack}): {:?}", run.outputs);
+            let node = if part == Some("npm") { "true" } else { "false" };
+            assert_eq!(run.outputs.get("range.node").map(String::as_str), Some(node), ".{ext} ({stack}): {:?}", run.outputs);
+        }
+    }
+}
+
+/// `$HOME/.local/bin` (where the install step puts ruff and ast-grep) comes
+/// first on the scan step's PATH: a ruff earlier on the runner's PATH used to
+/// be the one modern-tara ran instead of the pinned one.
+#[test]
+fn the_scan_runs_the_pinned_tools_before_any_other_on_path() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit_file(&origin, "app.py", RED);
+    // A stand-in ruff earlier on PATH: any program will do, here modern-tara itself.
+    let fake = work.path("fake-ruff");
+    fs::create_dir_all(&fake).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_modern-tara"), fake.join(format!("ruff{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    let path = std::env::join_paths(std::iter::once(fake.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let home = Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", "Join-Path $HOME '.local' 'bin'"]).output().expect("pwsh");
+    let local_bin = PathBuf::from(String::from_utf8_lossy(&home.stdout).trim());
+
+    // The PATH the scan gets, as a stand-in modern-tara writes it.
+    let stub = if cfg!(windows) {
+        let p = work.path("path-stub.cmd");
+        fs::write(&p, "@echo %PATH%> \"%~dp0path.txt\"\r\n@exit /b 0\r\n").unwrap();
+        p
+    } else {
+        let p = work.path("path-stub.sh");
+        fs::write(&p, "#!/bin/sh\nprintf '%s' \"$PATH\" > \"$(dirname \"$0\")/path.txt\"\n").unwrap();
+        assert!(Command::new("chmod").arg("0755").arg(&p).status().expect("chmod").success());
+        p
+    };
+    let run = scan(&work, &origin, &[("MT_EXE", &stub.display().to_string()), ("MT_BEFORE", ZEROS), ("PATH", &path)]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let seen: Vec<PathBuf> = std::env::split_paths(fs::read_to_string(work.path("path.txt")).unwrap().trim()).collect();
+    assert_eq!(seen.first(), Some(&local_bin), "{seen:?}");
+    assert!(seen.iter().skip(1).any(|d| *d == fake), "the runner's PATH follows: {seen:?}");
+    assert!(!action_text().contains("GITHUB_PATH"), "only the scan step's own PATH");
+
+    // The real scan, where the pinned ruff is installed (CI, a machine that ran install-tools).
+    if local_bin.join(format!("ruff{}", std::env::consts::EXE_SUFFIX)).is_file() {
+        let run = scan(&work, &origin, &[("MT_BEFORE", ZEROS), ("PATH", &path)]);
+        let report = run.report.as_ref().unwrap_or_else(|| panic!("no report: {}", run.out));
+        let python = report["stacks"].as_array().unwrap().iter().find(|s| s["stack"] == "python").unwrap_or_else(|| panic!("{report}"));
+        assert!(!python["tool"].as_str().unwrap_or_default().contains("modern-tara"), "the fake ruff ran: {python}");
+        assert_eq!(run.code, 1, "{}", run.out);
+    }
+}
+
+/// A tool home whose install scripts only say how they were called and end
+/// with `MT_STUB_CODE`.
+fn stub_install_home(work: &Work) -> PathBuf {
+    let home = work.path("stub-home");
+    fs::create_dir_all(home.join("scripts")).unwrap();
+    fs::write(
+        home.join("scripts").join("install-tools.ps1"),
+        "param([string[]]$Only)\n\"stub install-tools.ps1 -Only $($Only -join ',')\"\nexit [int]$env:MT_STUB_CODE\n",
+    )
+    .unwrap();
+    fs::write(home.join("scripts").join("install-tools.sh"), "echo \"stub install-tools.sh $*\"\nexit \"${MT_STUB_CODE:-0}\"\n").unwrap();
+    home
+}
+
+/// The install step passes the parts the range step chose, and a script that
+/// fails ends the step with exit 2, never 1 (a script's `exit 1` under `&`
+/// is no exception, so the step used to end with 1, the code for findings).
+#[test]
+fn install_step_passes_the_parts_and_a_failed_install_is_exit_2() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let home = stub_install_home(&work);
+    let home = home.display().to_string();
+    let said = if cfg!(windows) { "stub install-tools.ps1 -Only ast-grep,ruff" } else { "stub install-tools.sh --only ast-grep,ruff" };
+    let run = run_step(&work, INSTALL, &repo, &[("MT_HOME", &home), ("MT_PARTS", "ast-grep,ruff"), ("MT_STUB_CODE", "0")]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains(said), "{}", run.out);
+    let run = run_step(&work, INSTALL, &repo, &[("MT_HOME", &home), ("MT_PARTS", "ast-grep,ruff"), ("MT_STUB_CODE", "1")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("exited 1"), "{}", run.out);
+    let run = run_step(&work, INSTALL, &repo, &[("MT_HOME", &home), ("MT_PARTS", ""), ("MT_STUB_CODE", "0")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("the range step chose no tools"), "{}", run.out);
+}
+
+/// The install scripts of releases v0.5.0 and v0.6.0 end without `exit`:
+/// under `&` that leaves `$LASTEXITCODE` as it was, so the step sets it to 0
+/// first, or a code an earlier command left (here 5) would fail a good install.
+#[test]
+fn install_step_passes_a_script_that_ends_without_exit() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let home = work.path("old-home");
+    fs::create_dir_all(home.join("scripts")).unwrap();
+    fs::write(home.join("scripts").join("install-tools.ps1"), "param([string[]]$Only)\n\"old install-tools.ps1 -Only $($Only -join ',')\"\n").unwrap();
+    fs::write(home.join("scripts").join("install-tools.sh"), "echo \"old install-tools.sh $*\"\n").unwrap();
+    let home = home.display().to_string();
+    let run = run_steps_with(&work, &[INSTALL], &repo, &[("MT_HOME", &home), ("MT_PARTS", "ast-grep,ruff")], "$global:LASTEXITCODE = 5\n");
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.out.contains("old install-tools."), "{}", run.out);
+}
+
+/// A caller that runs install-tools.ps1 with `&` reads `$LASTEXITCODE` (the
+/// action does): a code a native call left behind (a tool's failed
+/// `--version` probe, here 7) must not turn a good install into a failure.
+#[test]
+fn install_tools_ps1_ends_with_exit_0_when_it_succeeds() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let home = tool_home(&work, Some("1.0.0"));
+    let script = home.join("scripts").join("install-tools.ps1");
+    let out = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$global:LASTEXITCODE = 7; & $env:SCRIPT -Only npm; exit $LASTEXITCODE"])
+        .env("SCRIPT", &script)
+        .output()
+        .expect("pwsh");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("npm set: already installed"), "{text}");
+    assert_eq!(out.status.code(), Some(0), "{text}");
+}
+
+#[test]
+fn ids_in_the_event_that_are_not_commit_ids_are_refused() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    let event = work.path("event.json");
+    for bad in [
+        serde_json::json!({"event_name": "push", "sha": "HEAD", "ref": "refs/heads/main", "before": a, "default_branch": "main"}),
+        serde_json::json!({"event_name": "push", "sha": a, "ref": "refs/heads/main", "before": "--output=x", "default_branch": "main"}),
+        serde_json::json!({"event_name": "pull_request", "sha": a, "ref": "refs/pull/1/merge", "base": "main", "head": a}),
+        serde_json::json!({"event_name": "merge_group", "sha": a, "ref": "refs/heads/q", "base": a, "head": format!("{a}0")}),
+    ] {
+        fs::write(&event, bad.to_string()).unwrap();
+        let run = run_steps(&work, &[CHOOSE], &origin, &[("MT_TEST_EVENT", &event.display().to_string())]);
+        assert_eq!(run.code, 2, "{bad}: {}", run.out);
+        assert!(run.out.contains("is not a commit id"), "{bad}: {}", run.out);
+    }
+}
+
+/// The test event's `base` and `head` count only for a pull request or merge
+/// group event; a push keeps its own `before`.
+#[test]
+fn test_event_pull_request_is_scanned_from_its_merge_base() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    let (a, b, c) = forked(&origin);
+    let clone = shallow_clone(&work, &origin, &["--branch", "feature"]);
+    let event = work.path("event.json");
+    let pr = serde_json::json!({"event_name": "pull_request", "sha": c, "ref": "refs/pull/7/merge", "base": b, "head": c});
+    fs::write(&event, pr.to_string()).unwrap();
+    // The workflow's own event (a push) is replaced.
+    let run = scan(&work, &clone, &[("MT_TEST_EVENT", &event.display().to_string()), ("MT_BEFORE", ZEROS)]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert_eq!(change(&run)["merge_base"], true, "{}", run.out);
+    assert_eq!(change(&run)["from"], a.as_str(), "{}", run.out);
+    assert_eq!(change(&run)["to"], c.as_str(), "{}", run.out);
+    assert!(run.out.contains("what the pull request adds to its base"), "{}", run.out);
+
+    let push =
+        serde_json::json!({"event_name": "push", "sha": c, "ref": "refs/heads/feature", "before": ZEROS, "default_branch": "main", "base": c, "head": c});
+    fs::write(&event, push.to_string()).unwrap();
+    let run = run_steps(&work, &[CHOOSE], &clone, &[("MT_TEST_EVENT", &event.display().to_string())]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert_eq!(run.outputs.get("range.range"), Some(&format!("{b}...{c}")), "a push is scanned against the default branch: {}", run.out);
+}
+
+#[test]
+fn runners_other_than_windows_or_linux_x64_are_refused() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    for (os, arch) in [("Linux", "ARM64"), ("macOS", "X64"), ("Windows", "ARM64"), ("macOS", "ARM64")] {
+        let run = run_step(&work, CHECK, &repo, &[("RUNNER_OS", os), ("RUNNER_ARCH", arch)]);
+        assert_eq!(run.code, 2, "{os} {arch}: {}", run.out);
+        assert!(run.out.contains(&format!("releases exist for Windows and Linux x64 runners only; this runner is {os} {arch}")), "{}", run.out);
+    }
+}
+
+/// `@main` (any ref that is no release tag and no commit) needs the version
+/// input; a version that is no release tag is refused before any download.
+#[test]
+fn a_ref_or_version_that_is_no_release_tag_is_refused() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ACTION_REF", "main")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("set the version input to a release tag (v...); got 'main'"), "{}", run.out);
+    for bad in ["v1", "v1.2", "V1.2.3", "v1.2.3/../../x", "v1.2.3-", "v1.2.3 x", "v1.2.3\n", "v1.2.3-rc/1", "v١.٢.٣"] {
+        let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", bad)]);
+        assert_eq!(run.code, 2, "{bad:?}: {}", run.out);
+        assert!(run.out.contains("set the version input to a release tag"), "{bad:?}: {}", run.out);
+    }
+    // A pre-release tag passes the check (and then fails on the dead proxy).
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", "v1.2.3-rc.1")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(!run.out.contains("set the version input"), "{}", run.out);
+}
+
+/// Stand-ins for the download and for `gh`: `Invoke-WebRequest` copies the
+/// named file from `MT_FAKE_RELEASE`; `gh` answers `--help` with a help
+/// text that lists the flags in `MT_FAKE_GH_FLAGS` (space-separated; unset:
+/// every flag the action passes, in gh's own layout) and exit code
+/// `MT_FAKE_GH_HELP`, and records any other call in `gh.txt` there and ends
+/// with `MT_FAKE_GH_CODE`.
+const FAKE_RELEASE: &str = r#"function Invoke-WebRequest([string]$Uri, [string]$OutFile, [int]$MaximumRetryCount) {
+  Add-Content -LiteralPath (Join-Path $env:MT_FAKE_RELEASE 'urls.txt') -Value $Uri
+  Copy-Item -LiteralPath (Join-Path $env:MT_FAKE_RELEASE ($Uri -split '/')[-1]) -Destination $OutFile
+}
+function gh {
+  if ($args -contains '--help') {
+    'Verify the integrity and provenance of an artifact using its associated cryptographically signed attestations.'
+    'FLAGS'
+    if ($null -eq $env:MT_FAKE_GH_FLAGS) {
+      '      --deny-self-hosted-runners[=true|false]   Fail verification for attestations generated on self-hosted runners'
+      '  -R, --repo string                             Repository name in the format <owner>/<repo>'
+      '      --signer-workflow string                  Enforce that the workflow that signed the attestation matches the provided value'
+      '      --source-digest string                    Enforce that the digest associated with the source repository matches the provided value'
+      '      --source-ref string                       Enforce that the git ref associated with the source repository matches the provided value'
+    } else {
+      foreach ($flag in $env:MT_FAKE_GH_FLAGS -split ' ') { "      $flag string   help" }
+    }
+    $global:LASTEXITCODE = [int]$env:MT_FAKE_GH_HELP
+    return
+  }
+  Add-Content -LiteralPath (Join-Path $env:MT_FAKE_RELEASE 'gh.txt') -Value ($args -join ' ')
+  $global:LASTEXITCODE = [int]$env:MT_FAKE_GH_CODE
+}
+"#;
+
+/// `--source-digest` is passed only when the action is used at a commit; a
+/// failed attestation check is exit 2.
+#[test]
+fn source_digest_only_for_an_action_used_at_a_commit() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let release = zip.parent().unwrap().display().to_string();
+    let sha = "0f2053b40af9ea00c022ef3c16c70b517d5ad81c";
+    let action = work.path(sha);
+    fs::create_dir_all(&action).unwrap();
+    fs::write(action.join("Cargo.toml"), "[package]\nname = \"modern-tara\"\nversion = \"0.7.0\"\n").unwrap();
+    let action = action.display().to_string();
+    let gh_log = zip.parent().unwrap().join("gh.txt");
+    let fake = [("MT_FAKE_RELEASE", release.as_str()), ("MT_FAKE_GH_HELP", "0"), ("MT_FAKE_GH_CODE", "0")];
+
+    let at_commit = [&fake[..], &[("MT_ACTION_REF", sha), ("GITHUB_ACTION_PATH", action.as_str())]].concat();
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &at_commit, FAKE_RELEASE);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let call = fs::read_to_string(&gh_log).unwrap();
+    assert!(call.contains(&format!("--source-digest {sha}")) && call.contains("--source-ref refs/tags/v0.7.0"), "{call}");
+    assert!(run.outputs.contains_key("download.exe"), "{:?}", run.outputs);
+
+    fs::remove_file(&gh_log).unwrap();
+    let at_tag = [&fake[..], &[("MT_VERSION", "v0.7.0")]].concat();
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &at_tag, FAKE_RELEASE);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let call = fs::read_to_string(&gh_log).unwrap();
+    assert!(!call.contains("--source-digest") && call.contains("--source-ref refs/tags/v0.7.0"), "{call}");
+
+    let refused = [&at_tag[..], &[("MT_FAKE_GH_CODE", "1")]].concat();
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &refused, FAKE_RELEASE);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("has no valid build attestation"), "{}", run.out);
+}
+
+/// Without `gh` the step says so before any download. Whether a gh can check
+/// the release is up to `gh attestation verify` alone: a help text that does
+/// not list a flag the action passes (gh hides deprecated flags there, and may
+/// colour it) never stops the step; it only explains a refusal.
+#[test]
+fn a_missing_gh_is_named_before_any_download_and_an_old_one_by_its_refusal() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let release = zip.parent().unwrap().display().to_string();
+    let urls = zip.parent().unwrap().join("urls.txt");
+    let gh_log = zip.parent().unwrap().join("gh.txt");
+    let all_but = |left_out: &str| {
+        ["--repo", "--signer-workflow", "--source-ref", "--source-digest", "--deny-self-hosted-runners"]
+            .into_iter()
+            .filter(|f| *f != left_out)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let no_deny = all_but("--deny-self-hosted-runners");
+    let no_digest = all_but("--source-digest");
+    let coloured = all_but("").split(' ').map(|f| format!("\u{1b}[0;1;39m{f}\u{1b}[0m")).collect::<Vec<_>>().join(" ");
+    let at_tag = [("MT_VERSION", "v0.7.0"), ("MT_FAKE_RELEASE", release.as_str()), ("MT_FAKE_GH_HELP", "0"), ("MT_FAKE_GH_CODE", "0")];
+    let run_with = |extra: &[(&str, &str)]| {
+        let _ = fs::remove_file(&urls);
+        let _ = fs::remove_file(&gh_log);
+        run_steps_with(&work, &[DOWNLOAD], &repo, &[&at_tag[..], extra].concat(), FAKE_RELEASE)
+    };
+
+    // A help that lacks a flag, or a help call that fails, while the check passes: the release runs.
+    for extra in [vec![("MT_FAKE_GH_FLAGS", no_deny.as_str())], vec![("MT_FAKE_GH_HELP", "1")]] {
+        let run = run_with(&extra);
+        assert_eq!(run.code, 0, "{extra:?}: {}", run.out);
+        assert!(fs::read_to_string(&gh_log).is_ok_and(|call| call.starts_with("attestation verify ")), "{extra:?}: gh checked the release");
+        assert!(!run.out.contains("may be too old"), "{extra:?}: {}", run.out);
+    }
+
+    // A refusal names the flags its help lacks, without the colour codes.
+    let refused = |flags: &str| run_with(&[("MT_FAKE_GH_CODE", "1"), ("MT_FAKE_GH_FLAGS", flags)]);
+    let run = refused(&no_deny);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("has no valid build attestation"), "{}", run.out);
+    assert!(run.out.contains("; gh may be too old: its help lacks --deny-self-hosted-runners"), "{}", run.out);
+    assert!(!run.out.contains("lacks --repo"), "{}", run.out);
+    for flags in [coloured.as_str(), no_digest.as_str()] {
+        // At a tag `--source-digest` is not passed, so a help without it explains nothing.
+        let run = refused(flags);
+        assert_eq!(run.code, 2, "{flags:?}: {}", run.out);
+        assert!(run.out.contains("has no valid build attestation"), "{flags:?}: {}", run.out);
+        assert!(!run.out.contains("may be too old"), "{flags:?}: {}", run.out);
+    }
+    let sha = "0f2053b40af9ea00c022ef3c16c70b517d5ad81c";
+    let action = work.path(sha);
+    fs::create_dir_all(&action).unwrap();
+    fs::write(action.join("Cargo.toml"), "[package]\nname = \"modern-tara\"\nversion = \"0.7.0\"\n").unwrap();
+    let action = action.display().to_string();
+    let at_commit = [
+        ("MT_ACTION_REF", sha),
+        ("GITHUB_ACTION_PATH", action.as_str()),
+        ("MT_FAKE_RELEASE", release.as_str()),
+        ("MT_FAKE_GH_HELP", "0"),
+        ("MT_FAKE_GH_CODE", "1"),
+        ("MT_FAKE_GH_FLAGS", no_digest.as_str()),
+    ];
+    let run = run_steps_with(&work, &[DOWNLOAD], &repo, &at_commit, FAKE_RELEASE);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("; gh may be too old: its help lacks --source-digest"), "{}", run.out);
+
+    // No gh at all: PATH without the folders that hold it, where pwsh stays
+    // reachable. Where gh shares pwsh's folder (`/usr/bin` on Ubuntu), a
+    // folder with only a link to pwsh stands in for it.
+    let gh = format!("gh{}", std::env::consts::EXE_SUFFIX);
+    let pwsh = format!("pwsh{}", std::env::consts::EXE_SUFFIX);
+    let on_path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let mut dirs: Vec<PathBuf> = on_path.iter().filter(|d| !d.join(&gh).is_file()).cloned().collect();
+    if !dirs.iter().any(|d| d.join(&pwsh).is_file()) {
+        let real = on_path.iter().map(|d| d.join(&pwsh)).find(|p| p.is_file()).expect("pwsh is on PATH");
+        let only = work.path("pwsh-only");
+        fs::create_dir_all(&only).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, only.join(&pwsh)).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&real, only.join(&pwsh)) {
+            eprintln!("skipped the no-gh case: gh shares a folder with pwsh here and no link to {} could be made: {e}", real.display());
+            return;
+        }
+        dirs.insert(0, only);
+    }
+    let path = std::env::join_paths(dirs).unwrap().to_string_lossy().into_owned();
+    let run = run_step(&work, DOWNLOAD, &repo, &[("MT_VERSION", "v0.7.0"), ("PATH", &path)]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("the GitHub CLI (gh) is not on this runner's PATH"), "{}", run.out);
+}
+
+/// The `archive` input skips the provenance check, so only a checkout of
+/// the action in the workspace (`uses: ./...`) may use it.
+#[test]
+fn archive_input_only_for_an_action_in_the_workspace() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let zip = local_archive(&work, true);
+    let zip = zip.display().to_string();
+    let here = env!("CARGO_MANIFEST_DIR");
+    let parent = Path::new(here).parent().unwrap().display().to_string();
+    // A sibling whose name the workspace's name begins: `.../mt-f3` is not under `.../mt-f`.
+    let prefix = &here[..here.len() - 1];
+    let outside = work.path("workspace").display().to_string();
+    for (workspace, ok) in [(here, true), (parent.as_str(), true), (prefix, false), (outside.as_str(), false), ("", false)] {
+        let run = run_step(&work, DOWNLOAD, &repo, &[("MT_ARCHIVE", &zip), ("GITHUB_WORKSPACE", workspace)]);
+        if ok {
+            assert_eq!(run.code, 0, "{workspace}: {}", run.out);
+        } else {
+            assert_eq!(run.code, 2, "{workspace}: {}", run.out);
+            assert!(run.out.contains("outside the workspace"), "{workspace}: {}", run.out);
+        }
+    }
 }

@@ -9,7 +9,7 @@ pub mod powershell;
 pub mod python;
 pub mod rust;
 
-use crate::change::Change;
+use crate::change::{Change, LineBreaks};
 use crate::copy::TempRoot;
 use crate::proc::{self, Cmd};
 use std::path::{Path, PathBuf};
@@ -21,12 +21,48 @@ pub fn extensions(stack: &str) -> &'static [&'static str] {
     match stack {
         "csharp" => &["cs"],
         "rust" => &["rs"],
-        "python" => &["py", "pyi"],
-        "js" => &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx"],
-        "css" => &["css"],
+        "python" => &["py", "pyi", "pyw"],
+        "js" => &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "vue", "svelte", "astro"],
+        // Components are in both: their <script> blocks are js, their <style> blocks css.
+        "css" => &["css", "scss", "less", "vue", "svelte", "astro"],
         "powershell" => &["ps1", "psm1"],
         "go" => &["go"],
         _ => &[],
+    }
+}
+
+/// The stacks whose extensions include `path`'s, in [`ALL`] order: none, one,
+/// or js and css for a component file (`.vue`, `.svelte`, `.astro`).
+pub fn stacks_of(path: &str) -> Vec<&'static str> {
+    let ext = crate::change::extension(path);
+    ALL.into_iter().filter(|s| extensions(s).contains(&ext.as_str())).collect()
+}
+
+/// What the tool behind a finding counts as a line break besides `\n` (each
+/// counts `\r\n` once), read from each tool's source:
+///
+/// - `\n` only, as git: rustc (clippy), go/token (`go vet`), tree-sitter
+///   rows (ast-grep, every catalogue finding), `PostCSS` (stylelint:
+///   `Input.fromOffset` splits on `\n`).
+/// - also a lone `\r`: ruff (`LineIndex::from_source_text`) and the
+///   PowerShell tokenizer (`PSScriptAnalyzer`).
+/// - also `\r` and form feed: `CSSTree` (`@eslint/css`, rules `css/...`).
+///   In scss, less and `<style>` blocks `css/prefer-logical-properties` is
+///   a stylelint rule (`PostCSS` lines); the driver (`js/modern-tara.mjs`
+///   `cssTreeLine`) hands its lines over in `CSSTree`'s numbering, as this
+///   mapping has the rule id but not the file.
+/// - also `\r`, U+2028 and U+2029: acorn/espree and TypeScript (`ESLint`).
+/// - also `\r`, U+0085, U+2028 and U+2029: Roslyn (`dotnet format`).
+pub fn line_breaks(stack: &str, source: &str, rule: &str) -> LineBreaks {
+    if source != "tool" {
+        return LineBreaks::Lf;
+    }
+    match stack {
+        "python" | "powershell" => LineBreaks::Cr,
+        "js" => LineBreaks::CrLsPs,
+        "css" if rule.starts_with("css/") => LineBreaks::CrFf,
+        "csharp" => LineBreaks::CrNelLsPs,
+        _ => LineBreaks::Lf,
     }
 }
 
@@ -194,6 +230,33 @@ mod tests {
         let short = Path::new("C:/T/abc");
         assert_eq!(rel_to(short, "C:/T/aaş.rs"), None);
         assert_eq!(rel_to(Path::new("C:/T/mt-ş"), "C:/t/MT-ş/src/aşşşşşşş.rs").as_deref(), Some("src/aşşşşşşş.rs"));
+    }
+
+    #[test]
+    fn pyw_is_python_and_only_components_have_two_stacks() {
+        assert_eq!(stacks_of("gui/app.PYW"), ["python"]);
+        assert_eq!(stacks_of("a.pyi"), ["python"]);
+        assert_eq!((stacks_of("x.css"), stacks_of("x.tsx")), (vec!["css"], vec!["js"]));
+        assert!(stacks_of("x.html").is_empty() && stacks_of("Makefile").is_empty());
+        assert_eq!(stacks_of("src/App.Vue"), ["js", "css"]);
+        // Component files: <script> blocks are js, <style> blocks css; every other extension has one stack.
+        for s in ALL {
+            for e in extensions(s) {
+                let want: &[&str] = if ["vue", "svelte", "astro"].contains(e) { &["js", "css"] } else { &[s] };
+                assert_eq!(stacks_of(&format!("x.{e}")), want, "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_tool_has_its_line_break_rule() {
+        assert_eq!(line_breaks("js", "tool", "no-var"), LineBreaks::CrLsPs);
+        assert_eq!(line_breaks("js", "ast-grep", "javascript-http-client-package"), LineBreaks::Lf, "tree-sitter counts \\n");
+        assert_eq!(line_breaks("css", "tool", "css/prefer-logical-properties"), LineBreaks::CrFf);
+        assert_eq!(line_breaks("css", "tool", "color-function-notation"), LineBreaks::Lf, "stylelint (PostCSS) counts \\n");
+        assert_eq!((line_breaks("python", "tool", "PTH118"), line_breaks("powershell", "tool", "PSAvoidUsingWMICmdlet")), (LineBreaks::Cr, LineBreaks::Cr));
+        assert_eq!(line_breaks("csharp", "tool", "IDE0090"), LineBreaks::CrNelLsPs);
+        assert_eq!((line_breaks("rust", "tool", "clippy::x"), line_breaks("go", "tool", "go/any")), (LineBreaks::Lf, LineBreaks::Lf));
     }
 
     #[test]

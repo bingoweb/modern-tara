@@ -10,8 +10,15 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const notes = [];
+const warnings = [];
 // Touched files the tool could not lint: { file, reason }.
 const unscanned = [];
+// Per file: what the driver resolved (browserslist, tsconfig), for the report's pins.
+const pins = {};
+const pinOf = (file) => (pins[file] ??= {});
+
+// Only the job decides the browserslist environment and config.
+for (const k of ['BROWSERSLIST', 'BROWSERSLIST_CONFIG', 'BROWSERSLIST_ENV', 'BROWSERSLIST_STATS', 'BROWSERSLIST_DANGEROUS_EXTEND']) delete process.env[k];
 
 // The rule ids a config turns on (anything but 'off').
 function enabledRules(config, into) {
@@ -33,6 +40,15 @@ const version = (pkg) => {
 };
 
 const norm = (p) => p.replaceAll('\\', '/');
+const ext = (p) => /\.([^./]+)$/.exec(p)?.[1]?.toLowerCase() ?? '';
+const isFile = (p) => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+const inCopy = (rel) => `${norm(job.root).replace(/\/+$/, '')}/${rel}`;
 
 function relative(root, filePath) {
   const r = norm(root).replace(/\/+$/, '');
@@ -60,33 +76,404 @@ function overlayNodeModules(ts, root, repo) {
   }
 }
 
+// ---------- browserslist ----------
+
+const BROWSERSLIST_ENV = 'production';
+const browserslistConfigs = new Map();
+
+// The nearest browserslist config at or above `rel` inside the copy: a
+// `browserslist` or `.browserslistrc` file, or a package.json `browserslist`
+// key. browserslist's own search would go on above the copy, so it is not used;
+// its parser and query resolution are.
+function browserslistConfig(browserslist, rel) {
+  const parts = rel.split('/').slice(0, -1);
+  for (let i = parts.length; i >= 0; i--) {
+    const dir = parts.slice(0, i).join('/');
+    if (browserslistConfigs.has(dir)) {
+      const hit = browserslistConfigs.get(dir);
+      if (hit) return hit;
+      continue;
+    }
+    const at = (name) => (dir ? `${dir}/${name}` : name);
+    const found = [];
+    for (const name of ['browserslist', '.browserslistrc']) {
+      if (isFile(inCopy(at(name)))) found.push({ file: at(name), config: browserslist.parseConfig(fs.readFileSync(inCopy(at(name)), 'utf8')) });
+    }
+    if (isFile(inCopy(at('package.json')))) {
+      let pkg;
+      try {
+        pkg = JSON.parse(fs.readFileSync(inCopy(at('package.json')), 'utf8').replace(/^\uFEFF/, ''));
+      } catch {
+        pkg = undefined;
+      }
+      if (pkg?.browserslist !== undefined) found.push({ file: at('package.json'), config: pkg.browserslist });
+    }
+    if (found.length > 1) throw new Error(`${found.map((f) => f.file).join(' and ')} both hold a browserslist config`);
+    browserslistConfigs.set(dir, found[0] ?? null);
+    if (found[0]) return found[0];
+  }
+  return null;
+}
+
+/** The browserslist targets of a file: `null` without a config, else `{ config, env, queries, targets }` or `{ config, error }`. */
+function browsersFor(browserslist, rel) {
+  let found;
+  try {
+    found = browserslistConfig(browserslist, rel);
+  } catch (e) {
+    return { config: null, error: e.message };
+  }
+  if (!found) return null;
+  const sections = typeof found.config === 'object' && !Array.isArray(found.config) ? found.config : { defaults: found.config };
+  const picked = sections[BROWSERSLIST_ENV] ?? sections.defaults;
+  const queries = picked === undefined ? ['defaults'] : [picked].flat().flatMap((q) => String(q).split(',')).map((q) => q.trim()).filter(Boolean);
+  try {
+    return { config: found.file, env: BROWSERSLIST_ENV, queries, targets: browserslist(queries, { path: inCopy(rel), env: BROWSERSLIST_ENV }) };
+  } catch (e) {
+    return { config: found.file, env: BROWSERSLIST_ENV, queries, error: e.message };
+  }
+}
+
+/** stylelint-plugin-use-baseline's `available` from browserslist queries: `baseline widely|newly|<year>`, else "widely". */
+function baselineAvailable(queries = []) {
+  for (const q of queries) {
+    const m = /^baseline\s+(newly|widely|\d{4})\b/i.exec(q.trim());
+    if (m) return /^\d/.test(m[1]) ? Number(m[1]) : m[1].toLowerCase();
+  }
+  return 'widely';
+}
+
+// web-features (per BCD key: the first version of each core browser) and
+// baseline-browser-mapping (the engine version of downstream browsers), loaded
+// only when a file has targets.
+let supportData;
+async function support() {
+  if (!supportData) {
+    const { features } = await import('web-features');
+    const keys = new Map();
+    for (const f of Object.values(features)) {
+      for (const [key, v] of Object.entries(f.status?.by_compat_key ?? {})) keys.set(key, v.support ?? {});
+    }
+    const { getAllVersions } = await import('baseline-browser-mapping');
+    const engines = new Map();
+    for (const v of getAllVersions({ includeDownstreamBrowsers: true, includeKaiOS: true, suppressWarnings: true })) {
+      if (v.engine && v.engine_version) engines.set(`${v.browser} ${vkey(v.version)}`, v);
+    }
+    supportData = { keys, engines };
+  }
+  return supportData;
+}
+
+const CORE_BROWSERS = { chrome: 'chrome', and_chr: 'chrome_android', edge: 'edge', firefox: 'firefox', and_ff: 'firefox_android', safari: 'safari', ios_saf: 'safari_ios' };
+const DOWNSTREAM = { samsung: 'samsunginternet_android', opera: 'opera', op_mob: 'opera_android', android: 'webview_android', and_uc: 'uc_android', and_qq: 'qq_android', kaios: 'kai_os' };
+const ENGINE_BROWSER = { Blink: 'chrome', Gecko: 'firefox' };
+
+// Versions as browserslist and web-features write them: `15.4`, `15.2-15.3`
+// (its lowest), `TP` (newest), `\u2264 18` (18).
+const vparts = (v) => (/^tp$/i.test(v) ? [Infinity] : String(v).replace(/^\u2264/, '').split('-')[0].split('.').map(Number));
+function vkey(v) {
+  const p = vparts(v);
+  while (p.length > 1 && p.at(-1) === 0) p.pop();
+  return p.join('.');
+}
+function atLeast(have, need) {
+  const a = vparts(have);
+  const b = vparts(need);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (Number.isNaN(x) || Number.isNaN(y)) return false;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
+// Targets no feature data covers (Opera Mini, IE, ...): left out of every
+// floor and named once in the run's notes, so they never decide a verdict.
+const unevaluated = new Set();
+function unevaluatedNote() {
+  if (unevaluated.size > 0) notes.push(`browserslist: no feature data, not evaluated: ${[...unevaluated].toSorted().join(', ')}`);
+}
+
+/**
+ * The targets that lack what a finding suggests: every BCD key in `keys` must
+ * be supported (web-features `by_compat_key`); a `node` target needs
+ * `nodeMin`. A target neither web-features nor baseline-browser-mapping
+ * covers is not evaluated (see `unevaluated`); the others form the floor.
+ */
+async function lacking(targets, keys, nodeMin) {
+  const missing = [];
+  const need = new Set();
+  if (keys.length === 0 && !nodeMin) return { missing, need: [] };
+  const data = keys.length > 0 ? await support() : null;
+  for (const target of targets) {
+    const [name, ver] = target.split(' ');
+    if (name === 'node') {
+      if (nodeMin && !atLeast(ver, nodeMin)) {
+        missing.push(target);
+        need.add(`node ${nodeMin}`);
+      } else if (!nodeMin) {
+        unevaluated.add(target);
+      }
+      continue;
+    }
+    if (!data) continue;
+    let browser = CORE_BROWSERS[name];
+    let have = ver;
+    let engine = null;
+    if (!browser) {
+      // A downstream browser has what its engine's browser has (Samsung Internet 20 is Blink 106).
+      const down = DOWNSTREAM[name] && data.engines.get(`${DOWNSTREAM[name]} ${vkey(ver)}`);
+      browser = down && ENGINE_BROWSER[down.engine];
+      have = down?.engine_version;
+      engine = down?.engine;
+    }
+    if (!browser) {
+      unevaluated.add(target);
+      continue;
+    }
+    let first = null;
+    let unsupported = false;
+    for (const key of keys) {
+      const since = data.keys.get(key)?.[browser];
+      if (since === undefined) {
+        unsupported = true;
+        break;
+      }
+      if (!atLeast(have, since) && (first === null || atLeast(since, first))) first = since;
+    }
+    if (unsupported) {
+      missing.push(target);
+      need.add(`${name}: not supported`);
+    } else if (first !== null) {
+      const v = first.replace(/^\u2264/, '');
+      missing.push(target);
+      need.add(engine ? `${name} with ${engine} ${v}` : `${name} ${v}`);
+    }
+  }
+  return { missing, need: [...need] };
+}
+
+/** Warns once about BCD keys web-features does not know (a table error, never silent). */
+async function checkKeys(keys) {
+  const data = await support();
+  const unknown = [...new Set(keys)].filter((k) => !data.keys.has(k));
+  if (unknown.length > 0) warnings.push(`web-features has no support data for ${unknown.join(', ')}: findings that need them are treated as unsupported`);
+}
+
+// ---------- TypeScript ----------
+
+const parsedConfigs = new Map();
+/** One tsconfig (extends included): `options`, `errors`, the `files` it takes (lower-case absolute paths) and its `references` (copy-relative). */
+function parsedTsconfig(ts, rel) {
+  if (!parsedConfigs.has(rel)) {
+    const diags = [];
+    const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => diags.push(d) };
+    // Component files count as inputs, so `include: ["src/**/*.vue"]` takes them.
+    const components = ['.vue', '.svelte', '.astro'].map((extension) => ({ extension, isMixedContent: true, scriptKind: ts.ScriptKind.Deferred }));
+    let parsed;
+    try {
+      parsed = ts.getParsedCommandLineOfConfigFile(inCopy(rel), {}, host, undefined, undefined, components);
+    } catch (e) {
+      diags.push({ messageText: e.message, category: ts.DiagnosticCategory.Error });
+    }
+    // 18003: no inputs matched `include`; the options are still right.
+    const errors = [...diags, ...(parsed?.errors ?? [])]
+      .filter((d) => d.category === ts.DiagnosticCategory.Error && d.code !== 18003)
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));
+    const files = new Set((parsed?.fileNames ?? []).map((f) => norm(f).toLowerCase()));
+    const references = (parsed?.projectReferences ?? []).map((r) => relative(job.root, norm(ts.resolveProjectReferencePath(r))));
+    parsedConfigs.set(rel, { options: parsed?.options, errors, files, references });
+  }
+  return parsedConfigs.get(rel);
+}
+
+/**
+ * The tsconfig that compiles `entry`: its nearest one, or when that does not
+ * take the file (a solution config, `files: []` with `references`, as
+ * create-vite writes), the first referenced one that does, breadth first.
+ * A referenced config that does not resolve stands in when none takes the
+ * file, so its error is reported rather than the solution config's options.
+ */
+function tsconfigFor(ts, entry) {
+  const want = norm(inCopy(entry.path)).toLowerCase();
+  const nearest = parsedTsconfig(ts, entry.tsconfig);
+  if (nearest.files.has(want) || nearest.references.length === 0) return entry.tsconfig;
+  const seen = new Set([entry.tsconfig.toLowerCase()]);
+  const queue = [...nearest.references];
+  let broken = null;
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    // A reference outside the copy stays an absolute path: nothing to read there.
+    if (seen.has(rel.toLowerCase()) || /^([a-z]:)?\//i.test(rel)) continue;
+    seen.add(rel.toLowerCase());
+    const config = parsedTsconfig(ts, rel);
+    if (config.files.has(want)) return rel;
+    if (config.errors.length > 0 || !config.options) broken ??= rel;
+    queue.push(...config.references);
+  }
+  return broken ?? entry.tsconfig;
+}
+
+const YEAR_MAX = 9999;
+function libFileYear(name) {
+  if (name === 'lib.d.ts') return 5;
+  const m = /^lib\.(es\d+|esnext|es6)(?:\.full)?\.d\.ts$/i.exec(name);
+  if (!m) return null;
+  const v = m[1].toLowerCase();
+  if (v === 'esnext') return YEAR_MAX;
+  if (v === 'es6') return 2015;
+  return Number(v.slice(2));
+}
+
+const TLA_MODULES = ['ES2022', 'ESNext', 'System', 'Node16', 'Node18', 'Node20', 'NodeNext', 'Preserve'];
+const IMPORT_META_MODULES = ['ES2020', ...TLA_MODULES];
+
+/**
+ * What tsc makes of one file under its tsconfig ({@link tsconfigFor}, extends included):
+ * target, lib (the ES year its declarations reach), module kind, whether the
+ * output is CommonJS, and whether top-level await / import.meta compile.
+ */
+function tsInfo(ts, entry) {
+  const tsconfig = tsconfigFor(ts, entry);
+  const { options, errors } = parsedTsconfig(ts, tsconfig);
+  if (!options || errors.length > 0) return { config: tsconfig, error: errors.join('; ') || 'not parsed' };
+  const T = ts.ScriptTarget;
+  const target = ts.getEmitScriptTarget(options);
+  const targetYear = target >= T.ESNext ? YEAR_MAX : target === T.ES3 ? 3 : target === T.ES5 ? 5 : 2015 + (target - T.ES2015);
+  const targetName = targetYear === YEAR_MAX ? 'ESNext' : `ES${targetYear}`;
+  const libExplicit = Array.isArray(options.lib);
+  const libs = libExplicit ? options.lib : [ts.getDefaultLibFileName(options)];
+  const years = libs.map(libFileYear).filter((y) => y !== null);
+  const libYear = years.length > 0 ? Math.max(...years) : 0;
+  const moduleKind = ts.getEmitModuleKind(options);
+  const M = ts.ModuleKind;
+  const moduleName = Object.keys(M).find((k) => M[k] === moduleKind && Number.isNaN(Number(k))) ?? String(moduleKind);
+  const e = ext(entry.path);
+  let cjs;
+  if (e === 'cts' || e === 'cjs') cjs = true;
+  else if (e === 'mts' || e === 'mjs') cjs = false;
+  else if (entry.kind && !['js', 'ts'].includes(entry.kind)) cjs = false;
+  else {
+    const implied = ts.getImpliedNodeFormatForFile(inCopy(entry.path), undefined, ts.sys, options);
+    cjs = implied === M.CommonJS || (implied === undefined && [M.CommonJS, M.AMD, M.UMD].includes(moduleKind));
+  }
+  const allowed = (list) => !cjs && list.some((k) => M[k] === moduleKind);
+  return {
+    config: tsconfig,
+    target: targetName,
+    targetYear,
+    lib: libExplicit ? options.lib.map((l) => l.replace(/^lib\./, '').replace(/\.d\.ts$/, '')) : null,
+    libYear,
+    module: moduleName,
+    cjs,
+    topLevelAwait: allowed(TLA_MODULES) && targetYear >= 2017,
+    importMeta: allowed(IMPORT_META_MODULES),
+    allowJs: Boolean(options.allowJs),
+    checkJs: Boolean(options.checkJs),
+  };
+}
+
+/**
+ * Whether an ESLint line:column of `code` lies in one of its client script
+ * blocks (`scripts(code)`, each `{ from, to }`). Lines break where ESLint's
+ * do: CR, LF, CRLF, U+2028, U+2029; columns count UTF-16 units from 1,
+ * without a BOM (ESLint drops it).
+ */
+function clientSpans(withBom, scripts) {
+  const code = withBom.replace(/^\uFEFF/, '');
+  const spans = scripts(code).map((b) => [b.from, b.to]);
+  if (spans.length === 0) return null;
+  const starts = [0];
+  // \p{Zl} and \p{Zp} are exactly U+2028 and U+2029.
+  for (const m of code.matchAll(/\r\n|[\r\n\p{Zl}\p{Zp}]/gu)) starts.push(m.index + m[0].length);
+  return (line, column) => {
+    const offset = (starts[line - 1] ?? Infinity) + column - 1;
+    return spans.some(([from, to]) => offset >= from && offset < to);
+  };
+}
+
+const LONE_CR = /\r(?!\n)/g;
 const STRICT_NULL = /strictNullChecks/;
+const COMPONENT_KINDS = new Set(['vue', 'svelte', 'astro']);
+const TS_SCRIPT = /<script\b[^>]*\blang\s*=\s*["']?(ts|tsx|typescript)\b/i;
 
 async function runEslint() {
   const ts = require('typescript');
   overlayNodeModules(ts, job.root, job.repo);
+  const browserslist = require('browserslist');
   const { ESLint } = await import('eslint');
-  const { buildConfig, ruleIds } = await import('./modern-tara.eslint.mjs');
+  const { astroScan, buildConfig, componentParsers, ruleIds } = await import('./modern-tara.eslint.mjs');
+  const parsers = await componentParsers(job.files);
   const wanted = ruleIds();
   const results = [];
   const kinds = {};
-  const warnings = [];
-  let files = job.files;
   let strictNullNote = false;
   const rules = new Set();
   const seen = new Set();
+  const commonjsClassic = new Set();
 
+  // TypeScript's view of each file and its browserslist targets, before linting:
+  // a file tsc emits as CommonJS gets no module rules.
+  for (const entry of job.files) {
+    const pin = pinOf(entry.path);
+    if (COMPONENT_KINDS.has(entry.kind)) {
+      let code = '';
+      try {
+        code = fs.readFileSync(inCopy(entry.path), 'utf8');
+      } catch {
+        // Reported as not readable below (ESLint returns no result).
+      }
+      entry.scriptTs = entry.kind === 'astro' || TS_SCRIPT.test(code);
+      if (entry.kind === 'astro') {
+        // A `<script>` the scan could not read was not linted: never a clean file.
+        const bare = code.charCodeAt(0) === 0xfeff ? code.slice(1) : code;
+        const { blocks, unparsed, broken } = astroScan(bare, parsers.astro);
+        entry.client = clientSpans(code, () => blocks);
+        const lineAt = (offset) => bare.slice(0, offset).split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u).length;
+        if (broken) {
+          unscanned.push({ file: entry.path, reason: `its template could not be read (line ${lineAt(broken.offset)}: ${broken.message}), so no <script> in it was linted` });
+        }
+        for (const u of unparsed) {
+          unscanned.push({ file: entry.path, reason: `the <script> tag on line ${lineAt(u.offset)} could not be read (${u.reason}), so its code was not linted` });
+        }
+      }
+      // vue-eslint-parser ends a line at LF alone, ESLint and modern-tara's
+      // line mapping at a lone CR too. In the copy a lone CR becomes the LF
+      // it means in both HTML and JavaScript (template literals included), so
+      // the line numbers agree; offsets do not move.
+      const lf = entry.kind === 'vue' ? code.replaceAll(LONE_CR, '\n') : code;
+      if (lf !== code) fs.writeFileSync(inCopy(entry.path), lf);
+    }
+    const e = ext(entry.path);
+    // `.cts` is CommonJS output whatever the tsconfig says. A `.js`/`.jsx` file
+    // counts only when tsc compiles it (allowJs); `.cjs` stays plain CommonJS JS.
+    entry.cjs = e === 'cts';
+    if (entry.tsconfig) {
+      const info = tsInfo(ts, entry);
+      const compiled = entry.ts || (info.allowJs && (e === 'js' || e === 'jsx'));
+      info.checked = Boolean(entry.ts || entry.scriptTs || (info.allowJs && info.checkJs));
+      pin.ts = info;
+      entry.cjs ||= Boolean(compiled && info.cjs);
+    }
+    pin.browserslist = browsersFor(browserslist, entry.path);
+  }
+
+  let files = job.files;
   for (let attempt = 0; attempt < 2 && files.length > 0; attempt++) {
-    const config = buildConfig(job.root, files);
+    const config = buildConfig(job.root, files, parsers);
     enabledRules(config, rules);
     const eslint = new ESLint({
       cwd: job.root,
       overrideConfigFile: true,
       overrideConfig: config,
       cache: false,
-      ignore: false,
+      // ESLint ignores node_modules/ and .git/ even with `ignore: false`; these
+      // patterns lift that, and a file it still ignores is reported unscanned.
+      ignore: true,
+      ignorePatterns: ['!**/node_modules/', '!.git/'],
       errorOnUnmatchedPattern: false,
-      warnIgnored: false,
+      warnIgnored: true,
     });
     const linted = await eslint.lintFiles(files.map((f) => f.path));
     const retry = [];
@@ -94,13 +481,20 @@ async function runEslint() {
       const file = relative(job.root, r.filePath);
       const entry = files.find((f) => f.path.toLowerCase() === file.toLowerCase());
       if (entry) seen.add(entry.path);
-      const fatal = r.messages.find((m) => m.fatal);
       const unparsed = (reason) => {
         notes.push(`${file}: ${reason}`);
         unscanned.push({ file, reason });
       };
+      const ignored = r.messages.find((m) => m.ruleId === null && !m.fatal && m.message.startsWith('File ignored'));
+      if (ignored) {
+        unscanned.push({ file, reason: `ESLint did not lint it: ${ignored.message}` });
+        continue;
+      }
+      const fatal = r.messages.find((m) => m.fatal);
       if (fatal) {
-        if (attempt === 0 && entry && !entry.ts && entry.sourceType === 'script') {
+        if (attempt === 0 && entry && COMPONENT_KINDS.has(entry.kind)) {
+          unparsed(`not parsed: ${fatal.message}`);
+        } else if (attempt === 0 && entry && !entry.ts && entry.sourceType === 'script') {
           // Said to be a classic script but it is not one: lint it as the ES module it is.
           retry.push({ ...entry, sourceType: 'module', fromScript: true });
         } else if (attempt === 0 && entry) {
@@ -119,14 +513,22 @@ async function runEslint() {
         kinds[entry.path] = entry.sourceType;
         if (entry.fromScript) warnings.push(`${entry.path} is in classic-scripts but parses only as an ES module`);
       }
+      const classic = entry && !entry.ts && entry.sourceType === 'script';
       for (const m of r.messages) {
         if (!m.ruleId || !(wanted.has(m.ruleId) || m.ruleId.startsWith('es-x/'))) continue;
         if (STRICT_NULL.test(m.message) && m.line === 1 && m.ruleId.includes('nullish')) {
           strictNullNote = true;
           continue;
         }
+        if (classic && m.ruleId === 'unicorn/prefer-module') {
+          // Only CommonJS names say the file is not a classic script ('use strict' is fine there).
+          if (m.messageId !== 'error/identifier') continue;
+          commonjsClassic.add(entry.path);
+        }
         // `fixable`: ESLint offers an autofix (a suggestion alone does not count).
-        results.push({ file, line: m.line, column: m.column, rule: m.ruleId, message: m.message, fixable: Boolean(m.fix) });
+        // `client`: in an .astro client script (browser code, not the server's Node).
+        const client = Boolean(entry?.client?.(m.line, m.column));
+        results.push({ file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, messageId: m.messageId ?? null, message: m.message, fixable: Boolean(m.fix), client });
       }
     }
     if (retry.length > 0 && attempt === 0) {
@@ -136,11 +538,110 @@ async function runEslint() {
     files = retry;
   }
   for (const f of job.files) {
-    if (!seen.has(f.path)) unscanned.push({ file: f.path, reason: 'ESLint returned no result for it' });
+    if (!seen.has(f.path)) unscanned.push({ file: f.path, reason: isFile(inCopy(f.path)) ? 'ESLint returned no result for it' : 'not in the temp copy' });
+  }
+  for (const file of commonjsClassic) {
+    warnings.push(`${file} is in classic-scripts but uses require/module/exports/__dirname (CommonJS): unicorn/prefer-module still applies`);
   }
   if (strictNullNote) notes.push('prefer-nullish-coalescing needs strictNullChecks; it was skipped where the tsconfig lacks it.');
-  const tool = `eslint ${version('eslint')} (unicorn ${version('eslint-plugin-unicorn')}, es-x ${version('eslint-plugin-es-x')}, typescript-eslint ${version('typescript-eslint')}, typescript ${version('typescript')})`;
-  return { tool, results, notes, warnings, kinds, unscanned, rules: [...rules].sort() };
+  const components = job.files.filter((f) => COMPONENT_KINDS.has(f.kind)).length;
+  if (components > 0) notes.push(`${components} .vue/.svelte/.astro file(s) linted without type information (the type-aware typescript-eslint rules are skipped there).`);
+  await annotateBrowsers(results, (r) => job.bcd?.[r.rule] ?? [], (r) => job.nodeMin?.[r.rule]);
+  const tool = `eslint ${version('eslint')} (unicorn ${version('eslint-plugin-unicorn')}, es-x ${version('eslint-plugin-es-x')}, typescript-eslint ${version('typescript-eslint')}, typescript ${version('typescript')}, vue-eslint-parser ${version('vue-eslint-parser')}, svelte-eslint-parser ${version('svelte-eslint-parser')}, astro-eslint-parser ${version('astro-eslint-parser')}, browserslist ${version('browserslist')}, web-features ${version('web-features')})`;
+  return { tool, results, notes, warnings, kinds, unscanned, pins, rules: [...rules].toSorted() };
+}
+
+/** Adds `browsers` ({ missing, need } or { error }) to each result whose file has browserslist targets. */
+// `curated(r)`: the keys come from a table (a missing one is a table error and
+// warns); derived keys (an unprefixed property) that web-features lacks just count as unsupported.
+async function annotateBrowsers(results, keysOf, nodeMinOf = () => undefined, curated = () => true) {
+  const used = new Set();
+  for (const r of results) {
+    const b = pins[r.file]?.browserslist;
+    if (!b) continue;
+    if (b.error) {
+      r.browsers = { error: b.error };
+      continue;
+    }
+    const keys = keysOf(r);
+    if (curated(r)) for (const k of keys) used.add(k);
+    r.browsers = await lacking(b.targets, keys, nodeMinOf(r));
+  }
+  if (used.size > 0) await checkKeys([...used]);
+  unevaluatedNote();
+}
+
+// ---------- stylelint ----------
+
+const VENDOR_RULES = ['property-no-vendor-prefix', 'value-no-vendor-prefix', 'selector-no-vendor-prefix', 'at-rule-no-vendor-prefix', 'media-feature-name-no-vendor-prefix'];
+const PREFIX = /^-(webkit|moz|ms|o)-/i;
+// The old prefixed gradient syntax is not the standard one (`top` against `to bottom`).
+const OLD_GRADIENT = /-(webkit|moz|ms|o)-(repeating-)?(linear|radial)-gradient/i;
+const LOGICAL_RULE = 'css/prefer-logical-properties';
+const LONGHAND_RULE = 'declaration-block-no-redundant-longhand-properties';
+// <style lang> values the installed syntaxes parse.
+const STYLE_LANGS = new Set(['', 'css', 'scss', 'less', 'postcss', 'pcss']);
+
+/**
+ * The CSSTree line (CR, LF, CRLF and form feed each end one) of a PostCSS
+ * line:column (LF lines, UTF-16 columns from 1, after a BOM PostCSS drops).
+ */
+function cssTreeLine(withBom, line, column) {
+  const code = withBom.charCodeAt(0) === 0xfeff ? withBom.slice(1) : withBom;
+  let start = 0;
+  for (let l = 1; l < line; l++) {
+    const next = code.indexOf('\n', start);
+    if (next < 0) return line;
+    start = next + 1;
+  }
+  const before = code.slice(0, start + Math.max(column - 1, 0));
+  return (before.match(/\r\n|[\r\n\f]/g)?.length ?? 0) + 1;
+}
+
+/** The deepest node of a postcss root (or document) whose source range holds line:column. */
+function nodeAt(root, line, column) {
+  let best = null;
+  const holds = (n) => {
+    const s = n.source?.start;
+    const e = n.source?.end;
+    if (!s || !e) return false;
+    const after = line > s.line || (line === s.line && column >= s.column);
+    const before = line < e.line || (line === e.line && column <= e.column);
+    return after && before;
+  };
+  root.walk((n) => {
+    if (holds(n)) best = n;
+  });
+  return best;
+}
+
+// Logical values whose support BCD keeps per value (`css.properties.float.inline-start`).
+const LOGICAL_VALUE_KEYS = new Set(['text-align', 'float', 'clear']);
+
+/** BCD keys of what a CSS finding suggests, for the browserslist check. */
+function cssKeys({ rule, message, unprefixedKey, line, column }, parsed) {
+  // The replacement, first in quotes: "Expected logical property 'margin-inline-start' instead of ...".
+  const replacement = message.split("'")[1];
+  switch (rule) {
+    case 'color-function-notation':
+      return ['css.types.color.rgb.space_separated_parameters', 'css.types.color.rgb.alpha_parameter', 'css.types.color.hsl.space_separated_parameters', 'css.types.color.hsl.alpha_parameter'];
+    case 'media-feature-range-notation':
+      return ['css.at-rules.media.range_syntax'];
+    case LOGICAL_RULE:
+      if (message.startsWith('Expected logical property')) return [`css.properties.${replacement}`];
+      if (message.startsWith('Expected logical value') && parsed) {
+        const decl = nodeAt(parsed, line, column);
+        const property = decl?.type === 'decl' ? decl.prop.toLowerCase() : '';
+        if (LOGICAL_VALUE_KEYS.has(property)) return [`css.properties.${property}.${replacement}`];
+      }
+      return [];
+    case LONGHAND_RULE: {
+      const name = message.split('"')[1];
+      return name ? [`css.properties.${name}`] : [];
+    }
+    default:
+      return unprefixedKey ? [unprefixedKey] : [];
+  }
 }
 
 async function runStylelint() {
@@ -148,10 +649,56 @@ async function runStylelint() {
   const baselineModule = await import('stylelint-plugin-use-baseline');
   const useBaseline = baselineModule.default ?? baselineModule;
   const { default: config } = await import('./modern-tara.stylelint.mjs');
+  const browserslist = require('browserslist');
+  const syntaxes = {
+    scss: (await import('postcss-scss')).default,
+    less: (await import('postcss-less')).default,
+    html: (await import('postcss-html')).default,
+  };
+  const postcss = (await import('postcss')).default;
+  const syntaxFor = (file) => {
+    const e = ext(file);
+    if (e === 'scss' || e === 'less') return syntaxes[e];
+    if (COMPONENT_KINDS.has(e) || e === 'html') return syntaxes.html;
+    return undefined;
+  };
   const results = [];
   const rules = new Set();
+  const probeCache = new Map();
+  // Each file's postcss tree (its own syntax), for the node a warning points at.
+  const parsedRoots = new Map();
+  const codes = new Map();
+  const lintSnippet = async (code, rulesObj, fix = false) =>
+    (await stylelint.lint({ code, config: { plugins: [useBaseline], rules: rulesObj }, fix, quietDeprecationWarnings: true })).results[0];
+
+  // A vendor-prefix finding is `high` only when stylelint's own fix gives a
+  // construct use-baseline knows and finds Baseline at the file's `available`.
+  async function vendorHigh(rule, snippet, name, propertyOfValue, available) {
+    const key = JSON.stringify([rule, snippet, name, propertyOfValue, available]);
+    if (!probeCache.has(key)) {
+      probeCache.set(
+        key,
+        (async () => {
+          const fixed = (await stylelint.lint({ code: snippet, config: { rules: { [rule]: true } }, fix: true, quietDeprecationWarnings: true })).code;
+          if (typeof fixed !== 'string' || fixed === snippet) return false;
+          const at = (await lintSnippet(fixed, { 'plugin/use-baseline': [true, { available }] })).warnings;
+          if (at.length > 0) return false;
+          // Known to the plugin: before Baseline began (2015) it reports the construct by name.
+          const early = (await lintSnippet(fixed, { 'plugin/use-baseline': [true, { available: 2014 }] })).warnings.map((w) => w.text);
+          const wanted = propertyOfValue ?? name;
+          return early.some((t) => t.includes(`"${wanted}"`));
+        })(),
+      );
+    }
+    return probeCache.get(key);
+  }
+
   for (const f of job.files) {
-    const abs = `${norm(job.root)}/${f.path}`;
+    const abs = inCopy(f.path);
+    const pin = pinOf(f.path);
+    pin.browserslist = browsersFor(browserslist, f.path);
+    const available = pin.browserslist?.queries ? baselineAvailable(pin.browserslist.queries) : 'widely';
+    pin.available = available;
     let code;
     try {
       code = fs.readFileSync(abs, 'utf8');
@@ -159,17 +706,56 @@ async function runStylelint() {
       unscanned.push({ file: f.path, reason: `not readable: ${e.message}` });
       continue;
     }
-    const fileConfig = config(useBaseline, f.available);
+    codes.set(f.path, code);
+    const syntax = syntaxFor(f.path);
+    const isCss = !syntax;
+    // postcss-html places a block by lines that a lone CR also ends, PostCSS
+    // counts inside it at LF alone. A lone CR is whitespace to CSS and HTML
+    // both: as a space the whole file has LF lines (git's), offsets unmoved.
+    if (syntax === syntaxes.html) code = code.replaceAll(LONE_CR, ' ');
+    let parsed;
+    try {
+      parsed = (syntax ?? postcss).parse(code, { from: abs });
+      parsedRoots.set(f.path, parsed);
+    } catch {
+      parsed = null; // stylelint reports the syntax error below.
+    }
+    if (syntax === syntaxes.html && parsed) {
+      // postcss-html drops a <style> whose lang it has no syntax for (stylus, sass): never silently.
+      // Not counted: a `<style>` in a comment or in script text (no tag to
+      // postcss-html either) and an empty one with `src`/`href` (no code).
+      const markup = code.replaceAll(/<!--[\s\S]*?-->/g, '').replaceAll(/<script\b[\s\S]*?<\/script\s*>/gi, '');
+      const tags = [...markup.matchAll(/<style\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)(?:<\/style\s*>|$)/gi)].filter(
+        (t) => !(/(?:^|\s)(?:src|href)\s*=/i.test(t[1]) && t[2].trim() === ''),
+      );
+      const langs = tags.map((t) => /(?:^|\s)lang\s*=\s*["']?([\w-]+)/i.exec(t[1])?.[1]?.toLowerCase() ?? '');
+      const other = langs.filter((l) => !STYLE_LANGS.has(l));
+      // `style="..."` attributes are roots of their own (`source.inline`): only the blocks count.
+      const blocks = parsed.nodes.filter((root) => !root.source?.inline).length;
+      if (other.length > 0 || blocks < tags.length) {
+        const why = other.length > 0 ? `<style lang="${other[0]}"> is not scanned (css, scss and less are)` : `${tags.length - blocks} <style> block(s) not parsed`;
+        notes.push(`${f.path}: ${why}`);
+        unscanned.push({ file: f.path, reason: why });
+      }
+    }
+    const fileConfig = config(useBaseline, available, { logical: !isCss, logicalProperties: job.logicalProperties ?? [] });
     for (const id of Object.keys(fileConfig.rules)) rules.add(id);
     const res = await stylelint.lint({
       code,
       codeFilename: abs,
       config: fileConfig,
+      customSyntax: syntax,
       cache: false,
       quietDeprecationWarnings: true,
+      // A file under node_modules/ or .git/ is linted like any other.
+      disableDefaultIgnores: true,
       // A stylelint-disable comment never hides a finding (only modern-tara.toml waives).
       ignoreDisables: true,
     });
+    if (res.results.length === 0 || res.results.some((r) => r.ignored)) {
+      unscanned.push({ file: f.path, reason: res.results.length === 0 ? 'stylelint returned no result for it' : 'stylelint ignored it' });
+      continue;
+    }
     for (const r of res.results) {
       for (const w of r.warnings) {
         if (w.rule === 'CssSyntaxError') {
@@ -177,51 +763,113 @@ async function runStylelint() {
           unscanned.push({ file: f.path, reason: `not parsed: ${w.text}` });
           continue;
         }
-        results.push({ file: f.path, line: w.line, column: w.column, rule: w.rule, message: w.text });
+        const out = { file: f.path, line: w.line, column: w.column, rule: w.rule, message: w.text };
+        if (VENDOR_RULES.includes(w.rule)) {
+          const verdict = await vendorVerdict(w, parsed, available);
+          out.vendorHigh = verdict.high;
+          out.unprefixedKey = verdict.key;
+        }
+        results.push(out);
       }
       for (const w of r.invalidOptionWarnings ?? []) notes.push(`stylelint option: ${w.text}`);
     }
   }
+
+  async function vendorVerdict(w, parsed, available) {
+    const quoted = w.text.split('"')[1] ?? '';
+    const node = parsed ? nodeAt(parsed, w.line, w.column) : null;
+    switch (w.rule) {
+      case 'property-no-vendor-prefix': {
+        if (node?.type !== 'decl') return { high: false };
+        const name = node.prop.replace(PREFIX, '').toLowerCase();
+        return { high: await vendorHigh(w.rule, `a { ${node.prop}: ${node.value}; }`, name, undefined, available), key: `css.properties.${name}` };
+      }
+      case 'value-no-vendor-prefix': {
+        if (node?.type !== 'decl' || OLD_GRADIENT.test(node.value)) return { high: false };
+        return { high: await vendorHigh(w.rule, `a { ${node.prop}: ${node.value}; }`, quoted.replace(PREFIX, ''), node.prop.toLowerCase(), available) };
+      }
+      case 'selector-no-vendor-prefix': {
+        const name = quoted.replace(/^:+/, '').replace(PREFIX, '');
+        return { high: await vendorHigh(w.rule, `${quoted} { color: red; }`, name, undefined, available), key: `css.selectors.${name}` };
+      }
+      case 'at-rule-no-vendor-prefix': {
+        const params = node?.type === 'atrule' ? node.params : '';
+        const name = quoted.replace(/^@/, '').replace(PREFIX, '');
+        return { high: await vendorHigh(w.rule, `${quoted} ${params} {}`, `@${name}`, undefined, available), key: `css.at-rules.${name}` };
+      }
+      default:
+        // The fix of media-feature-name-no-vendor-prefix (`min-device-pixel-ratio`) is no standard feature.
+        return { high: false };
+    }
+  }
+
   // @eslint/css: physical properties that have a logical equivalent, only
   // those in job.logicalProperties (the rule's own options allow every
   // other property and every unit); values are classified by modern-tara.
-  const { ESLint } = await import('eslint');
-  const css = (await import('@eslint/css')).default;
-  const logical = 'css/prefer-logical-properties';
-  const schema = css.rules['prefer-logical-properties'].meta.schema[0].properties;
-  const keep = new Set(job.logicalProperties ?? []);
-  const options = {
-    allowProperties: schema.allowProperties.items.enum.filter((p) => !keep.has(p)),
-    allowUnits: [...schema.allowUnits.items.enum],
-  };
-  rules.add(logical);
-  const eslint = new ESLint({
-    cwd: job.root,
-    overrideConfigFile: true,
-    overrideConfig: [
-      {
-        files: ['**/*.css'],
-        language: 'css/css',
-        languageOptions: { tolerant: true },
-        plugins: { css },
-        linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'off' },
-        rules: { [logical]: ['warn', options] },
-      },
-    ],
-    cache: false,
-    ignore: false,
-    errorOnUnmatchedPattern: false,
-    warnIgnored: false,
-  });
-  for (const r of await eslint.lintFiles(job.files.map((f) => f.path))) {
-    const file = relative(job.root, r.filePath);
-    for (const m of r.messages) {
-      if (m.fatal) unscanned.push({ file, reason: `@eslint/css did not parse it: ${m.message}` });
-      else if (m.ruleId === logical) results.push({ file, line: m.line, column: m.column, rule: m.ruleId, message: m.message });
+  // Plain .css only: scss, less and <style> blocks get the same check from
+  // the stylelint rule of the same name (modern-tara.stylelint.mjs).
+  const cssFiles = job.files.filter((f) => ext(f.path) === 'css');
+  if (cssFiles.length > 0) {
+    const { ESLint } = await import('eslint');
+    const css = (await import('@eslint/css')).default;
+    const schema = css.rules['prefer-logical-properties'].meta.schema[0].properties;
+    const keep = new Set(job.logicalProperties ?? []);
+    const options = {
+      allowProperties: schema.allowProperties.items.enum.filter((p) => !keep.has(p)),
+      allowUnits: [...schema.allowUnits.items.enum],
+    };
+    rules.add(LOGICAL_RULE);
+    const wantedCss = new Set(cssFiles.map((f) => inCopy(f.path).toLowerCase()));
+    const eslint = new ESLint({
+      cwd: job.root,
+      overrideConfigFile: true,
+      overrideConfig: [
+        {
+          // A function, not `**/*.css`: `MAIN.CSS` and names with glob characters match too.
+          files: [(p) => wantedCss.has(norm(p).toLowerCase())],
+          language: 'css/css',
+          languageOptions: { tolerant: true },
+          plugins: { css },
+          linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'off' },
+          rules: { [LOGICAL_RULE]: ['warn', options] },
+        },
+      ],
+      cache: false,
+      ignore: true,
+      ignorePatterns: ['!**/node_modules/', '!.git/'],
+      errorOnUnmatchedPattern: false,
+      warnIgnored: true,
+    });
+    const seen = new Set();
+    for (const r of await eslint.lintFiles(cssFiles.map((f) => f.path))) {
+      const file = relative(job.root, r.filePath);
+      const entry = cssFiles.find((f) => f.path.toLowerCase() === file.toLowerCase());
+      if (entry) seen.add(entry.path);
+      for (const m of r.messages) {
+        if (m.ruleId === null && !m.fatal && m.message.startsWith('File ignored')) unscanned.push({ file, reason: `@eslint/css did not lint it: ${m.message}` });
+        else if (m.fatal) unscanned.push({ file, reason: `@eslint/css did not parse it: ${m.message}` });
+        else if (m.ruleId === LOGICAL_RULE) results.push({ file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, message: m.message });
+      }
+    }
+    for (const f of cssFiles) {
+      if (!seen.has(f.path)) unscanned.push({ file: f.path, reason: '@eslint/css returned no result for it' });
     }
   }
-  const tool = `stylelint ${version('stylelint')} (stylelint-plugin-use-baseline ${version('stylelint-plugin-use-baseline')}), eslint ${version('eslint')} (@eslint/css ${version('@eslint/css')})`;
-  return { tool, results, notes, unscanned, rules: [...rules].sort() };
+  await annotateBrowsers(
+    results,
+    (r) => cssKeys(r, parsedRoots.get(r.file)),
+    undefined,
+    (r) => r.rule === 'color-function-notation' || r.rule === 'media-feature-range-notation',
+  );
+  // modern-tara maps every `css/` rule's line to git's as CSSTree (@eslint/css)
+  // counts lines (src/stacks/mod.rs `line_breaks`). The stylelint rule of the
+  // same name (scss, less, <style> blocks) has PostCSS lines, LF only: they go
+  // out in CSSTree's numbering, which maps back to the same git line.
+  for (const r of results) {
+    if (r.rule === LOGICAL_RULE && ext(r.file) !== 'css' && codes.has(r.file)) r.line = cssTreeLine(codes.get(r.file), r.line, r.column);
+  }
+  const tool = `stylelint ${version('stylelint')} (stylelint-plugin-use-baseline ${version('stylelint-plugin-use-baseline')}, postcss-scss ${version('postcss-scss')}, postcss-less ${version('postcss-less')}, postcss-html ${version('postcss-html')}), eslint ${version('eslint')} (@eslint/css ${version('@eslint/css')}), browserslist ${version('browserslist')}, web-features ${version('web-features')}`;
+  return { tool, results, notes, warnings, unscanned, pins, rules: [...rules].toSorted() };
 }
 
 const out = job.mode === 'stylelint' ? await runStylelint() : await runEslint();

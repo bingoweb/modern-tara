@@ -7,7 +7,10 @@
 #   ruff, ast-grep    GitHub release archive for this platform, the executable
 #                     copied to $MODERN_TARA_BIN (default ~/.local/bin)
 #   PSScriptAnalyzer  only when pwsh exists: install-tools.ps1 -Only PSScriptAnalyzer
-#   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json)
+#   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json), when
+#                     js/node_modules differs from that lock
+#
+# --only <part,...> runs some of these parts (ruff, ast-grep, PSScriptAnalyzer, npm).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,6 +20,39 @@ bin_dir="${MODERN_TARA_BIN:-$HOME/.local/bin}"
 fail() {
   echo "install-tools: $*" >&2
   exit 1
+}
+
+only="ruff,ast-grep,PSScriptAnalyzer,npm"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --only)
+      [ "$#" -ge 2 ] || fail "--only needs a list of parts"
+      only="$2"
+      shift 2
+      ;;
+    --only=*)
+      only="${1#--only=}"
+      shift
+      ;;
+    *) fail "unknown argument: $1 (usage: install-tools.sh [--only ruff,ast-grep,PSScriptAnalyzer,npm])" ;;
+  esac
+done
+IFS=, read -r -a parts <<<"$only"
+[ "${#parts[@]}" -gt 0 ] || fail "--only needs a list of parts"
+for part in "${parts[@]}"; do
+  case "$part" in
+    ruff | ast-grep | PSScriptAnalyzer | npm) ;;
+    *) fail "unknown part: $part (parts: ruff, ast-grep, PSScriptAnalyzer, npm)" ;;
+  esac
+done
+
+# wanted <part>: whether --only names it.
+wanted() {
+  local part
+  for part in "${parts[@]}"; do
+    [ "$part" = "$1" ] && return 0
+  done
+  return 1
 }
 
 # pairs <section>: "key value" for every `key = "value"` line of a tools.toml section.
@@ -86,33 +122,57 @@ case "$(uname -m)" in
   *) fail "no release for $(uname -m)" ;;
 esac
 
-ruff_asset="ruff-$arch-unknown-linux-gnu.tar.gz"
-install_release ruff "$ruff_v" "https://github.com/astral-sh/ruff/releases/download/$ruff_v/$ruff_asset" "$ruff_asset"
-sg_asset="app-$arch-unknown-linux-gnu.zip"
-install_release ast-grep "$sg_v" "https://github.com/ast-grep/ast-grep/releases/download/$sg_v/$sg_asset" "$sg_asset"
-
-# PSScriptAnalyzer, only where PowerShell 7 exists.
-if command -v pwsh >/dev/null 2>&1; then
-  pwsh -NoProfile -NonInteractive -File "$root/scripts/install-tools.ps1" -Only PSScriptAnalyzer -BinDir "$bin_dir"
-else
-  echo "PSScriptAnalyzer: skipped (pwsh not found; the PowerShell stack will be skipped)"
+if wanted ruff; then
+  ruff_asset="ruff-$arch-unknown-linux-gnu.tar.gz"
+  install_release ruff "$ruff_v" "https://github.com/astral-sh/ruff/releases/download/$ruff_v/$ruff_asset" "$ruff_asset"
+fi
+if wanted ast-grep; then
+  sg_asset="app-$arch-unknown-linux-gnu.zip"
+  install_release ast-grep "$sg_v" "https://github.com/ast-grep/ast-grep/releases/download/$sg_v/$sg_asset" "$sg_asset"
 fi
 
-# The npm set: npm ci only when a pinned package is missing or differs; no install scripts run.
-js="$root/js"
-stale=0
-while read -r name version; do
-  [ -n "$name" ] || continue
-  pkg="$js/node_modules/$name/package.json"
-  have=""
-  if [ -f "$pkg" ] && command -v node >/dev/null 2>&1; then
-    have="$(node -e 'process.stdout.write(String(require(process.argv[1]).version))' "$pkg")"
+# PSScriptAnalyzer, only where PowerShell 7 exists.
+if wanted PSScriptAnalyzer; then
+  if command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -NonInteractive -File "$root/scripts/install-tools.ps1" -Only PSScriptAnalyzer -BinDir "$bin_dir"
+  else
+    echo "PSScriptAnalyzer: skipped (pwsh not found; the PowerShell stack will be skipped)"
   fi
-  [ "$have" = "$version" ] || stale=1
-done < <(pairs npm)
-if [ "$stale" = 0 ]; then
-  echo "npm set: already installed"
-else
-  command -v npm >/dev/null 2>&1 || fail "npm not found: install Node.js 26 or newer first."
-  (cd "$js" && npm ci --ignore-scripts --no-audit --no-fund)
+fi
+
+# npm_set_matches: whether js/node_modules holds every package of js/package-lock.json
+# at its locked version (npm writes what it installed to node_modules/.package-lock.json);
+# an optional package may be missing, as npm leaves out other platforms' builds.
+npm_set_matches() {
+  command -v node >/dev/null 2>&1 || return 1
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const read = (file) => JSON.parse(fs.readFileSync(file, "utf8")).packages;
+let want, have;
+try {
+  want = read(path.join(process.argv[1], "package-lock.json"));
+  have = read(path.join(process.argv[1], "node_modules", ".package-lock.json"));
+} catch {
+  process.exit(1);
+}
+if (!want || !have) process.exit(1);
+for (const [key, entry] of Object.entries(want)) {
+  if (!key.startsWith("node_modules/")) continue;
+  const got = have[key];
+  if (got ? got.version !== entry.version : !entry.optional) process.exit(1);
+}
+' "$1"
+}
+
+# The npm set: npm ci only when js/node_modules differs from the lock; no install scripts run.
+if wanted npm; then
+  js="$root/js"
+  if npm_set_matches "$js"; then
+    echo "npm set: already installed"
+  else
+    command -v npm >/dev/null 2>&1 || fail "npm not found: install Node.js 26 or newer first."
+    # The set is devDependencies: --include=dev keeps them under NODE_ENV=production.
+    (cd "$js" && npm ci --ignore-scripts --include=dev --no-audit --no-fund)
+  fi
 fi

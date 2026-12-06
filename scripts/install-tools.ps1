@@ -8,7 +8,8 @@
 #                     executable copied to -BinDir
 #   PSScriptAnalyzer  Save-PSResource -AsNupkg to a temp folder, checked, then
 #                     Install-PSResource -Scope CurrentUser from that folder
-#   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json)
+#   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json), when
+#                     js/node_modules differs from that lock
 param(
     # Where ruff and ast-grep go; modern-tara also looks here when they are not on PATH.
     [string]$BinDir = (Join-Path $HOME '.local' 'bin'),
@@ -131,23 +132,47 @@ if ('PSScriptAnalyzer' -in $Only) {
     }
 }
 
+# True when js/node_modules holds every package of js/package-lock.json at its
+# locked version (npm writes what it installed to node_modules/.package-lock.json);
+# an optional package may be missing, as npm leaves out other platforms' builds.
+function Test-NpmSet([string]$Js) {
+    try {
+        $want = (Get-Content -LiteralPath (Join-Path $Js 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable)['packages']
+        $have = (Get-Content -LiteralPath (Join-Path $Js 'node_modules' '.package-lock.json') -Raw | ConvertFrom-Json -AsHashtable)['packages']
+    } catch {
+        return $false
+    }
+    if ($null -eq $want -or $null -eq $have) { return $false }
+    foreach ($key in $want.Keys) {
+        if (-not $key.StartsWith('node_modules/')) { continue }
+        $got = $have[$key]
+        if ($null -eq $got) {
+            if (-not $want[$key]['optional']) { return $false }
+        } elseif ($got['version'] -ne $want[$key]['version']) {
+            return $false
+        }
+    }
+    $true
+}
+
 if ('npm' -in $Only) {
-    # npm ci only when a pinned package is missing or differs; no install scripts run.
+    # npm ci only when js/node_modules differs from the lock; no install scripts run.
     $js = Join-Path $root 'js'
-    $stale = @($toml['npm'].GetEnumerator() | Where-Object {
-            $pkg = Join-Path $js 'node_modules' $_.Key 'package.json'
-            -not (Test-Path -LiteralPath $pkg) -or ((Get-Content -LiteralPath $pkg -Raw | ConvertFrom-Json).version -ne $_.Value)
-        })
-    if ($stale.Count -eq 0) {
+    if (Test-NpmSet $js) {
         'npm set: already installed'
     } else {
         if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw 'npm not found: install Node.js 26 or newer first.' }
         Push-Location $js
         try {
-            npm ci --ignore-scripts --no-audit --no-fund
+            # The set is devDependencies: --include=dev keeps them under NODE_ENV=production.
+            npm ci --ignore-scripts --include=dev --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
         } finally {
             Pop-Location
         }
     }
 }
+
+# Every failure above throws. A tool's failed `--version` probe leaves its exit
+# code behind, which a caller that runs this script with `&` would read as failure.
+exit 0

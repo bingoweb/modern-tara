@@ -27,10 +27,7 @@ impl TempRoot {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("{PREFIX}{}-{n}", std::process::id()));
             match fs::create_dir(&path) {
-                Ok(()) => {
-                    let lock = lock_file(&path.join(LOCK)).ok();
-                    return Ok(TempRoot { path, lock });
-                }
+                Ok(()) => return TempRoot::hold(path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
             }
@@ -38,8 +35,36 @@ impl TempRoot {
         Err("cannot create a temp folder".into())
     }
 
+    /// `path` (a folder this run just made) with its lock held. A folder whose
+    /// lock cannot be held is an error, never a run without one: another
+    /// run's sweep would take it for a dead run's leftovers and delete it
+    /// under this one after a minute.
+    fn hold(path: PathBuf) -> Result<TempRoot, String> {
+        match lock_file(&path.join(LOCK)) {
+            Ok(lock) => Ok(TempRoot { path, lock: Some(lock) }),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&path);
+                Err(format!("cannot lock {}: {e}", path.join(LOCK).display()))
+            }
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the temp folder's file system takes `A` and `a` for one name
+    /// (as Windows and macOS do by default): then two paths that differ only
+    /// in letter case cannot both be copied. When the probe cannot be
+    /// written, the OS's default is assumed.
+    pub fn folds_case(&self) -> bool {
+        let probe = self.path.join("case-Probe");
+        if fs::write(&probe, b"").is_err() {
+            return cfg!(any(windows, target_os = "macos"));
+        }
+        let folds = self.path.join("CASE-PROBE").exists();
+        let _ = fs::remove_file(&probe);
+        folds
     }
 
     /// A fresh subfolder for one stack or pass.
@@ -179,6 +204,37 @@ mod tests {
     fn live_lock_is_held() {
         let root = TempRoot::create().unwrap();
         assert!(lock_file(&root.path().join(LOCK)).is_err());
+    }
+
+    /// A lock that could not be taken used to be ignored (`.ok()`): the run
+    /// went on unlocked and a concurrent sweep could delete its folder.
+    #[test]
+    fn a_folder_whose_lock_cannot_be_held_is_an_error() {
+        let path = std::env::temp_dir().join(format!("mt-hold-{}", std::process::id())).join("modern-tara-9-9");
+        fs::create_dir_all(&path).unwrap();
+        let held = lock_file(&path.join(LOCK)).unwrap();
+        let Err(err) = TempRoot::hold(path.clone()) else { panic!("a folder another handle locks was taken") };
+        assert!(err.starts_with("cannot lock "), "{err}");
+        drop(held);
+        fs::create_dir_all(&path).unwrap();
+        let root = TempRoot::hold(path.clone()).unwrap();
+        assert!(root.lock.is_some() && lock_file(&path.join(LOCK)).is_err());
+        drop(root);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn case_probe_matches_the_file_system() {
+        let root = TempRoot::create().unwrap();
+        let probe = root.path().join("Mixed-Case");
+        fs::write(&probe, b"").unwrap();
+        let expected = root.path().join("mixed-case").exists();
+        fs::remove_file(&probe).unwrap();
+        assert_eq!(root.folds_case(), expected);
+        if cfg!(windows) {
+            assert!(root.folds_case(), "a Windows temp folder ignores case");
+        }
+        assert!(!root.path().join("case-Probe").exists(), "the probe is removed");
     }
 
     #[test]

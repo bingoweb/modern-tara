@@ -22,11 +22,14 @@ pub struct Match {
 }
 
 /// Runs every rule over `files` (relative to `copy`; files the copy lacks
-/// are left out, the caller reports them). `Err` when ast-grep exists but
-/// failed (see [`check`]); a missing ast-grep gives `Ok(None)`.
+/// are left out, the caller reports them). A file the copy cannot hold
+/// ([`crate::change::Change::unholdable`]) is left out even when a file of
+/// the same name in another letter case stands in its place. `Err` when
+/// ast-grep exists but failed (see [`check`]); a missing ast-grep gives
+/// `Ok(None)`. A `.cmd` shim (npm's) runs in chunks that fit `cmd.exe`.
 pub fn scan(ctx: &Ctx, copy: &Path, files: &[String]) -> Result<Option<Vec<Match>>, String> {
     let Some(exe) = &ctx.tools.ast_grep else { return Ok(None) };
-    let files: Vec<&String> = files.iter().filter(|f| copy.join(f).is_file()).collect();
+    let files: Vec<&String> = files.iter().filter(|f| !ctx.change.unholdable.contains_key(*f) && copy.join(f).is_file()).collect();
     if files.is_empty() {
         return Ok(Some(Vec::new()));
     }

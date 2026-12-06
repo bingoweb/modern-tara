@@ -155,6 +155,16 @@ impl RepoFile {
     }
 }
 
+/// The `[js] classic-scripts` globs of a `modern-tara.toml` as written, in
+/// file order, so the report can name the entry that applied to a file.
+/// Empty when there are none or the text does not parse ([`RepoFile::load`]
+/// reports that).
+pub fn classic_script_patterns(text: &str) -> Vec<String> {
+    let Ok(table) = text.parse::<toml::Table>() else { return Vec::new() };
+    let list = table.get("js").and_then(|js| js.get("classic-scripts")).and_then(toml::Value::as_array);
+    list.into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()
+}
+
 /// Which parts of a file are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -484,6 +494,9 @@ mod tests {
         let off = RepoFile::load(broken, false).unwrap();
         assert!(off.waivers.file.is_none() && off.waivers.entries.is_empty());
         assert_eq!(off.classic_scripts.len(), 1, "--no-waivers keeps classic-scripts");
+        assert_eq!(RepoFile::load("[js]\nclassic-scripts = [\"p/*.js\"]\n", true).unwrap().classic_scripts.len(), 1);
+        assert_eq!(classic_script_patterns("[js]\nclassic-scripts = [\"p/*.js\", \"./k/*.jsx\"]\n"), vec!["p/*.js", "./k/*.jsx"]);
+        assert!(classic_script_patterns("[[waiver]]\nrule = \"R\"\n").is_empty() && classic_script_patterns("not toml [").is_empty());
         let err = Set::load("ci/waivers.toml", broken).unwrap_err();
         assert_eq!(err, "ci/waivers.toml: [js] belongs in the repository's modern-tara.toml");
         let err = Set::load("ci/waivers.toml", "[tool]\nx = 1\n").unwrap_err();

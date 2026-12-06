@@ -2,9 +2,13 @@
 # The inline analyzer migrates ioutil.ReadAll/ReadFile/WriteFile/NopCloser/
 # TempFile/TempDir and reflect.Ptr/PtrTo only once a file's go line reaches the
 # toolchain's (std is "declared using go1.27.4"), so their rules here carry the
-# real minimum; the stack drops a go/inline finding on a line one of these has.
+# real minimum; the stack drops a go/inline finding of the same callee on a
+# line one of these has.
 # Go call and selector patterns parse as type conversions, so the rules match
-# node kinds and text.
+# node kinds and text. A rule that matches `pkg.Name` text holds only in a
+# file that imports the std package under its own name (`"io/ioutil"` or
+# `ioutil "io/ioutil"`): a module package of that name, another alias, a dot
+# or a blank import is not it.
 # metadata.gate/min: the go.mod `go` version that has the modern form.
 # metadata.confidence: high = exact pattern, low = heuristic (never stops --gate).
 id: go-ioutil-io-os
@@ -20,6 +24,20 @@ rule:
   has:
     field: function
     regex: '^ioutil\.(ReadAll|ReadFile|WriteFile|NopCloser|TempFile|TempDir)$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]io/ioutil["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^ioutil$'
 ---
 id: go-reflect-ptr-pointer
 language: go
@@ -37,6 +55,20 @@ rule:
       has:
         field: function
         regex: '^reflect\.PtrTo$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]reflect["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^reflect$'
 ---
 id: go-importer-for
 language: go
@@ -51,6 +83,20 @@ rule:
   has:
     field: function
     regex: '^importer\.For$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]go/importer["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^importer$'
 ---
 id: go-types-newsignature
 language: go
@@ -65,6 +111,20 @@ rule:
   has:
     field: function
     regex: '^types\.NewSignature$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]go/types["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^types$'
 ---
 id: go-ioutil-discard
 language: go
@@ -77,6 +137,20 @@ metadata:
 rule:
   kind: selector_expression
   regex: '^ioutil\.Discard$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]io/ioutil["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^ioutil$'
 ---
 id: go-ioutil-readdir
 language: go
@@ -91,6 +165,20 @@ rule:
   has:
     field: function
     regex: '^ioutil\.ReadDir$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]io/ioutil["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^ioutil$'
 ---
 id: go-sort-basic-slices-sort
 language: go
@@ -105,6 +193,20 @@ rule:
   has:
     field: function
     regex: '^sort\.(Strings|Ints|Float64s)$'
+  inside:
+    kind: source_file
+    stopBy: end
+    has:
+      stopBy: end
+      kind: import_spec
+      has:
+        field: path
+        regex: '^["`]sort["`]$'
+      not:
+        has:
+          field: name
+          not:
+            regex: '^sort$'
 ---
 id: go-map-delete-loop-clear
 language: go
@@ -135,4 +237,4 @@ rule:
   kind: import_spec
   has:
     field: path
-    regex: '^"math/rand"$'
+    regex: '^["`]math/rand["`]$'

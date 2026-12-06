@@ -139,9 +139,88 @@ struct Workspace {
     root: String,
     /// Changed files in it.
     files: Vec<String>,
+    /// The oldest edition and `rust-version` of the touched crates: for the
+    /// report only. A verdict always uses the pins of the finding's own crate
+    /// (`crate_pins`).
     edition: Option<String>,
     rust_version: Option<String>,
     crates: BTreeMap<String, Value>,
+    /// Pins of each touched crate.
+    pins: Vec<CratePin>,
+}
+
+/// One crate's own pins.
+#[derive(Clone)]
+struct CratePin {
+    /// Repo-relative folder of its `Cargo.toml` ("" = repo root).
+    dir: String,
+    edition: Option<String>,
+    rust_version: Option<String>,
+}
+
+impl Workspace {
+    /// The pins of the crate that holds `file` (repo-relative): the deepest
+    /// touched crate folder above it; the workspace's oldest pins for a file
+    /// no touched crate holds.
+    fn crate_pins(&self, file: &str) -> CratePin {
+        self.pins
+            .iter()
+            .filter(|c| c.dir.is_empty() || file.starts_with(&format!("{}/", c.dir)))
+            .max_by_key(|c| c.dir.len())
+            .cloned()
+            .unwrap_or_else(|| CratePin { dir: String::new(), edition: self.edition.clone(), rust_version: self.rust_version.clone() })
+    }
+}
+
+/// What the raised run changes for one crate.
+struct Raise {
+    edition: Option<String>,
+    rust_version: Option<String>,
+    edition_old: bool,
+    /// Its `rust-version` is below the newest Rust.
+    rv_old: bool,
+    /// A `clippy.toml` `msrv` applies to it.
+    msrv_file: bool,
+}
+
+/// Folders of the `clippy.toml` / `.clippy.toml` files among `sources`, each
+/// with whether it sets `msrv`.
+fn clippy_confs(copy: &Path, sources: &[String]) -> BTreeMap<String, bool> {
+    let mut confs: BTreeMap<String, bool> = BTreeMap::new();
+    for s in sources.iter().filter(|s| matches!(change::file_name(s), "clippy.toml" | ".clippy.toml")) {
+        let msrv = fs::read_to_string(copy.join(s)).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("msrv")));
+        *confs.entry(change::parent(s).to_string()).or_default() |= msrv;
+    }
+    confs
+}
+
+impl Raise {
+    /// The crate that holds `file`.
+    fn of(ws: &Workspace, file: &str, confs: &BTreeMap<String, bool>, newest: &str) -> Raise {
+        Raise::new(ws.crate_pins(file), confs, newest)
+    }
+
+    /// A crate's own pins; its clippy config is the nearest `clippy.toml` above it.
+    fn new(own: CratePin, confs: &BTreeMap<String, bool>, newest: &str) -> Raise {
+        let msrv_file = change::ancestors(&own.dir).iter().find_map(|d| confs.get(d)).copied().unwrap_or(false);
+        let edition_old = own.edition.as_deref().unwrap_or("2015") < NEWEST_EDITION;
+        let rv_old = own.rust_version.as_deref().and_then(pins::rust_version).is_some_and(|v| Some(v) < pins::rust_version(newest));
+        Raise { edition: own.edition, rust_version: own.rust_version, edition_old, rv_old, msrv_file }
+    }
+
+    /// The raised run moves the Rust version for this crate.
+    fn rust_old(&self) -> bool {
+        self.rv_old || self.msrv_file
+    }
+
+    /// The Rust pin clippy compares against: a `clippy.toml` msrv wins over `rust-version`.
+    fn rust_from(&self) -> String {
+        if self.msrv_file { "clippy.toml msrv".into() } else { self.rust_version.clone().unwrap_or_else(|| "clippy.toml msrv".into()) }
+    }
+
+    fn edition_from(&self) -> String {
+        self.edition.clone().unwrap_or_else(|| "2015".into())
+    }
 }
 
 pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
@@ -193,24 +272,39 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         run_workspace(ctx, &mut report, &cargo, ws, i, strip_cc, &newest);
     }
 
-    // Catalogue rules over every changed .rs file, from one plain copy.
-    if let Ok(copy) = ctx.temp.sub("rust-catalogue") {
-        let _ = ctx.change.materialize(&copy, files);
-        match astgrep::scan(ctx, &copy, files) {
-            Ok(Some(matches)) => {
-                report.ran(astgrep::rule_ids(&ctx.home, "rust-version"));
-                for m in matches.into_iter().filter(|m| m.gate == "rust-version") {
-                    let rv = workspaces.iter().find(|w| w.files.contains(&m.file)).and_then(|w| w.rust_version.clone());
-                    let below = matches!((rv.as_deref().and_then(pins::rust_version), pins::rust_version(&m.min)), (Some(have), Some(need)) if have < need);
-                    let note = format!("newest stable Rust is {newest}");
-                    report.findings.push(astgrep::to_finding("rust", m, rv.as_deref(), below, &note));
-                }
-            }
-            Ok(None) => report.note("ast-grep not found: catalogue rules skipped."),
-            Err(e) => report.fail(e),
-        }
-    }
+    catalogue(ctx, &mut report, files, &workspaces, &newest);
     report
+}
+
+/// The catalogue rules over every changed .rs file, from one plain copy. They
+/// are part of the scan: a missing tool or rules file, or a copy that cannot
+/// be made, fails the stack instead of passing as clean.
+fn catalogue(ctx: &Ctx, report: &mut StackReport, files: &[String], workspaces: &[Workspace], newest: &str) {
+    let rule_ids = astgrep::rule_ids(&ctx.home, "rust-version");
+    if !ctx.home.join("rules").join("rust.yml").is_file() || rule_ids.is_empty() {
+        return report.fail(format!("{}: rules/rust.yml is missing or has no rust-version rule, so the catalogue rules cannot run.", ctx.home.display()));
+    }
+    let copy = match ctx.temp.sub("rust-catalogue") {
+        Ok(d) => d,
+        Err(e) => return report.fail(format!("catalogue rules: {e}")),
+    };
+    if let Err(e) = ctx.change.materialize(&copy, files) {
+        return report.fail(format!("catalogue rules: {e}"));
+    }
+    match astgrep::scan(ctx, &copy, files) {
+        Ok(Some(matches)) => {
+            report.ran(rule_ids);
+            for m in matches.into_iter().filter(|m| m.gate == "rust-version") {
+                // The pin of the crate that holds the file, not the workspace's oldest.
+                let rv = workspaces.iter().find(|w| w.files.contains(&m.file)).and_then(|w| w.crate_pins(&m.file).rust_version);
+                let below = matches!((rv.as_deref().and_then(pins::rust_version), pins::rust_version(&m.min)), (Some(have), Some(need)) if have < need);
+                let note = format!("newest stable Rust is {newest}");
+                report.findings.push(astgrep::to_finding("rust", m, rv.as_deref(), below, &note));
+            }
+        }
+        Ok(None) => report.fail("ast-grep not found: the catalogue rules cannot run (install it with scripts/install-tools.ps1 or scripts/install-tools.sh)."),
+        Err(e) => report.fail(e),
+    }
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear pipeline: copy, base run, raised run")]
@@ -231,7 +325,7 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
     }
     let names = package_names(&base_copy, &sources);
     let cwd = change::safe_join(&base_copy, &ws.root).unwrap_or_else(|| base_copy.clone());
-    let base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc);
+    let base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false);
     let unscanned = |report: &mut StackReport, why: &str| {
         for f in &ws.files {
             report.unscanned(f.clone(), format!("clippy did not finish in {label}: {why}"));
@@ -249,35 +343,36 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
         report.fail(format!("{label}: clippy did not finish: {err}"));
     }
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
+    let confs = clippy_confs(&base_copy, &sources);
     for h in &base.hits {
         let file = change::join(&ws.root, &h.file);
         seen.insert((file.clone(), h.line, h.rule.clone()));
-        report.findings.extend(base_finding(h, file, ws));
+        let own = Raise::of(ws, &file, &confs, newest);
+        report.findings.extend(base_finding(h, file, &own));
     }
 
-    let edition_old = ws.edition.as_deref().unwrap_or("2015") < NEWEST_EDITION;
-    let rv_old = ws.rust_version.as_deref().and_then(pins::rust_version).is_some_and(|v| Some(v) < pins::rust_version(newest));
-    let msrv_file = sources.iter().any(|s| {
-        let n = change::file_name(s);
-        (n == "clippy.toml" || n == ".clippy.toml")
-            && fs::read_to_string(base_copy.join(s)).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("msrv")))
-    });
-    if base.error.is_none() && (edition_old || rv_old || msrv_file) {
+    // Each touched crate is judged on its own pins; the raised run happens when any of them is old.
+    let crates: Vec<Raise> = ws.pins.iter().map(|c| Raise::new(c.clone(), &confs, newest)).collect();
+    let edition_old = crates.iter().any(|c| c.edition_old);
+    let rust_old = crates.iter().any(Raise::rust_old);
+    if base.error.is_none() && (edition_old || rust_old) {
         let raised_copy = match ctx.temp.sub(&format!("rust-{index}-raised")) {
             Ok(d) => d,
-            Err(e) => return report.note(e),
+            Err(e) => return report.fail(format!("{label}: raised copy: {e}")),
         };
         if let Err(e) = ctx.change.materialize(&raised_copy, &sources) {
-            return report.note(e);
+            return report.fail(format!("{label}: raised copy: {e}"));
         }
-        raise(&raised_copy, &sources, edition_old, rv_old || msrv_file, newest);
+        if let Err(e) = raise(&raised_copy, &sources, edition_old, rust_old, newest) {
+            return report.fail(format!("{label}: raised copy: {e}"));
+        }
         let cwd = change::safe_join(&raised_copy, &ws.root).unwrap_or_else(|| raised_copy.clone());
-        let what = match (edition_old, rv_old || msrv_file) {
+        let what = match (edition_old, rust_old) {
             (true, true) => format!("edition {NEWEST_EDITION}, rust-version {newest}"),
             (true, false) => format!("edition {NEWEST_EDITION}"),
             _ => format!("rust-version {newest}"),
         };
-        match clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc) {
+        match clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, true) {
             Ok(raised) if raised.error.is_none() => {
                 let mut added = 0usize;
                 for h in &raised.hits {
@@ -286,59 +381,70 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
                         continue;
                     }
                     added += 1;
+                    let c = Raise::of(ws, &file, &confs, newest);
+                    let rust_upgrade = |note: String| Upgrade { pin: "rust-version".into(), from: c.rust_from(), to: newest.to_string(), note };
+                    let edition_upgrade = |note: String| Upgrade { pin: "edition".into(), from: c.edition_from(), to: NEWEST_EDITION.into(), note };
                     let upgrade = if raised_only(&h.rule) {
-                        Upgrade {
-                            pin: "edition".into(),
-                            from: ws.edition.clone().unwrap_or_else(|| "2015".into()),
-                            to: NEWEST_EDITION.into(),
-                            note: format!(
+                        if c.edition_old || !c.rust_old() {
+                            edition_upgrade(format!(
                                 "let chains need edition 2024 and Rust 1.88+{}",
-                                if rv_old { format!("; also raise rust-version to 1.88+ (newest {newest})") } else { String::new() }
-                            ),
+                                if c.rv_old { format!("; also raise rust-version to 1.88+ (newest {newest})") } else { String::new() }
+                            ))
+                        } else {
+                            rust_upgrade("let chains need Rust 1.88+".into())
                         }
-                    } else if rv_old || msrv_file {
-                        Upgrade {
-                            pin: "rust-version".into(),
-                            from: ws.rust_version.clone().unwrap_or_else(|| "clippy.toml msrv".into()),
-                            to: newest.to_string(),
-                            note: if edition_old { format!("the raised run also used edition {NEWEST_EDITION}") } else { String::new() },
-                        }
+                    } else if c.rust_old() {
+                        rust_upgrade(if c.edition_old { format!("the raised run also used edition {NEWEST_EDITION}") } else { String::new() })
                     } else {
-                        Upgrade {
-                            pin: "edition".into(),
-                            from: ws.edition.clone().unwrap_or_else(|| "2015".into()),
-                            to: NEWEST_EDITION.into(),
-                            note: String::new(),
-                        }
+                        edition_upgrade(String::new())
                     };
                     report.findings.push(h.finding(file, Kind::NeedsNewer, Some(upgrade)));
                 }
                 report.note(format!("{label}: raised copy ({what}) compiled; {added} clippy finding(s) appear only there (needs-newer)."));
             }
+            // The needs-newer check could not be made: a warning, not a note.
             Ok(raised) => {
-                report.note(format!("{label}: the raised copy ({what}) did not compile, so no needs-newer findings: {}", raised.error.unwrap_or_default()));
+                report.warn(format!(
+                    "rust: the raised copy ({what}) of {label} did not compile, so there are no needs-newer findings: {}",
+                    raised.error.unwrap_or_default()
+                ));
+                report.note(format!("{label}: the raised copy ({what}) did not compile, so no needs-newer findings."));
             }
-            Err(e) => report.note(format!("{label}: raised run failed: {e}")),
+            Err(e) => report.fail(format!("{label}: raised run failed: {e}")),
         }
     }
     prune(&target_dir, &names, started);
 }
 
 /// A base-run hit as a finding: `incompatible_msrv` is needs-newer (the
-/// version it names), raised-only lints are not reported here.
-fn base_finding(h: &Hit, file: String, ws: &Workspace) -> Option<Finding> {
+/// version it names, from the pin of the crate that uses the API); a
+/// raised-only lint (`collapsible_if`) is `modern` only for a `let` chain in a
+/// crate that can already use one.
+fn base_finding(h: &Hit, file: String, own: &Raise) -> Option<Finding> {
     if h.rule == "clippy::incompatible_msrv"
         && let Some(to) = msrv_needed(&h.message)
     {
-        let upgrade = Upgrade {
-            pin: "rust-version".into(),
-            from: ws.rust_version.clone().unwrap_or_else(|| "clippy.toml msrv".into()),
-            to: to.clone(),
-            note: format!("the code already uses an API stable since Rust {to}"),
-        };
+        let upgrade =
+            Upgrade { pin: "rust-version".into(), from: own.rust_from(), to: to.clone(), note: format!("the code already uses an API stable since Rust {to}") };
         return Some(h.finding(file, Kind::NeedsNewer, Some(upgrade)));
     }
-    (!raised_only(&h.rule)).then(|| h.finding(file, Kind::Modern, None))
+    if raised_only(&h.rule) {
+        // `collapsible_if` fired in the base run: for a `let` chain that means
+        // let chains (edition 2024, Rust 1.88) work in this crate now, so the
+        // old nesting is `modern`. A plain nested `if` is only a style lint.
+        let ready = !own.edition_old && own.rust_version.as_deref().and_then(pins::rust_version).is_none_or(|v| v >= (1, 88));
+        return (h.let_chain && ready).then(|| h.finding(file, Kind::Modern, None));
+    }
+    Some(h.finding(file, Kind::Modern, None))
+}
+
+/// Whether a clippy message's suggestion (the `~` lines of the rendered
+/// `collapse nested if block` help) writes a `let` chain: `if let x = y` /
+/// `&& let`. A `let` statement inside the block shows only as context.
+fn suggests_let_chain(message: &Value) -> bool {
+    let rendered = message.get("rendered").and_then(Value::as_str).unwrap_or("");
+    let Some((_, help)) = rendered.split_once("help: collapse nested if block") else { return false };
+    help.lines().filter_map(|l| l.split_once(" ~ ")).any(|(_, text)| text.contains("if let ") || text.contains("&& let "))
 }
 
 struct Hit {
@@ -350,6 +456,8 @@ struct Hit {
     message: String,
     /// A clippy suggestion with `MachineApplicable` applicability came with it.
     machine_applicable: bool,
+    /// A `RAISED_ONLY` lint whose suggestion writes a `let` chain.
+    let_chain: bool,
 }
 
 impl Hit {
@@ -382,9 +490,30 @@ struct ClippyRun {
     error: Option<String>,
 }
 
-fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: bool) -> Result<ClippyRun, String> {
+/// The arguments of `cargo clippy`. The raised run passes `--ignore-rust-version`:
+/// its manifests name the newest Rust, which cargo refuses ("requires rustc
+/// 1.101") on an older toolchain. After `--`, `--force-warn` (stable) makes
+/// every lint we report show whatever `#[allow]`/`#[expect]` or `deny` says,
+/// and `--cap-lints warn` keeps a deny-by-default lint (clippy's `correctness`
+/// group, which `FORCE_GROUPS` leaves out) from becoming a build error that
+/// would leave the files unscanned. A real compile error stays an error.
+fn clippy_args(ignore_rust_version: bool) -> Vec<String> {
+    let mut args: Vec<String> =
+        ["clippy", "--message-format=json", "--workspace", "--all-targets", "--keep-going", "--color", "never"].map(String::from).into();
+    if ignore_rust_version {
+        args.push("--ignore-rust-version".into());
+    }
+    args.extend(["--", "--cap-lints", "warn"].map(String::from));
+    for lint in FORCE_GROUPS.iter().chain(&WARN).chain(&MODERN_EXTRA).chain(&SHORTENING).chain(&RAISED_ONLY).chain(&["incompatible_msrv"]) {
+        args.push("--force-warn".into());
+        args.push(format!("clippy::{lint}"));
+    }
+    args
+}
+
+fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: bool, ignore_rust_version: bool) -> Result<ClippyRun, String> {
     let mut cmd = Cmd::new(cargo)
-        .args(["clippy", "--message-format=json", "--workspace", "--all-targets", "--keep-going", "--color", "never", "--"])
+        .args(clippy_args(ignore_rust_version))
         .cwd(cwd)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
@@ -393,10 +522,6 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .timeout(ctx.timeout_or(900));
-    // `--force-warn` (stable): no `#[allow]`/`#[expect]` or `deny` in the code changes these.
-    for lint in FORCE_GROUPS.iter().chain(&WARN).chain(&MODERN_EXTRA).chain(&SHORTENING).chain(&RAISED_ONLY).chain(&["incompatible_msrv"]) {
-        cmd = cmd.arg("--force-warn").arg(format!("clippy::{lint}"));
-    }
     if strip_cc {
         // A user-wide CC (MinGW gcc) breaks MSVC links of crates with C code.
         cmd = cmd.env_remove("CC").env_remove("CXX");
@@ -436,7 +561,8 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
                 }
                 if let Some((file, line, column)) = place {
                     let machine_applicable = machine_applicable(msg);
-                    hits.push(Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable });
+                    let let_chain = raised_only(code) && suggests_let_chain(msg);
+                    hits.push(Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable, let_chain });
                 }
             }
             _ => {}
@@ -499,11 +625,15 @@ fn locate(change: &Change, files: &[String]) -> (Vec<Workspace>, Vec<String>) {
             edition: None,
             rust_version: None,
             crates: BTreeMap::new(),
+            pins: Vec::new(),
         });
         ws.files.push(f.clone());
         let crate_name = pins.name.clone().unwrap_or_else(|| crate_dir.clone());
         ws.crates.insert(crate_name, json!({"manifest": manifest, "edition": pins.edition, "rust-version": pins.rust_version}));
-        // The oldest pins of the touched crates gate the workspace.
+        if !ws.pins.iter().any(|c| c.dir == crate_dir) {
+            ws.pins.push(CratePin { dir: crate_dir.clone(), edition: pins.edition.clone(), rust_version: pins.rust_version.clone() });
+        }
+        // The oldest pins of the touched crates, for the report only.
         let edition = pins.edition.clone().unwrap_or_else(|| "2015".into());
         if ws.edition.as_ref().is_none_or(|e| edition < *e) {
             ws.edition = Some(edition);
@@ -538,6 +668,10 @@ fn copy_set(change: &Change, root: &str) -> Vec<String> {
     }
     let mut out: Vec<String> =
         dirs.iter().flat_map(|d| change.under(d, |p| !matches!(change::file_name(p), "rust-toolchain" | "rust-toolchain.toml"))).collect();
+    // clippy reads the nearest clippy.toml up the tree, also above a sub-workspace root.
+    for dir in change::ancestors(root).into_iter().skip(1) {
+        out.extend(["clippy.toml", ".clippy.toml"].map(|name| change::join(&dir, name)).into_iter().filter(|p| change.exists(p)));
+    }
     out.sort();
     out.dedup();
     out
@@ -562,6 +696,11 @@ fn path_dependencies(text: &str) -> Vec<String> {
             }
         }
     }
+    // `[patch.<registry>]` tables (crate = { path = ... }) and the old `[replace]`.
+    for registry in table.get("patch").and_then(toml::Value::as_table).into_iter().flat_map(toml::Table::values) {
+        visit(Some(registry));
+    }
+    visit(table.get("replace"));
     out
 }
 
@@ -579,25 +718,24 @@ fn package_names(copy: &Path, sources: &[String]) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// Rewrites manifests (and clippy msrv) in the raised copy.
-fn raise(copy: &Path, sources: &[String], edition: bool, rust_version: bool, newest: &str) {
+/// Rewrites manifests (and clippy msrv) in the raised copy. A file it cannot
+/// rewrite is an error: the raised run would silently run on the old pins.
+fn raise(copy: &Path, sources: &[String], edition: bool, rust_version: bool, newest: &str) -> Result<(), String> {
+    let rewrite = |path: &Path, new: &dyn Fn(&str) -> String| -> Result<(), String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        fs::write(path, new(&text)).map_err(|e| format!("{}: {e}", path.display()))
+    };
     for s in sources {
         let path = copy.join(s);
         match change::file_name(s) {
-            "Cargo.toml" => {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    let _ = fs::write(&path, raise_manifest(&text, edition, rust_version, newest));
-                }
-            }
+            "Cargo.toml" => rewrite(&path, &|text| raise_manifest(text, edition, rust_version, newest))?,
             "clippy.toml" | ".clippy.toml" if rust_version => {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    let kept: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with("msrv")).collect();
-                    let _ = fs::write(&path, kept.join("\n"));
-                }
+                rewrite(&path, &|text| text.lines().filter(|l| !l.trim_start().starts_with("msrv")).collect::<Vec<_>>().join("\n"))?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// `edition` → 2024 (added when missing) and `rust-version` → `newest` in
@@ -748,8 +886,15 @@ mod tests {
 
     #[test]
     fn shortening_lints_are_high_only_when_machine_applicable() {
-        let hit =
-            |rule: &str, machine_applicable| Hit { file: "a.rs".into(), line: 1, column: 1, rule: rule.into(), message: String::new(), machine_applicable };
+        let hit = |rule: &str, machine_applicable| Hit {
+            file: "a.rs".into(),
+            line: 1,
+            column: 1,
+            rule: rule.into(),
+            message: String::new(),
+            machine_applicable,
+            let_chain: false,
+        };
         assert_eq!(hit("clippy::filter_next", true).confidence(), Confidence::High);
         assert_eq!(hit("clippy::explicit_counter_loop", false).confidence(), Confidence::Low);
         // The older lints are never downgraded.
@@ -766,8 +911,88 @@ mod tests {
     }
 
     #[test]
+    fn a_let_chain_is_read_from_the_suggested_lines_only() {
+        let rendered =
+            |diff: &str| json!({"rendered": format!("warning: this `if` statement can be collapsed\n  |\nhelp: collapse nested if block\n  |\n{diff}")});
+        assert!(suggests_let_chain(&rendered("2 ~     if let Some(x) = a\n3 ~         && b {\n4 |             return x;\n")));
+        assert!(suggests_let_chain(&rendered("2 ~     if a\n3 ~         && let Some(x) = b {\n")));
+        // A plain nesting whose block holds a `let` statement (a context line).
+        assert!(!suggests_let_chain(&rendered("2 ~     if a\n3 ~         && b {\n4 |             let y = 1;\n")));
+        assert!(!suggests_let_chain(&json!({"rendered": "warning: something else"})));
+    }
+
+    #[test]
     fn path_deps() {
         let d = path_dependencies("[dependencies]\na = { path = \"../a\" }\nb = \"1\"\n[target.'cfg(windows)'.dependencies]\nc = { path = \"c\" }\n");
         assert_eq!(d, vec!["../a", "c"]);
+    }
+
+    #[test]
+    fn patch_and_replace_paths_are_path_dependencies() {
+        let d = path_dependencies(
+            "[dependencies]\na = \"1\"\n[patch.crates-io]\na = { path = \"../patched/a\" }\n[patch.\"https://example.invalid/x\"]\nb = { path = \"../b\" }\nc = { git = \"https://example.invalid/c\" }\n[replace]\n\"d:1.0.0\" = { path = \"../d\" }\n",
+        );
+        assert_eq!(d, vec!["../patched/a", "../b", "../d"]);
+    }
+
+    #[test]
+    fn deny_by_default_lints_are_capped_and_only_the_raised_run_ignores_the_rust_version() {
+        let base = clippy_args(false);
+        let raised = clippy_args(true);
+        let after_dashes = |args: &[String]| args.iter().skip_while(|a| *a != "--").skip(1).take(2).cloned().collect::<Vec<_>>();
+        assert_eq!(after_dashes(&base), ["--cap-lints", "warn"]);
+        assert_eq!(after_dashes(&raised), ["--cap-lints", "warn"]);
+        assert!(!base.contains(&"--ignore-rust-version".to_string()));
+        let flag = raised.iter().position(|a| a == "--ignore-rust-version").expect("raised run ignores the rust-version");
+        assert!(flag < raised.iter().position(|a| a == "--").unwrap(), "a cargo flag, before the lint flags");
+        assert!(raised.windows(2).any(|w| w == ["--force-warn", "clippy::incompatible_msrv"]));
+    }
+
+    fn crate_pin(dir: &str, edition: &str, rust_version: Option<&str>) -> CratePin {
+        CratePin { dir: dir.into(), edition: Some(edition.into()), rust_version: rust_version.map(String::from) }
+    }
+
+    fn workspace(pins: Vec<CratePin>) -> Workspace {
+        Workspace { root: String::new(), files: Vec::new(), edition: Some("2021".into()), rust_version: Some("1.85".into()), crates: BTreeMap::new(), pins }
+    }
+
+    #[test]
+    fn a_file_takes_the_pins_of_the_deepest_crate_above_it() {
+        let ws = workspace(vec![crate_pin("", "2021", Some("1.80")), crate_pin("a", "2021", Some("1.85")), crate_pin("a/inner", "2024", Some("1.95"))]);
+        assert_eq!(ws.crate_pins("a/src/lib.rs").rust_version.as_deref(), Some("1.85"));
+        assert_eq!(ws.crate_pins("a/inner/src/lib.rs").rust_version.as_deref(), Some("1.95"));
+        assert_eq!(ws.crate_pins("ab/src/lib.rs").rust_version.as_deref(), Some("1.80"), "a folder that only starts with the name is not inside it");
+        assert_eq!(ws.crate_pins("src/main.rs").rust_version.as_deref(), Some("1.80"));
+    }
+
+    #[test]
+    fn raising_is_judged_per_crate() {
+        let ws = workspace(vec![crate_pin("a", "2021", Some("1.100")), crate_pin("b", "2024", Some("1.85")), crate_pin("c", "2024", Some("1.100"))]);
+        let confs = BTreeMap::from([("c".to_string(), true)]);
+        let of = |file: &str| Raise::of(&ws, file, &confs, "1.100");
+        let a = of("a/src/lib.rs");
+        assert!(a.edition_old && !a.rust_old(), "a lacks only edition 2024");
+        let b = of("b/src/lib.rs");
+        assert!(!b.edition_old && b.rv_old, "b lacks only the Rust version");
+        assert_eq!(b.rust_from(), "1.85");
+        let c = of("c/src/lib.rs");
+        assert!(!c.edition_old && !c.rv_old && c.msrv_file && c.rust_old(), "c's clippy.toml msrv applies");
+        assert_eq!(c.rust_from(), "clippy.toml msrv");
+    }
+
+    #[test]
+    fn clippy_config_msrv_is_read_per_folder() {
+        let dir = std::env::temp_dir().join(format!("usta-mt-rustpy-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("clippy.toml"), "msrv = \"1.70\"\n").unwrap();
+        fs::write(dir.join("sub").join(".clippy.toml"), "too-many-lines-threshold = 10\n").unwrap();
+        let sources = ["clippy.toml".to_string(), "sub/.clippy.toml".to_string(), "sub/Cargo.toml".to_string()];
+        let confs = clippy_confs(&dir, &sources);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(confs, BTreeMap::from([(String::new(), true), ("sub".to_string(), false)]));
+        // The nearest config decides: sub/ has one without msrv.
+        let ws = workspace(vec![crate_pin("sub", "2024", Some("1.100"))]);
+        assert!(!Raise::of(&ws, "sub/src/lib.rs", &confs, "1.100").msrv_file);
     }
 }

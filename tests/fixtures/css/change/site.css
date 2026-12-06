@@ -2,7 +2,7 @@ a { color: rgba(0, 0, 0, 0.5); } /* UNCHANGED */
 b { color: rgba(0, 0, 0, 0.5); } /* OLD:color-function-notation:modern */
 c { color: rgb(0 0 0 / 50%); } /* DECOY */
 d { -webkit-transition: color 1s; } /* OLD:property-no-vendor-prefix:modern */
-e { text-wrap: balance; } /* OLD:use-baseline:baseline */
+e { text-wrap-style: pretty; } /* OLD:use-baseline:baseline */
 f { display: flex; } /* DECOY */
 g { margin-left: 1px; } /* OLD:prefer-logical-properties:modern */
 h { margin-inline-start: 1px; } /* DECOY */

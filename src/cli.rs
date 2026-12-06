@@ -22,14 +22,17 @@ pub const USAGE: &str = "usage: modern-tara scan [--repo <dir>] [--range <a>..<b
   --git-safe    trust a repository owned by another user (safe.directory, per command)
   --timeout S   per-stack timeout in seconds (defaults: rust 900, csharp 600, js 300, go 600 for the whole stack, others 120-180)
   --gate        exit 1 only for high-confidence `modern` findings; the others are warnings;
-                exit 2 also when a stack with touched files was skipped or left one unscanned
-  --allow-skipped L  with --gate, these stacks (or all) may be skipped or leave files unscanned
+                exit 2 also when a stack with touched files was skipped, left one unscanned
+                or was left out by --stacks
+  --allow-skipped L  with --gate, these stacks (or all) may be skipped, leave files unscanned
+                or be left out by --stacks
   --waivers F   read the waivers from file F instead of modern-tara.toml at the top level
   --no-waivers  ignore waivers (audits); excludes --waivers
 
 exit: 0 no findings, 1 findings, 2 tool error (or a stack failed and nothing was found)
-      with --gate: 1 only for high-confidence `modern` findings, 2 a stack failed, was skipped or
-      left a touched file unscanned (unless --allow-skipped names it) and none was found";
+      with --gate: 1 only for high-confidence `modern` findings, 2 a stack failed, was skipped,
+      left a touched file unscanned or had touched files --stacks left out (unless
+      --allow-skipped names it) and none was found";
 
 #[derive(Debug, Default, Clone)]
 #[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
@@ -60,7 +63,13 @@ pub enum Command {
     Scan(Box<Opts>),
     Version,
     Help,
+    /// No arguments: the usage on stderr, exit 2.
+    Usage,
 }
+
+/// The longest `--timeout` taken (about 136 years): a larger value means the
+/// same, no timeout, and every deadline stays computable.
+pub const MAX_TIMEOUT_SECS: u64 = u32::MAX as u64;
 
 /// A comma-separated list of known stack names; `all` (when allowed) is every stack.
 fn stack_list(v: &str, all: bool) -> Result<Vec<String>, String> {
@@ -75,7 +84,7 @@ fn stack_list(v: &str, all: bool) -> Result<Vec<String>, String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
-    let Some(first) = args.first() else { return Ok(Command::Help) };
+    let Some(first) = args.first() else { return Ok(Command::Usage) };
     match first.as_str() {
         "--version" | "-V" | "version" => return Ok(Command::Version),
         "--help" | "-h" | "help" => return Ok(Command::Help),
@@ -110,9 +119,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--json" => o.json_out = Some(PathBuf::from(value(&mut i, a)?)),
             "--timeout" => {
                 let secs: u64 = value(&mut i, a)?.parse().map_err(|_| "--timeout wants seconds")?;
-                o.timeout = Some(Duration::from_secs(secs.max(1)));
+                o.timeout = Some(Duration::from_secs(secs.clamp(1, MAX_TIMEOUT_SECS)));
             }
-            "--stacks" => o.stacks = Some(stack_list(&value(&mut i, a)?, false)?),
+            "--stacks" => {
+                let list = stack_list(&value(&mut i, a)?, false)?;
+                // An empty list would scan nothing and pass every gate.
+                if list.is_empty() {
+                    return Err(format!("--stacks needs at least one stack (known: {})", crate::stacks::ALL.join(",")));
+                }
+                o.stacks = Some(list);
+            }
             "--allow-skipped" => o.allow_skipped = stack_list(&value(&mut i, a)?, true)?,
             "--files" => {
                 while args.get(i + 1).is_some_and(|v| !v.starts_with("--")) {
@@ -205,5 +221,29 @@ mod tests {
         assert!(bad(&["scan", "--waivers", "--gate"]));
         assert!(bad(&["scan", "--waivers", "a.toml", "--no-waivers"]));
         assert!(bad(&["lint"]));
+    }
+
+    /// `--stacks ""` and `--stacks ","` used to select nothing, so a gate passed on nothing.
+    #[test]
+    fn an_empty_stack_list_is_refused() {
+        for list in ["", ",", " , ,"] {
+            let err = parse(&["scan".to_string(), "--stacks".to_string(), list.to_string()]).map(|_| ()).unwrap_err();
+            assert!(err.starts_with("--stacks needs at least one stack (known: csharp,"), "{list:?}: {err}");
+        }
+        assert_eq!(scan(&["scan", "--stacks", " python ,"]).stacks, Some(vec!["python".into()]));
+    }
+
+    /// No arguments used to print the usage and exit 0.
+    #[test]
+    fn no_arguments_is_the_usage_error() {
+        assert!(matches!(parse(&[]), Ok(Command::Usage)));
+        assert!(matches!(parse(&["--help".to_string()]), Ok(Command::Help)));
+    }
+
+    #[test]
+    fn a_huge_timeout_is_kept_in_range() {
+        assert_eq!(scan(&["scan", "--timeout", "18446744073709551615"]).timeout, Some(Duration::from_secs(MAX_TIMEOUT_SECS)));
+        assert_eq!(scan(&["scan", "--timeout", "0"]).timeout, Some(Duration::from_secs(1)));
+        assert_eq!(scan(&["scan", "--timeout", "90"]).timeout, Some(Duration::from_secs(90)));
     }
 }

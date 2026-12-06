@@ -1,6 +1,9 @@
 //! Read-only git: diffs, file lists and blob contents. Every call passes
 //! `--no-optional-locks` (no opportunistic index refresh), turns fsmonitor off
-//! and never runs in a mode that writes to the repository.
+//! and never runs in a mode that writes to the repository. The user's diff
+//! settings never shape a diff: `GIT_DIFF_OPTS` and `GIT_EXTERNAL_DIFF` are
+//! removed, prefixes, colour, context, relative paths, external diffs and
+//! textconv are set on every diff command line.
 
 use crate::proc::{Cmd, Output};
 use std::collections::{BTreeMap, HashMap};
@@ -9,6 +12,35 @@ use std::time::Duration;
 
 /// The empty tree, for diffs in a repository without commits.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The oldest git modern-tara runs with: `rev-parse --end-of-options`
+/// ([`Git::resolve`], [`Git::request`]) came in git 2.30.
+pub const MIN_GIT: (u32, u32) = (2, 30);
+
+/// Refuses a git older than [`MIN_GIT`] with a message that says so, where
+/// it would otherwise fail later with one that names the wrong cause. A
+/// version line it cannot read is let through.
+pub fn check_version(exe: &Path) -> Result<(), String> {
+    let out = Cmd::new(exe).arg("--version").timeout(Duration::from_secs(30)).run()?;
+    match too_old(&out.stdout_text()) {
+        Some(why) => Err(format!("{why} ({})", exe.display())),
+        None => Ok(()),
+    }
+}
+
+/// `git version 2.29.2` gives the message for a git below [`MIN_GIT`].
+fn too_old(version_line: &str) -> Option<String> {
+    let (major, minor) = parse_version(version_line)?;
+    ((major, minor) < MIN_GIT).then(|| format!("git {major}.{minor} is too old: modern-tara needs git {}.{} or newer", MIN_GIT.0, MIN_GIT.1))
+}
+
+/// `(major, minor)` of `git version 2.47.1.windows.2` or `git version
+/// 2.39.3 (Apple Git-146)`; `None` when the text holds no such line.
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.lines().find_map(|l| l.trim().strip_prefix("git version "))?;
+    let mut parts = rest.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
 
 #[derive(Clone)]
 pub struct Git {
@@ -21,15 +53,39 @@ pub struct Git {
 /// Changed new-side line ranges per repo-relative path, inclusive and 1-based.
 pub type LineMap = BTreeMap<String, Vec<(u32, u32)>>;
 
+/// What a diff changed. Binary files have no lines; renames say where a
+/// file came from (a file that moves into a stack is new to it).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub lines: LineMap,
+    /// New-side paths git compared as binary (`-` `-` in `--numstat`): UTF-16,
+    /// NUL bytes, a `-diff` or `binary` attribute. Deleted files are left out.
+    pub binary: Vec<String>,
+    /// `(old, new)` for every rename.
+    pub renames: Vec<(String, String)>,
+}
+
+/// Options every diff gets, whatever the user's configuration says.
+const DIFF_FIXED: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "--ignore-submodules"];
+
 impl Git {
     pub fn cmd(&self) -> Cmd {
+        self.cmd_trusting(&self.repo)
+    }
+
+    /// `cmd` whose `safe.directory` (with `safe`) names `trusted`.
+    fn cmd_trusting(&self, trusted: &Path) -> Cmd {
         let mut cmd = Cmd::new(&self.exe)
             .args(["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false"])
+            .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // `GIT_DIFF_OPTS=--unified=3` wins over `-U0`; the external diff is off anyway.
+            .env_remove("GIT_DIFF_OPTS")
+            .env_remove("GIT_EXTERNAL_DIFF")
             .timeout(Duration::from_secs(120));
         if self.safe {
-            let dir = self.repo.to_string_lossy().replace('\\', "/");
+            let dir = trusted.to_string_lossy().replace('\\', "/");
             cmd = cmd.arg("-c").arg(format!("safe.directory={dir}"));
         }
         cmd.arg("-C").arg(&self.repo)
@@ -47,9 +103,12 @@ impl Git {
     }
 
     /// The top level of the work tree containing `dir`, or `None` outside git.
+    /// With `safe`, `safe.directory` names the folder git will find (the
+    /// nearest one holding `.git`): git compares it with the top level, so a
+    /// subfolder would never be trusted.
     pub fn toplevel(exe: &Path, dir: &Path, safe: bool) -> Result<Option<PathBuf>, String> {
         let probe = Git { exe: exe.to_path_buf(), repo: dir.to_path_buf(), safe };
-        let out = probe.cmd().args(["rev-parse", "--show-toplevel"]).run()?;
+        let out = probe.cmd_trusting(trusted_top(dir)).args(["rev-parse", "--show-toplevel"]).run()?;
         if out.ok() {
             return Ok(top_path(&out.stdout_text()));
         }
@@ -80,29 +139,25 @@ impl Git {
     }
 
     /// `git diff -U0` between `from` and `to` (`None` = work tree, `Some("")`
-    /// = index), restricted to `paths` when given.
-    pub fn diff(&self, from: &str, to: Option<&str>, paths: &[String]) -> Result<LineMap, String> {
-        let mut args: Vec<String> =
-            ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules"]
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-        match to {
-            Some("") => {
-                args.push("--cached".into());
-                args.push(from.into());
+    /// = index); a second `--numstat -z` pass names the binary files and the
+    /// renames.
+    pub fn diff(&self, from: &str, to: Option<&str>) -> Result<Diff, String> {
+        let run = |mode: &[&str]| -> Result<Output, String> {
+            let mut args: Vec<&str> = vec!["diff"];
+            args.extend(mode);
+            args.extend(DIFF_FIXED);
+            match to {
+                Some("") => args.extend(["--cached", from]),
+                Some(b) => args.extend([from, b]),
+                None => args.push(from),
             }
-            Some(b) => {
-                args.push(from.into());
-                args.push(b.into());
-            }
-            None => args.push(from.into()),
-        }
-        args.push("--".into());
-        args.extend(paths.iter().cloned());
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.run(&refs)?;
-        Ok(parse_diff(&String::from_utf8_lossy(&out.stdout)))
+            args.push("--");
+            self.run(&args)
+        };
+        let patch = run(&["-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"])?;
+        let stat = run(&["--numstat", "-z", "--diff-filter=d"])?;
+        let (binary, renames) = parse_numstat(&stat.stdout);
+        Ok(Diff { lines: parse_diff(&String::from_utf8_lossy(&patch.stdout)), binary, renames })
     }
 
     /// NUL-separated output split into paths.
@@ -122,81 +177,207 @@ impl Git {
     }
 
     /// The `paths` that are blobs of at most `max` bytes under `prefix`
-    /// (`rev:` or `:`), from one `cat-file --batch-check` (no contents read).
+    /// (`rev:`, or `:0:` for the index), from one `cat-file --batch-check` (no contents read).
+    /// A failed run or an answer that ends early is an error, never a
+    /// shorter list.
     pub fn blobs_within<'a>(&self, prefix: &str, paths: &[&'a String], max: usize) -> Result<Vec<&'a String>, String> {
-        let specs: Vec<&String> = paths.iter().copied().filter(|p| !p.contains('\n')).collect();
+        Ok(self.sized(prefix, paths, max)?.into_iter().map(|(path, _)| path).collect())
+    }
+
+    /// [`Git::blobs_within`], each path with the line that asks `cat-file` for it.
+    fn sized<'a>(&self, prefix: &str, paths: &[&'a String], max: usize) -> Result<Vec<(&'a String, String)>, String> {
+        let mut specs = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(request) = self.request(prefix, path)? {
+                specs.push((*path, request));
+            }
+        }
         if specs.is_empty() {
             return Ok(specs);
         }
-        let request: Vec<u8> = specs.iter().flat_map(|p| format!("{prefix}{p}\n").into_bytes()).collect();
-        let check = self.cmd().args(["cat-file", "--batch-check"]).stdin(request).run()?;
-        let sizes = String::from_utf8_lossy(&check.stdout).into_owned();
-        Ok(specs
-            .into_iter()
-            .zip(sizes.lines())
-            .filter(|(_, line)| {
-                let parts: Vec<&str> = line.split(' ').collect();
-                parts.len() == 3 && parts[1] == "blob" && parts[2].parse::<usize>().is_ok_and(|n| n <= max)
-            })
-            .map(|(p, _)| p)
-            .collect())
+        let requests: Vec<&str> = specs.iter().map(|(_, r)| r.as_str()).collect();
+        let check = self.cat_file("--batch-check", &requests)?;
+        let text = String::from_utf8_lossy(&check.stdout).into_owned();
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != specs.len() {
+            return Err(format!("git cat-file --batch-check answered {} of {} requests", lines.len(), specs.len()));
+        }
+        let mut within = Vec::new();
+        for (spec, line) in specs.into_iter().zip(lines) {
+            if let Header::Object { kind, size } = batch_header(line)?
+                && kind == "blob"
+                && size <= max
+            {
+                within.push(spec);
+            }
+        }
+        Ok(within)
+    }
+
+    /// The line that asks `cat-file` for `<prefix><path>`: that spec, or, for a
+    /// path its newline-separated input cannot carry (a `\n` in it, or a last
+    /// `\r`, which git strips from the line), the object id `rev-parse` gives
+    /// for the spec; `None` when there is no such object. Object ids work
+    /// with the oldest git modern-tara takes ([`MIN_GIT`], 2.30, for this
+    /// `rev-parse --end-of-options`); `cat-file -z` would need git 2.38.
+    fn request(&self, prefix: &str, path: &str) -> Result<Option<String>, String> {
+        let spec = format!("{prefix}{path}");
+        if !path.contains('\n') && !path.ends_with('\r') {
+            return Ok(Some(spec));
+        }
+        let out = self.cmd().args(["rev-parse", "--verify", "--quiet", "--end-of-options"]).arg(&spec).run()?;
+        let oid = out.stdout_text().trim().to_string();
+        match out.code {
+            // `--verify --quiet`: exit 1 and nothing printed is "no such object".
+            Some(1) if oid.is_empty() && !out.timed_out => Ok(None),
+            Some(0) if !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(oid)),
+            _ => Err(format!("git rev-parse failed (exit {:?}): {}", out.code, out.tail(3))),
+        }
+    }
+
+    /// `git cat-file <mode>` for these request lines; a failed run is an error.
+    fn cat_file(&self, mode: &str, requests: &[&str]) -> Result<Output, String> {
+        let request: Vec<u8> = requests.iter().flat_map(|r| format!("{r}\n").into_bytes()).collect();
+        let out = self.cmd().args(["cat-file", mode]).stdin(request).run()?;
+        if out.timed_out {
+            return Err(format!("git cat-file {mode} timed out"));
+        }
+        if !out.ok() {
+            return Err(format!("git cat-file {mode} failed (exit {:?}): {}", out.code, out.tail(3)));
+        }
+        Ok(out)
     }
 
     /// The best common ancestor of two commits (`--range a...b`).
     pub fn merge_base(&self, a: &str, b: &str) -> Result<String, String> {
         let out = self.cmd().args(["merge-base", a, b]).run()?;
-        // Exit 1 with nothing printed: the histories share no commit.
+        // Exit 1 with nothing printed: no common commit in the history this clone has.
         if out.code == Some(1) && out.tail(1).is_empty() {
+            if self.is_shallow() {
+                return Err(format!(
+                    "no common ancestor of {a} and {b} in this shallow clone: fetch more history (git fetch --unshallow, or actions/checkout with fetch-depth: 0)"
+                ));
+            }
             return Err(format!("no common ancestor of {a} and {b} (unrelated histories): use {a}..{b}"));
         }
         let out = if out.ok() { out } else { self.run(&["merge-base", a, b])? };
         out.stdout_text().lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).ok_or_else(|| format!("no merge base of {a} and {b}"))
     }
 
-    /// Blob contents for `<prefix><path>` specs (`rev:` or `:` for the index).
-    /// `cat-file --batch-check` first, so blobs above `max` bytes are never
-    /// read; then one `cat-file --batch`. Missing objects are left out.
-    pub fn read_blobs(&self, prefix: &str, paths: &[String], max: usize) -> Result<HashMap<String, Vec<u8>>, String> {
-        let mut found = HashMap::new();
-        let specs: Vec<&String> = paths.iter().filter(|p| !p.contains('\n')).collect();
-        if specs.is_empty() {
-            return Ok(found);
-        }
-        let request = |list: &[&String]| -> Vec<u8> { list.iter().flat_map(|p| format!("{prefix}{p}\n").into_bytes()).collect() };
-        let wanted = self.blobs_within(prefix, &specs, max)?;
-        if wanted.is_empty() {
-            return Ok(found);
-        }
-        let out = self.cmd().args(["cat-file", "--batch"]).stdin(request(&wanted)).run()?;
-        let bytes = out.stdout;
-        let mut at = 0usize;
-        for path in wanted {
-            let Some(nl) = bytes[at..].iter().position(|b| *b == b'\n') else { break };
-            let header = String::from_utf8_lossy(&bytes[at..at + nl]).into_owned();
-            at += nl + 1;
-            let parts: Vec<&str> = header.trim_end().split(' ').collect();
-            if parts.len() != 3 {
-                continue;
-            }
-            let size: usize = parts[2].parse().map_err(|_| format!("git cat-file: bad header {header}"))?;
-            let Some(body) = bytes.get(at..at + size) else { break };
-            if parts[1] == "blob" {
-                found.insert(path.clone(), body.to_vec());
-            }
-            at += size + 1;
-        }
-        Ok(found)
+    fn is_shallow(&self) -> bool {
+        self.cmd().args(["rev-parse", "--is-shallow-repository"]).run().is_ok_and(|o| o.ok() && o.stdout_text().trim() == "true")
     }
+
+    /// Blob contents for `<prefix><path>` specs (`rev:`, or `:0:` for the index).
+    /// `cat-file --batch-check` first, so blobs above `max` bytes are never
+    /// read; then one `cat-file --batch`. Missing objects are left out; a
+    /// failed or cut-off `cat-file` is an error.
+    pub fn read_blobs(&self, prefix: &str, paths: &[String], max: usize) -> Result<HashMap<String, Vec<u8>>, String> {
+        let refs: Vec<&String> = paths.iter().collect();
+        let wanted = self.sized(prefix, &refs, max)?;
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let requests: Vec<&str> = wanted.iter().map(|(_, r)| r.as_str()).collect();
+        let out = self.cat_file("--batch", &requests)?;
+        let names: Vec<&String> = wanted.iter().map(|(p, _)| *p).collect();
+        parse_batch(&out.stdout, &names)
+    }
+}
+
+/// The nearest folder at or above `dir` that holds `.git` (a folder, or the
+/// file of a linked work tree or submodule): the top level git will find.
+fn trusted_top(dir: &Path) -> &Path {
+    dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir)
+}
+
+/// One `cat-file --batch(-check)` header line.
+#[derive(Debug, PartialEq, Eq)]
+enum Header<'a> {
+    /// `<oid> <type> <size>`.
+    Object { kind: &'a str, size: usize },
+    /// `<request> missing` or `<request> ambiguous` (the request may hold spaces).
+    Absent,
+}
+
+fn batch_header(line: &str) -> Result<Header<'_>, String> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let mut parts = line.splitn(3, ' ');
+    if let (Some(oid), Some(kind), Some(size)) = (parts.next(), parts.next(), parts.next())
+        && !oid.is_empty()
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(size) = size.parse::<usize>()
+    {
+        return Ok(Header::Object { kind, size });
+    }
+    match line.rsplit_once(' ') {
+        Some((_, "missing" | "ambiguous")) => Ok(Header::Absent),
+        _ => Err(format!("git cat-file: unexpected header `{}`", line.chars().take(200).collect::<String>())),
+    }
+}
+
+/// The blobs of a `cat-file --batch` answer to `wanted`, in request order.
+/// Every request has a header, every object its body and a newline: an
+/// answer that ends early is an error (never a shorter map, never a panic).
+fn parse_batch(bytes: &[u8], wanted: &[&String]) -> Result<HashMap<String, Vec<u8>>, String> {
+    let cut = |path: &str| format!("git cat-file --batch: the answer ended before {path}");
+    let mut found = HashMap::new();
+    let mut at = 0usize;
+    for path in wanted {
+        let rest = bytes.get(at..).unwrap_or_default();
+        let nl = rest.iter().position(|b| *b == b'\n').ok_or_else(|| cut(path))?;
+        let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+        at += nl + 1;
+        if let Header::Object { kind, size } = batch_header(&header)? {
+            let end = at.checked_add(size).ok_or_else(|| cut(path))?;
+            let body = bytes.get(at..end).ok_or_else(|| cut(path))?;
+            if bytes.get(end) != Some(&b'\n') {
+                return Err(cut(path));
+            }
+            if kind == "blob" {
+                found.insert((*path).clone(), body.to_vec());
+            }
+            at = end + 1;
+        }
+    }
+    Ok(found)
+}
+
+/// `git diff --numstat -z` output: the binary entries (`-` `-`) by their new
+/// path, and every rename (`\0old\0new\0` after the counts).
+pub fn parse_numstat(bytes: &[u8]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut binary = Vec::new();
+    let mut renames = Vec::new();
+    let mut fields = bytes.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f).into_owned());
+    while let Some(entry) = fields.next() {
+        let mut cols = entry.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
+        let path = if path.is_empty() {
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else { break };
+            renames.push((old, new.clone()));
+            new
+        } else {
+            path.to_string()
+        };
+        if added == "-" && deleted == "-" {
+            binary.push(path);
+        }
+    }
+    (binary, renames)
 }
 
 /// Parses `git diff -U0` output into new-side changed line ranges. Hunk bodies
 /// are skipped by count, so content lines that look like headers are safe.
-/// Pure deletions add nothing; deleted files (`+++ /dev/null`) are left out.
+/// The ranges come from the `+` lines themselves: a context line (which
+/// `-U0` never prints, but a user's setting could) counts as a line of both
+/// sides and is never a change. Pure deletions add nothing; deleted files
+/// (`+++ /dev/null`) are left out.
 pub fn parse_diff(text: &str) -> LineMap {
     let mut map: LineMap = BTreeMap::new();
     let mut current: Option<String> = None;
     let mut old_left: u64 = 0;
     let mut new_left: u64 = 0;
+    let mut new_line: u32 = 0;
     for raw in text.split('\n') {
         if old_left > 0 || new_left > 0 {
             match raw.as_bytes().first() {
@@ -206,6 +387,17 @@ pub fn parse_diff(text: &str) -> LineMap {
                 }
                 Some(b'+') if new_left > 0 => {
                     new_left -= 1;
+                    if let Some(path) = &current {
+                        add_line(map.entry(path.clone()).or_default(), new_line);
+                    }
+                    new_line = new_line.saturating_add(1);
+                    continue;
+                }
+                // A context line; `diff.suppressBlankEmpty` prints an empty one bare.
+                Some(b' ' | b'\r') | None if old_left > 0 && new_left > 0 => {
+                    old_left -= 1;
+                    new_left -= 1;
+                    new_line = new_line.saturating_add(1);
                     continue;
                 }
                 Some(b'\\') => continue,
@@ -228,16 +420,20 @@ pub fn parse_diff(text: &str) -> LineMap {
         {
             old_left = old_count;
             new_left = new_count;
-            if new_count > 0
-                && let Some(path) = &current
-            {
-                let end = new_start.saturating_add(u32::try_from(new_count - 1).unwrap_or(u32::MAX));
-                map.entry(path.clone()).or_default().push((new_start, end));
-            }
+            new_line = new_start;
         }
     }
     map.retain(|_, ranges| !ranges.is_empty());
     map
+}
+
+/// Appends `line` to the ranges (git prints a file's lines in order),
+/// joining it to the last range when adjacent.
+fn add_line(ranges: &mut Vec<(u32, u32)>, line: u32) {
+    match ranges.last_mut() {
+        Some((_, end)) if end.checked_add(1) == Some(line) => *end = line,
+        _ => ranges.push((line, line)),
+    }
 }
 
 /// `@@ -a[,b] +c[,d] @@` into `(b, c, d)`.
@@ -410,10 +606,178 @@ mod tests {
         assert_eq!(m["ü.txt"], vec![(1, 1)]);
     }
 
+    /// A binary change has no lines in the patch, so `--numstat` names it
+    /// (it used to vanish); a mode-only change adds nothing anywhere.
     #[test]
-    fn binary_and_mode_only_changes_are_skipped() {
-        let d = "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\ndiff --git a/s.sh b/s.sh\nold mode 100644\nnew mode 100755\n";
-        assert!(parse_diff(d).is_empty());
+    fn binary_changes_are_named_and_mode_only_changes_add_nothing() {
+        let d = "diff --git a/s.ps1 b/s.ps1\nBinary files a/s.ps1 and b/s.ps1 differ\ndiff --git a/s.sh b/s.sh\nold mode 100644\nnew mode 100755\n";
+        assert!(parse_diff(d).is_empty(), "no lines in the patch");
+        let (binary, renames) = parse_numstat(b"-\t-\ts.ps1\x001\t0\twith\ttab.py\x00-\t-\tdir/i.png\x00");
+        assert_eq!(binary, vec!["s.ps1", "dir/i.png"]);
+        assert_eq!(renames, Vec::<(String, String)>::new());
+        assert_eq!(parse_numstat(b""), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn numstat_renames_and_binary_renames() {
+        let (binary, renames) = parse_numstat(b"0\t0\t\x00notes.txt\x00tool.py\x00-\t-\t\x00a b.bin\x00c.ps1\x002\t1\tx.py\x00");
+        assert_eq!(renames, vec![("notes.txt".to_string(), "tool.py".to_string()), ("a b.bin".to_string(), "c.ps1".to_string())]);
+        assert_eq!(binary, vec!["c.ps1"]);
+        // Cut off after the rename marker: nothing invented.
+        assert_eq!(parse_numstat(b"0\t0\t\x00old.txt"), (Vec::new(), Vec::new()));
+    }
+
+    /// `GIT_DIFF_OPTS=--unified=3` used to make context lines "changed" and
+    /// reset the skip-by-count guard (a body line `+++ b/evil` then switched files).
+    #[test]
+    fn context_lines_are_neither_changes_nor_headers() {
+        // The added line's text is `++ b/evil`.
+        let d = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -3,3 +3,3 @@ def f():\n ctx\n-old\n+++ b/evil\n ctx\n@@ -9 +9 @@\n-p\n+q\n";
+        let m = parse_diff(d);
+        assert_eq!(m.keys().collect::<Vec<_>>(), vec!["a.py"], "{m:?}");
+        assert_eq!(m["a.py"], vec![(4, 4), (9, 9)]);
+        // A merged hunk (`diff.interHunkContext`) keeps only its `+` lines; a bare empty context line counts too.
+        let merged = "--- a/a.py\n+++ b/a.py\n@@ -5,5 +5,5 @@\n-a\n+A\n x\n\n y\n-b\n+B\n";
+        assert_eq!(parse_diff(merged)["a.py"], vec![(5, 5), (9, 9)]);
+        // The same with CRLF output: the bare empty context line is a lone `\r`.
+        let crlf = merged.replace('\n', "\r\n");
+        assert_eq!(parse_diff(&crlf)["a.py"], vec![(5, 5), (9, 9)], "{crlf:?}");
+        // Its `+++ b/evil` lookalike after the bare line stays a body line.
+        let lookalike = "--- a/a.py\r\n+++ b/a.py\r\n@@ -1,3 +1,3 @@\r\n x\r\n\r\n-old\r\n+++ b/evil\r\n";
+        assert_eq!(parse_diff(lookalike).keys().collect::<Vec<_>>(), vec!["a.py"]);
+        assert_eq!(parse_diff(lookalike)["a.py"], vec![(3, 3)]);
+    }
+
+    /// A path with a `\n`, or ending in `\r`, cannot ride `cat-file`'s
+    /// newline-separated input: such files used to be left out (unreadable,
+    /// so unscanned). They are read by object id now, from a commit and from the index.
+    #[test]
+    fn paths_with_a_newline_or_a_last_cr_are_read() {
+        let dir = std::env::temp_dir().join(format!("mt-git-newline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.protectNTFS=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let names = ["a\nb.py", "c.py\r", "plain.py", "x\r\ny.py"];
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(dir.join("body.txt"), format!("print({i})\n")).unwrap();
+            let oid = git(&["hash-object", "-w", "body.txt"]);
+            git(&["update-index", "--add", "--cacheinfo", &format!("100644,{oid},{name}")]);
+        }
+        git(&["commit", "-q", "--no-verify", "-m", "odd names"]);
+        let repo = Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
+        let mut wanted: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        wanted.push("gone\n.py".into());
+        for prefix in ["HEAD:", ":0:"] {
+            let found = repo.read_blobs(prefix, &wanted, 1 << 20).unwrap();
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(found.get(*name).map(Vec::as_slice), Some(format!("print({i})\n").as_bytes()), "{prefix}{name:?}: {found:?}");
+            }
+            assert!(!found.contains_key("gone\n.py"), "a missing path stays missing");
+            let refs: Vec<&String> = wanted.iter().collect();
+            assert_eq!(repo.blobs_within(prefix, &refs, 1 << 20).unwrap().len(), names.len(), "{prefix}");
+            assert!(repo.blobs_within(prefix, &refs, 3).unwrap().is_empty(), "{prefix}: over the size limit");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cat_file_answers_that_end_early_are_errors_not_panics() {
+        let a = "a.py".to_string();
+        let b = "b.py".to_string();
+        let wanted = [&a, &b];
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let whole = format!("{oid} blob 1\nx\n{oid} blob 2\nyz\n");
+        let found = parse_batch(whole.as_bytes(), &wanted).unwrap();
+        assert_eq!((found["a.py"].as_slice(), found["b.py"].as_slice()), (b"x".as_slice(), b"yz".as_slice()));
+        // The body's newline missing, then the next header: used to index past the end.
+        for cut in [format!("{oid} blob 1\nx"), format!("{oid} blob 1\nx\n"), format!("{oid} blob 1\nx\n{oid} blob 2\ny"), String::new()] {
+            let err = parse_batch(cut.as_bytes(), &wanted).unwrap_err();
+            assert!(err.contains("ended before"), "{cut:?}: {err}");
+        }
+        // A missing object is left out; a request with spaces still reads as missing.
+        let missing = format!("HEAD:a b missing\n{oid} blob 1\nq\n");
+        let found = parse_batch(missing.as_bytes(), &wanted).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), vec!["b.py"]);
+        assert!(parse_batch(b"garbage\n", &wanted).unwrap_err().contains("unexpected header"));
+        assert_eq!(batch_header("HEAD:x blob missing").unwrap(), Header::Absent, "a path named `x blob` is no object");
+        assert_eq!(batch_header(&format!("{oid} tree 30")).unwrap(), Header::Object { kind: "tree", size: 30 });
+    }
+
+    #[test]
+    fn safe_directory_names_the_folder_that_holds_dot_git() {
+        let dir = std::env::temp_dir().join(format!("mt-git-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("top").join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("top").join("sub").join("deep")).unwrap();
+        assert_eq!(trusted_top(&dir.join("top").join("sub").join("deep")), dir.join("top"));
+        assert_eq!(trusted_top(&dir.join("top")), dir.join("top"));
+        // A linked work tree has a `.git` file.
+        std::fs::create_dir_all(dir.join("wt").join("a")).unwrap();
+        std::fs::write(dir.join("wt").join(".git"), "gitdir: x\n").unwrap();
+        assert_eq!(trusted_top(&dir.join("wt").join("a")), dir.join("wt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a shallow clone the missing merge base is missing history, not
+    /// unrelated histories: the error says to fetch more.
+    #[test]
+    fn merge_base_in_a_shallow_clone_says_to_fetch_more_history() {
+        let dir = std::env::temp_dir().join(format!("usta-mt-git-shallow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("origin")).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let origin = dir.join("origin");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        for m in ["one", "two"] {
+            git(&origin, &["commit", "-q", "--allow-empty", "--no-verify", "-m", m]);
+        }
+        git(&origin, &["branch", "x"]);
+        git(&origin, &["checkout", "-q", "-b", "y"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "y"]);
+        git(&origin, &["checkout", "-q", "x"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "x"]);
+        let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
+        git(&dir, &["clone", "-q", "--depth", "1", "--no-single-branch", &url, "shallow"]);
+        let repo = Git { exe: PathBuf::from("git"), repo: dir.join("shallow"), safe: false };
+        let err = repo.merge_base("origin/x", "origin/y").unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("shallow clone: fetch more history"), "{err}");
+    }
+
+    /// `rev-parse --end-of-options` needs git 2.30: an older git used to fail
+    /// `--range` with "not a commit in this clone", which names the wrong cause.
+    #[test]
+    fn git_older_than_2_30_is_refused_by_name() {
+        assert_eq!(parse_version("git version 2.47.1.windows.2\n"), Some((2, 47)));
+        assert_eq!(parse_version("git version 2.39.3 (Apple Git-146)"), Some((2, 39)));
+        assert_eq!(parse_version("git version 3.0.0"), Some((3, 0)));
+        assert_eq!(parse_version("not git"), None);
+        assert_eq!(parse_version("git version x"), None);
+        assert_eq!(too_old("git version 2.29.2").as_deref(), Some("git 2.29 is too old: modern-tara needs git 2.30 or newer"));
+        assert!(too_old("git version 1.9.5").is_some_and(|m| m.starts_with("git 1.9 is too old")));
+        for ok in ["git version 2.30.0", "git version 2.34.1", "git version 3.1.0", "unreadable"] {
+            assert_eq!(too_old(ok), None, "{ok}");
+        }
+        // The git these tests run with passes.
+        check_version(Path::new("git")).unwrap();
     }
 
     #[test]

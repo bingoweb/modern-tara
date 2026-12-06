@@ -17,37 +17,68 @@ pub const NEWEST_GO: &str = "1.27";
 
 // ---------- MSBuild ----------
 
-/// Properties that matter, from one project or props file. The first
-/// unconditioned definition wins; a conditioned one only fills a gap.
+/// Properties that matter, from one project or props file. Comments are no
+/// definitions; the last unconditioned definition wins, as in `MSBuild`. A
+/// definition with a `Condition`, or inside a conditioned `PropertyGroup`
+/// or a `When`/`Otherwise`, only fills a gap (the first such one).
 pub fn msbuild_props(text: &str) -> BTreeMap<String, String> {
     const NAMES: [&str; 5] = ["TargetFramework", "TargetFrameworks", "LangVersion", "AnalysisLevel", "EnableNETAnalyzers"];
+    let text = strip_xml_comments(text);
     let mut out = BTreeMap::new();
     let mut conditioned = BTreeMap::new();
-    for name in NAMES {
-        let mut rest = text;
-        while let Some(at) = rest.find(&format!("<{name}")) {
-            let after = &rest[at + name.len() + 1..];
-            let Some(close) = after.find('>') else { break };
-            let attrs = &after[..close];
-            // `<TargetFrameworkVersion>` and friends start with the same text.
-            if attrs.starts_with(|c: char| c.is_alphanumeric()) || attrs.ends_with('/') {
-                rest = &after[close..];
-                continue;
+    // One flag per open `PropertyGroup`: whether it has a Condition.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut branches = 0usize;
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('<') {
+        let after = &rest[at + 1..];
+        let Some(close) = after.find('>') else { break };
+        let tag = &after[..close];
+        let name_len = tag.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(tag.len());
+        let (name, attrs) = tag.split_at(name_len);
+        let self_closing = attrs.ends_with('/');
+        rest = &after[close + 1..];
+        match name {
+            "PropertyGroup" if !self_closing => groups.push(attrs.contains("Condition")),
+            "/PropertyGroup" => {
+                groups.pop();
             }
-            let body = &after[close + 1..];
-            let Some(end) = body.find(&format!("</{name}>")) else { break };
-            let value = body[..end].trim().to_string();
-            if attrs.contains("Condition") {
-                conditioned.entry(name.to_string()).or_insert(value);
-            } else {
-                out.entry(name.to_string()).or_insert(value);
+            "When" | "Otherwise" if !self_closing => branches += 1,
+            "/When" | "/Otherwise" => branches = branches.saturating_sub(1),
+            _ if NAMES.contains(&name) => {
+                // `<TargetFramework />` sets the property to empty.
+                let value = if self_closing {
+                    String::new()
+                } else {
+                    let Some(end) = rest.find(&format!("</{name}>")) else { break };
+                    let value = rest[..end].trim().to_string();
+                    rest = &rest[end..];
+                    value
+                };
+                if attrs.contains("Condition") || branches > 0 || groups.iter().any(|c| *c) {
+                    conditioned.entry(name.to_string()).or_insert(value);
+                } else {
+                    out.insert(name.to_string(), value);
+                }
             }
-            rest = &body[end..];
+            _ => {}
         }
     }
     for (k, v) in conditioned {
         out.entry(k).or_insert(v);
     }
+    out
+}
+
+/// The text without `<!-- ... -->` comments (an unterminated one runs to the end).
+fn strip_xml_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("<!--") {
+        out.push_str(&rest[..at]);
+        rest = rest[at + 4..].split_once("-->").map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
     out
 }
 
@@ -88,9 +119,12 @@ pub fn merge_props(chain_far_to_near: &[BTreeMap<String, String>]) -> BTreeMap<S
             out.insert(k.clone(), v.clone());
         }
     }
-    if out.contains_key("TargetFrameworks") && out.contains_key("TargetFramework") {
-        // The plural wins in MSBuild's outer build.
-        out.remove("TargetFramework");
+    // An empty value is how MSBuild unsets a property.
+    out.retain(|_, v| !v.is_empty());
+    if out.contains_key("TargetFramework") {
+        // MSBuild cross-targets only when `TargetFramework` is empty; a set
+        // one is the single framework the project builds.
+        out.remove("TargetFrameworks");
     }
     out
 }
@@ -145,10 +179,40 @@ pub fn tfm_at_least(tfm: Tfm, major: u32, minor: u32) -> bool {
     }
 }
 
-/// `global.json` → `sdk.version`, `sdk.rollForward`.
+/// Whether an installed SDK satisfies a global.json `sdk.version` under its
+/// `rollForward` policy, as the .NET host resolves it. Without a policy a
+/// pinned version means `latestPatch`: the same feature band (`10.0.4xx`) with
+/// a patch at least as high. An unknown policy resolves nothing.
+pub fn sdk_pin_satisfied(version: &str, roll_forward: Option<&str>, installed: &[String]) -> bool {
+    // `10.0.404` → (10, 0, 404); a prerelease suffix is ignored for ordering.
+    let parse = |v: &str| -> Option<(u32, u32, u32)> {
+        let mut parts = v.trim().split(['-', '+']).next()?.split('.').map(|p| p.parse::<u32>().ok());
+        let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some((major, minor, patch))
+    };
+    let Some(want) = parse(version) else { return false };
+    let policy = roll_forward.unwrap_or("latestPatch").to_ascii_lowercase();
+    installed.iter().any(|i| {
+        let Some(have) = parse(i) else { return false };
+        match policy.as_str() {
+            "disable" => i.trim() == version.trim(),
+            "patch" | "latestpatch" => have.0 == want.0 && have.1 == want.1 && have.2 / 100 == want.2 / 100 && have.2 >= want.2,
+            "feature" | "latestfeature" => have.0 == want.0 && have.1 == want.1 && have.2 >= want.2,
+            "minor" | "latestminor" => have.0 == want.0 && (have.1, have.2) >= (want.1, want.2),
+            "major" | "latestmajor" => have >= want,
+            _ => false,
+        }
+    })
+}
+
+/// `global.json` → `sdk.version`, `sdk.rollForward`, read as the .NET host
+/// reads it: comments are allowed, but a trailing comma makes the file
+/// invalid, and `dotnet --info` says "Invalid global.json is ignored for SDK
+/// resolution" (SDK 10.0.404 and 11.0.100). Such a file pins nothing.
 pub fn global_json(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&strip_json_comments(text)) {
+    let no_comments = String::from_utf8_lossy(&without_json_comments(text.trim_start_matches('\u{feff}').as_bytes())).into_owned();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&no_comments) {
         for key in ["version", "rollForward"] {
             if let Some(s) = v.pointer(&format!("/sdk/{key}")).and_then(|x| x.as_str()) {
                 out.insert(format!("sdk.{key}"), s.to_string());
@@ -256,94 +320,155 @@ pub fn python_version_file(text: &str) -> Option<(u32, u32)> {
     })
 }
 
-// ---------- Node ----------
-
-/// Lowest Node version an `engines.node` range admits: `>=18 <23`, `^20.11`,
-/// `18.x || 20.x`, `14 - 18`. `None` when unreadable.
-pub fn node_min(range: &str) -> Option<(u32, u32, u32)> {
-    let mut lowest: Option<(u32, u32, u32)> = None;
-    for alt in range.split("||") {
-        let alt = alt.trim();
-        if alt.is_empty() {
-            continue;
-        }
-        let bound = if let Some((lo, _)) = alt.split_once(" - ") {
-            semver_floor(lo.trim())?
-        } else {
-            let mut floor = (0, 0, 0);
-            let tokens = alt.replace(">= ", ">=").replace("> ", ">").replace("<= ", "<=").replace("< ", "<").replace("^ ", "^").replace("~ ", "~");
-            for tok in tokens.split_whitespace() {
-                if tok.starts_with('<') {
-                    continue;
-                }
-                let v = tok.trim_start_matches(['>', '=', '^', '~', 'v']);
-                if v == "*" || v.eq_ignore_ascii_case("x") || v.is_empty() {
-                    continue;
-                }
-                floor = floor.max(semver_floor(v)?);
+/// Lowest Python a Poetry `python` dependency constraint allows: `^3.8`,
+/// `~3.9`, `~=3.9`, `>=3.8,<4.0`, `>=3.8 <4`, `3.8.*`, `^3.8 || ^3.10`
+/// (alternatives: the lowest of their lower bounds). `None` when any
+/// alternative has no lower bound (`*`, only `<4`) or cannot be read.
+pub fn poetry_python_min(spec: &str) -> Option<(u32, u32)> {
+    let mut lowest: Option<(u32, u32)> = None;
+    for alternative in spec.split('|').map(str::trim).filter(|a| !a.is_empty()) {
+        // `>= 3.8` and `^ 3.8` carry a space after the operator: glue each
+        // bare operator to the version that follows it.
+        let mut clauses: Vec<String> = Vec::new();
+        let mut operator = String::new();
+        for token in alternative.split([',', ' ', '\t']).filter(|t| !t.is_empty()) {
+            if token.chars().all(|c| "^~=<>!".contains(c)) {
+                operator.push_str(token);
+            } else {
+                clauses.push(format!("{operator}{token}"));
+                operator.clear();
             }
-            floor
-        };
+        }
+        let bound = clauses
+            .iter()
+            .filter_map(|c| {
+                let version = c.strip_prefix(['^', '~', '>', '=']).map(|v| v.trim_start_matches(['=', '~']))?;
+                version.starts_with(|ch: char| ch.is_ascii_digit()).then(|| major_minor(version)).flatten()
+            })
+            .chain(clauses.iter().filter(|c| c.starts_with(|ch: char| ch.is_ascii_digit())).filter_map(|c| major_minor(c)))
+            .max()?;
         lowest = Some(lowest.map_or(bound, |l| l.min(bound)));
     }
     lowest
 }
 
-fn semver_floor(v: &str) -> Option<(u32, u32, u32)> {
-    let v = v.trim_start_matches('v');
-    let mut parts = v.split('.').map(|p| if p == "x" || p == "X" || p == "*" { Some(0) } else { p.parse::<u32>().ok() });
-    let major = parts.next()??;
-    let minor = parts.next().unwrap_or(Some(0))?;
-    let patch = parts.next().unwrap_or(Some(0)).unwrap_or(0);
-    Some((major, minor, patch))
+/// ruff's `target-version` (`py38`, `py310`) as a version pair.
+pub fn ruff_target_version(value: &str) -> Option<(u32, u32)> {
+    let digits = value.trim().strip_prefix("py")?;
+    let (major, minor) = digits.split_at_checked(1)?;
+    if minor.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// `available` option of stylelint-plugin-use-baseline from browserslist
-/// queries: `baseline widely available`, `baseline newly available`,
-/// `baseline 2023`; anything else is "widely".
-pub fn baseline_available(queries: &[String]) -> serde_json::Value {
-    for q in queries {
-        let q = q.trim().to_ascii_lowercase();
-        if let Some(rest) = q.strip_prefix("baseline ") {
-            if rest.starts_with("newly") {
-                return "newly".into();
-            }
-            if rest.starts_with("widely") {
-                return "widely".into();
-            }
-            if let Ok(year) = rest.split_whitespace().next().unwrap_or("").parse::<u32>() {
-                return year.into();
-            }
+/// `python_requires` of `[options]` in a `setup.cfg` (`key = value` or `key: value`).
+pub fn setup_cfg_python_requires(text: &str) -> Option<String> {
+    let mut in_options = false;
+    for line in text.lines().map(|l| l.trim_start_matches('\u{feff}').trim()) {
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            in_options = section.0.trim().eq_ignore_ascii_case("options");
+        } else if in_options
+            && let Some((key, value)) = line.split_once(['=', ':'])
+            && key.trim().replace('-', "_").eq_ignore_ascii_case("python_requires")
+        {
+            let value = value.trim();
+            return (!value.is_empty()).then(|| value.to_string());
         }
     }
-    "widely".into()
+    None
 }
 
-/// Browserslist queries from a package.json value (string, array, or
-/// per-environment object: `production` first).
-pub fn browserslist_from_json(v: &serde_json::Value) -> Vec<String> {
-    match v {
-        serde_json::Value::String(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-        serde_json::Value::Object(o) => o.get("production").or_else(|| o.values().next()).map_or_default(browserslist_from_json),
-        _ => Vec::new(),
+// ---------- Node ----------
+
+/// Lowest Node version an `engines.node` range admits, read with npm's
+/// semver range grammar: `||` alternatives, hyphen ranges (`14 - 18`),
+/// comparators (`>=`, `>`, `<=`, `<`, `=`) with or without spaces before the
+/// version, `^`, `~` (`~>`), `x`/`X`/`*` wildcards, a leading `v`, and
+/// pre-release or build tags. `>20` is 21.0.0 and `>20.1` 20.2.0; an upper
+/// bound never raises the floor. `None` when a part is not a version (`lts`).
+pub fn node_min(range: &str) -> Option<(u32, u32, u32)> {
+    let mut lowest: Option<(u32, u32, u32)> = None;
+    for set in range.split("||").map(str::trim).filter(|s| !s.is_empty()) {
+        let floor = range_set_floor(set)?;
+        lowest = Some(lowest.map_or(floor, |l| l.min(floor)));
     }
+    lowest
 }
 
-/// `.browserslistrc`: default section lines.
-pub fn browserslistrc(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.starts_with('[') {
-            if !out.is_empty() {
-                break;
-            }
-            continue;
+/// The floor of one comparator set (`>=18 <23`, `^20.11`, `14 - 18`).
+fn range_set_floor(set: &str) -> Option<(u32, u32, u32)> {
+    let tokens: Vec<&str> = set.split_whitespace().collect();
+    if let [low, "-", high] = tokens.as_slice() {
+        partial_version(high)?;
+        return partial_version(low).map(|v| v.floor());
+    }
+    let mut floor = (0, 0, 0);
+    let mut rest = tokens.iter();
+    while let Some(token) = rest.next() {
+        let op_len = token.len() - token.trim_start_matches(['>', '<', '=', '^', '~']).len();
+        let (op, text) = token.split_at(op_len);
+        // An operator may stand apart from its version: `>= 18`, `<  20`.
+        let text = if text.is_empty() && !op.is_empty() { *rest.next()? } else { text };
+        let version = partial_version(text)?;
+        match op {
+            "<" | "<=" => {}
+            ">" => floor = floor.max(version.above()?),
+            ">=" | "=" | "" | "^" | "~" | "~>" => floor = floor.max(version.floor()),
+            _ => return None,
         }
-        out.extend(l.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
     }
-    out
+    Some(floor)
+}
+
+/// A semver version that may stop early or end in a wildcard: `20`, `20.1`, `20.x`, `*`.
+struct PartialVersion {
+    /// The numbers given before the first wildcard or the end.
+    parts: Vec<u32>,
+    /// A pre-release tag (`-rc.1`) on a full version.
+    prerelease: bool,
+}
+
+impl PartialVersion {
+    fn floor(&self) -> (u32, u32, u32) {
+        let at = |i: usize| self.parts.get(i).copied().unwrap_or(0);
+        (at(0), at(1), at(2))
+    }
+
+    /// The lowest version above it: `>20` 21.0.0, `>20.1` 20.2.0, `>20.1.2` 20.1.3; `>*` admits nothing.
+    fn above(&self) -> Option<(u32, u32, u32)> {
+        let (a, b, c) = self.floor();
+        match self.parts.len() {
+            _ if self.prerelease => Some((a, b, c)),
+            0 => None,
+            1 => Some((a.checked_add(1)?, 0, 0)),
+            2 => Some((a, b.checked_add(1)?, 0)),
+            _ => Some((a, b, c.checked_add(1)?)),
+        }
+    }
+}
+
+fn partial_version(text: &str) -> Option<PartialVersion> {
+    let text = text.trim_start_matches(['v', 'V', '=']);
+    let (core, build_or_pre) = text.split_once(['-', '+']).map_or((text, None), |(c, t)| (c, Some((t, text.as_bytes()[c.len()] == b'-'))));
+    if core.is_empty() || build_or_pre.is_some_and(|(t, _)| t.is_empty()) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut wild = false;
+    for (i, part) in core.split('.').enumerate() {
+        if i > 2 {
+            return None;
+        }
+        if matches!(part, "x" | "X" | "*") {
+            wild = true;
+        } else if wild || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        } else {
+            parts.push(part.parse().ok()?);
+        }
+    }
+    Some(PartialVersion { prerelease: parts.len() == 3 && build_or_pre.is_some_and(|(_, pre)| pre), parts })
 }
 
 // ---------- Go ----------
@@ -526,21 +651,84 @@ pub fn raise_go_mod(text: &str, version: &str) -> String {
     out
 }
 
-/// The `//go:build` expression of a Go file (before its `package` clause).
+/// The build constraint of a Go file as a `//go:build` expression, read as
+/// go/build reads it: the `//go:build` line of the header (the comments and
+/// blank lines before the first other text) when there is one; else the
+/// legacy `// +build` lines before the last blank line of the leading run of
+/// `//` comments and blank lines (space = OR, comma = AND, `!` = NOT,
+/// several lines AND-ed), so `// +build ignore` gives `ignore`.
 pub fn go_build_constraint(text: &str) -> Option<String> {
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let l = line.trim();
-        if let Some(expr) = l.strip_prefix("//go:build") {
-            if expr.starts_with([' ', '\t']) {
-                return Some(expr.trim().to_string());
-            }
+    let text = text.trim_start_matches('\u{feff}');
+    let mut go_build = None;
+    // The end of the last blank line before the first line that is not a `//` comment.
+    let mut end = 0;
+    let mut ended = false;
+    let mut in_star = false;
+    let mut offset = 0;
+    'lines: for raw in text.split_inclusive('\n') {
+        offset += raw.len();
+        let line = raw.trim();
+        if line.is_empty() && !ended {
+            end = offset;
             continue;
         }
-        if l.starts_with("package ") || l == "package" {
-            return None;
+        if !line.starts_with("//") {
+            ended = true;
+        }
+        if !in_star
+            && go_build.is_none()
+            && let Some(rest) = line.strip_prefix("//go:build")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            go_build = Some(rest.trim().to_string());
+        }
+        let mut rest = line;
+        while !rest.is_empty() {
+            if in_star {
+                let Some(close) = rest.find("*/") else { continue 'lines };
+                in_star = false;
+                rest = rest[close + 2..].trim();
+                continue;
+            }
+            if rest.starts_with("//") {
+                continue 'lines;
+            }
+            let Some(open) = rest.strip_prefix("/*") else { break 'lines };
+            in_star = true;
+            rest = open.trim();
         }
     }
-    None
+    if go_build.is_some() {
+        return go_build;
+    }
+    let lines: Vec<String> = text[..end].lines().filter_map(|l| plus_build(l.trim())).collect();
+    match lines.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(many.iter().map(|l| if l.contains("||") { format!("({l})") } else { l.clone() }).collect::<Vec<_>>().join(" && ")),
+    }
+}
+
+/// A `// +build a,!b c` line as `a && !b || c` (go/build: an empty line, a
+/// `!!x` or a malformed tag is `ignore`); `None` for any other line.
+fn plus_build(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("//")?.trim().strip_prefix("+build")?;
+    let words = rest.trim();
+    if words.len() == rest.len() && !rest.is_empty() {
+        // `+buildx`: not a build line.
+        return None;
+    }
+    let valid = |tag: &str| !tag.is_empty() && tag.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    let literal = |lit: &str| -> String {
+        if lit.starts_with("!!") || lit == "!" {
+            return "ignore".into();
+        }
+        let (neg, tag) = lit.strip_prefix('!').map_or((false, lit), |t| (true, t));
+        let tag = if valid(tag) { tag } else { "ignore" };
+        if neg { format!("!{tag}") } else { tag.to_string() }
+    };
+    let clauses: Vec<String> = words.split_whitespace().map(|clause| clause.split(',').map(literal).collect::<Vec<_>>().join(" && ")).collect();
+    Some(if clauses.is_empty() { "ignore".into() } else { clauses.join(" || ") })
 }
 
 // ---------- shared ----------
@@ -556,10 +744,27 @@ pub fn major_minor(v: &str) -> Option<(u32, u32)> {
     Some((a, b))
 }
 
-/// JSON with `//` and `/* */` comments and trailing commas (tsconfig,
-/// global.json) made strict.
-pub fn strip_json_comments(text: &str) -> String {
-    let b = text.trim_start_matches('\u{feff}').as_bytes();
+/// JSON bytes without `//` and `/* */` comments (a block comment becomes a
+/// space; strings kept verbatim).
+pub(crate) fn without_json_comments(b: &[u8]) -> Vec<u8> {
+    json_pass(b, |b, i, out| {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            let end = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |n| i + n);
+            return Some(end);
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let end = b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |n| i + 2 + n + 2);
+            // A comment separates tokens like whitespace does.
+            out.push(b' ');
+            return Some(end);
+        }
+        None
+    })
+}
+
+/// Copies JSON bytes, strings verbatim; outside strings `skip(bytes, i, out)`
+/// may consume from `i` up to the index it returns instead of copying.
+fn json_pass(b: &[u8], skip: impl Fn(&[u8], usize, &mut Vec<u8>) -> Option<usize>) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     let mut in_str = false;
@@ -572,39 +777,17 @@ pub fn strip_json_comments(text: &str) -> String {
                 i += 2;
                 continue;
             }
-            if c == b'"' {
-                in_str = false;
-            }
+            in_str = c != b'"';
             i += 1;
-        } else if c == b'"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-        } else if c == b',' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if !matches!(b.get(j), Some(b'}' | b']')) {
-                out.push(c);
-            }
-            i += 1;
+        } else if let Some(end) = skip(b, i, &mut out) {
+            i = end;
         } else {
+            in_str = c == b'"';
             out.push(c);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -638,11 +821,16 @@ mod tests {
         let project =
             msbuild_props("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net10.0;net48</TargetFrameworks></PropertyGroup></Project>");
         assert!(imports_parent_props("<Import Project=\"$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '..'))\" />"));
-        let merged = merge_props(&[outer, inner, project]);
+        let merged = merge_props(&[outer.clone(), inner.clone(), project.clone()]);
         assert_eq!(merged["LangVersion"], "preview");
         assert_eq!(merged["AnalysisLevel"], "latest");
+        // The props' `TargetFramework` stays set, so MSBuild builds net9.0 only
+        // (`dotnet msbuild -getProperty:IsCrossTargetingBuild` is empty).
+        assert_eq!(merged["TargetFramework"], "net9.0");
+        assert!(!merged.contains_key("TargetFrameworks"));
+        let cleared = msbuild_props("<Project><PropertyGroup><TargetFramework></TargetFramework></PropertyGroup></Project>");
+        let merged = merge_props(&[outer, inner, cleared, project]);
         assert_eq!(merged["TargetFrameworks"], "net10.0;net48");
-        assert!(!merged.contains_key("TargetFramework"));
         assert_eq!(lowest_tfm(&merged).unwrap().1, Tfm::Framework(4, 8));
         assert!(!tfm_at_least(Tfm::Framework(4, 8), 6, 0));
         assert!(tfm_at_least(Tfm::Core(10, 0), 8, 0));
@@ -667,9 +855,11 @@ mod tests {
 
     #[test]
     fn global_json_with_comment() {
-        let g = global_json("{\n // pinned\n \"sdk\": { \"version\": \"10.0.404\", \"rollForward\": \"disable\", }\n}");
+        let g = global_json("{\n // pinned\n \"sdk\": { \"version\": \"10.0.404\", /* exact */ \"rollForward\": \"disable\" }\n}");
         assert_eq!(g["sdk.version"], "10.0.404");
         assert_eq!(g["sdk.rollForward"], "disable");
+        // The .NET host ignores a global.json with a trailing comma, so it pins nothing.
+        assert_eq!(global_json("{ \"sdk\": { \"version\": \"10.0.404\", \"rollForward\": \"disable\", } }"), BTreeMap::new());
     }
 
     #[test]
@@ -715,12 +905,50 @@ mod tests {
         assert_eq!(node_min("lts"), None);
     }
 
+    /// Item 8: `>20` admits 21.0.0 first, and `<  20` (two spaces) is an upper bound, not a floor of 20.
     #[test]
-    fn baseline_from_browserslist() {
-        assert_eq!(baseline_available(&["baseline 2023".into()]), serde_json::json!(2023));
-        assert_eq!(baseline_available(&["baseline newly available".into()]), serde_json::json!("newly"));
-        assert_eq!(baseline_available(&["> 0.5%".into(), "not dead".into()]), serde_json::json!("widely"));
-        assert_eq!(browserslistrc("# c\n> 1%, last 2 versions\n[dev]\nlast 1 chrome version\n"), vec!["> 1%", "last 2 versions"]);
+    fn engines_ranges_follow_the_semver_grammar() {
+        let cases = [
+            (">20", Some((21, 0, 0))),
+            (">20.1", Some((20, 2, 0))),
+            (">20.1.2", Some((20, 1, 3))),
+            ("> 20", Some((21, 0, 0))),
+            (">20.x", Some((21, 0, 0))),
+            ("<  20", Some((0, 0, 0))),
+            (">=18 <  23", Some((18, 0, 0))),
+            ("<= 20", Some((0, 0, 0))),
+            (">=  18.17", Some((18, 17, 0))),
+            ("^ 20.11", Some((20, 11, 0))),
+            ("~20.11.1", Some((20, 11, 1))),
+            ("~>18.2", Some((18, 2, 0))),
+            ("= 22", Some((22, 0, 0))),
+            ("v22.1.0", Some((22, 1, 0))),
+            (">=v18", Some((18, 0, 0))),
+            ("20.x.x", Some((20, 0, 0))),
+            ("20.*", Some((20, 0, 0))),
+            ("x", Some((0, 0, 0))),
+            ("18.20.0 - 22", Some((18, 20, 0))),
+            ("14.x - 18.x", Some((14, 0, 0))),
+            (">=22.0.0-rc.1", Some((22, 0, 0))),
+            (">22.0.0-rc.1", Some((22, 0, 0))),
+            ("^20.0.0+build.5", Some((20, 0, 0))),
+            ("^18 || ^20 || >=22", Some((18, 0, 0))),
+            (">=20 || >18", Some((19, 0, 0))),
+            (" >=20   <27 ", Some((20, 0, 0))),
+            ("", None),
+            (">", None),
+            (">*", None),
+            ("node >= 20", None),
+            (">=20 <latest", None),
+            ("1.2.3.4", None),
+            ("20..1", None),
+            ("20 - ", None),
+            ("-1", None),
+            ("^20-", None),
+        ];
+        for (range, want) in cases {
+            assert_eq!(node_min(range), want, "{range:?}");
+        }
     }
 
     #[test]
@@ -777,12 +1005,101 @@ mod tests {
         assert_eq!(go_build_constraint("//go:build ignore\npackage main\n").as_deref(), Some("ignore"));
         assert_eq!(go_build_constraint("package a\n//go:build linux\n"), None, "after the package clause it is a comment");
         assert_eq!(go_build_constraint("//go:buildx linux\npackage a\n"), None);
+        assert_eq!(go_build_constraint("/*\n//go:build linux\n*/\npackage a\n"), None, "inside a block comment it is text");
     }
 
     #[test]
-    fn json_comments_and_trailing_commas() {
-        let v: serde_json::Value = serde_json::from_str(&strip_json_comments("{ \"a\": \"//x\", /* c */ \"b\": [1,2,], }")).unwrap();
-        assert_eq!(v["a"], "//x");
-        assert_eq!(v["b"][1], 2);
+    fn legacy_plus_build_lines() {
+        let c = |text: &str| go_build_constraint(text);
+        assert_eq!(c("// +build ignore\n\npackage main\n").as_deref(), Some("ignore"));
+        assert_eq!(c("\u{feff}// Copyright\n\n// +build linux,amd64 darwin,!cgo\n\npackage a\n").as_deref(), Some("linux && amd64 || darwin && !cgo"));
+        assert_eq!(c("// +build linux darwin\n// +build amd64\n\npackage a\n").as_deref(), Some("(linux || darwin) && amd64"), "lines AND together");
+        assert_eq!(c("//+build windows\r\n\r\npackage a\r\n").as_deref(), Some("windows"), "the space is optional");
+        assert_eq!(c("// +build\n\npackage a\n").as_deref(), Some("ignore"), "an empty line excludes the file");
+        assert_eq!(c("// +build !!linux,a-b\n\npackage a\n").as_deref(), Some("ignore && ignore"), "malformed tags never hold");
+        assert_eq!(c("// +build ignore\npackage main\n"), None, "without a blank line before the package clause it is a doc comment");
+        assert_eq!(c("/* c */\n\n// +build ignore\n\npackage main\n"), None, "only a run of // comments and blank lines counts");
+        assert_eq!(c("package main\n\n// +build ignore\n"), None);
+        assert_eq!(c("// +buildx ignore\n\npackage main\n"), None);
+        assert_eq!(c("//go:build linux\n// +build ignore\n\npackage a\n").as_deref(), Some("linux"), "//go:build wins");
+    }
+
+    /// A comma, then a comment, then the closing brace: the comma is still trailing.
+    #[test]
+    fn trailing_comma_before_a_comment() {
+        // global.json is read as the .NET host reads it: comments yes, a trailing comma never.
+        let g = global_json("{\n  \"sdk\": {\n    \"version\": \"10.0.100\" // pinned\n  }\n}");
+        assert_eq!(g.get("sdk.version").map(String::as_str), Some("10.0.100"));
+        assert_eq!(global_json("{\n  \"sdk\": {\n    \"version\": \"10.0.100\", // pinned\n  }\n}"), BTreeMap::new());
+    }
+
+    /// `MSBuild`: a comment is no definition, and the last unconditioned
+    /// definition wins; a conditioned one (or one in a conditioned group)
+    /// only fills a gap.
+    #[test]
+    fn msbuild_comments_and_last_definition() {
+        let p = msbuild_props(
+            "<Project><PropertyGroup>\n<!-- <TargetFramework>net48</TargetFramework> -->\n<TargetFramework>net10.0</TargetFramework>\n\
+             <LangVersion>12</LangVersion>\n<LangVersion>14</LangVersion>\n</PropertyGroup>\n\
+             <PropertyGroup Condition=\"'$(Configuration)' == 'Release'\"><LangVersion>preview</LangVersion><AnalysisLevel>9</AnalysisLevel></PropertyGroup>\n\
+             <Choose><When Condition=\"'$(X)' == '1'\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></When></Choose>\n\
+             <!-- <EnableNETAnalyzers>false</EnableNETAnalyzers> --></Project>",
+        );
+        assert_eq!(p.get("TargetFramework").map(String::as_str), Some("net10.0"), "{p:?}");
+        assert_eq!(p.get("LangVersion").map(String::as_str), Some("14"), "{p:?}");
+        assert_eq!(p.get("AnalysisLevel").map(String::as_str), Some("9"), "a conditioned value fills a gap: {p:?}");
+        assert!(!p.contains_key("EnableNETAnalyzers"), "{p:?}");
+        let only_comment = msbuild_props("<Project><PropertyGroup><!--<TargetFramework>net48</TargetFramework>--></PropertyGroup></Project>");
+        assert_eq!(only_comment, BTreeMap::new());
+    }
+
+    /// `MSBuild` builds one framework when `TargetFramework` is set, whatever
+    /// `TargetFrameworks` says (checked with `dotnet msbuild -getProperty`);
+    /// an empty value is no value.
+    #[test]
+    fn singular_target_framework_wins_when_set() {
+        let props = msbuild_props("<Project><PropertyGroup><TargetFrameworks>net48;net10.0</TargetFrameworks></PropertyGroup></Project>");
+        let project = msbuild_props("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        let merged = merge_props(&[props.clone(), project]);
+        assert_eq!(merged.get("TargetFramework").map(String::as_str), Some("net10.0"), "{merged:?}");
+        assert_eq!(lowest_tfm(&merged).map(|(n, _)| n), Some("net10.0".to_string()), "{merged:?}");
+        // An empty singular leaves the plural in charge; an empty plural is unset.
+        let cleared = msbuild_props("<Project><PropertyGroup><TargetFramework></TargetFramework></PropertyGroup></Project>");
+        let merged = merge_props(&[project_tf("net10.0"), props, cleared]);
+        assert_eq!(lowest_tfm(&merged).map(|(n, _)| n), Some("net48".to_string()), "{merged:?}");
+        let self_closed = msbuild_props("<Project><PropertyGroup><TargetFramework /></PropertyGroup></Project>");
+        let merged = merge_props(&[
+            project_tf("net10.0"),
+            msbuild_props("<Project><PropertyGroup><TargetFrameworks>net48;net10.0</TargetFrameworks></PropertyGroup></Project>"),
+            self_closed,
+        ]);
+        assert_eq!(lowest_tfm(&merged).map(|(n, _)| n), Some("net48".to_string()), "`<TargetFramework />` unsets it: {merged:?}");
+        let empty_plural = msbuild_props("<Project><PropertyGroup><TargetFrameworks></TargetFrameworks></PropertyGroup></Project>");
+        let merged = merge_props(&[project_tf("net9.0"), empty_plural]);
+        assert_eq!(lowest_tfm(&merged).map(|(n, _)| n), Some("net9.0".to_string()), "{merged:?}");
+    }
+
+    fn project_tf(tf: &str) -> BTreeMap<String, String> {
+        msbuild_props(&format!("<Project><PropertyGroup><TargetFramework>{tf}</TargetFramework></PropertyGroup></Project>"))
+    }
+
+    /// global.json `rollForward`, as the .NET host applies it; without one a
+    /// pinned version rolls forward to the latest patch of its feature band.
+    #[test]
+    fn global_json_roll_forward() {
+        let installed: Vec<String> = ["8.0.416", "10.0.404", "11.0.100"].iter().map(|s| (*s).to_string()).collect();
+        let ok = |v: &str, r: Option<&str>| sdk_pin_satisfied(v, r, &installed);
+        assert!(ok("10.0.400", None), "latestPatch by default");
+        assert!(ok("10.0.401", Some("latestPatch")));
+        assert!(!ok("10.0.405", None), "no newer patch in the 4xx band");
+        assert!(!ok("10.0.100", None), "another feature band");
+        assert!(!ok("10.0.100", Some("patch")));
+        assert!(ok("10.0.100", Some("feature")) && ok("10.0.100", Some("latestFeature")));
+        assert!(!ok("10.0.500", Some("latestFeature")));
+        assert!(ok("10.0.404", Some("disable")) && !ok("10.0.403", Some("disable")));
+        assert!(ok("9.0.100", Some("latestMajor")) && ok("9.0.100", Some("major")));
+        assert!(!ok("9.0.100", Some("minor")) && ok("8.0.100", Some("latestMinor")));
+        assert!(!ok("12.0.100", Some("latestMajor")));
+        assert!(!ok("10.0.400", Some("sideways")), "an unknown policy resolves nothing");
     }
 }

@@ -72,18 +72,168 @@ function matcher(root, paths) {
   return (filePath) => wanted.has(norm(filePath));
 }
 
-// A classic script (`sourceType: 'script'`, browser code in a package that
-// is not a module) cannot use these: they all ask for ES modules.
-export const MODULE_ONLY = ['prefer-module', 'prefer-top-level-await', 'prefer-import-meta-properties'];
+// The client `<script>` blocks of an .astro file, as ESLint processor blocks
+// (`<file>.astro/<n>_<name>`). astro-eslint-parser parses the frontmatter and
+// the template only. Astro processes (bundles as a TypeScript module,
+// `scriptN.ts`) only a `<script>` with no attribute other than `src`; any
+// other attribute (`is:inline`, `type="module"`, `defer`, `data-*`, a spread)
+// leaves it unprocessed, as written: plain JavaScript, a classic script
+// unless `type="module"` (`inlineN.js`, `inlineN.mjs`). See
+// https://docs.astro.build/en/guides/client-side-scripts/#script-processing
+// `define:vars` wraps the script in a function, so it is always a classic
+// script. Everything outside a block is blanked to spaces with the line
+// breaks kept (all ESLint counts: CR, LF, U+2028, U+2029) and a BOM kept
+// (ESLint drops it from each block as from the file), so lines, columns and
+// fix ranges are the file's own.
+const blank = (text) => text.replaceAll(/[^\r\n\u2028\u2029\uFEFF]/g, ' ');
+const SCRIPT_TYPES = new Set(['', 'module', 'text/javascript', 'application/javascript']);
+export const ASTRO_BLOCK = /\.astro[\\/]\d+_(?:script\d+\.ts|inline\d+\.m?js)$/i;
 
-function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType }) {
+/** The name of a JSX element or attribute name node (`is:inline` either way), or null for `<a.b>`. */
+function jsxName(node) {
+  if (node.type === 'JSXIdentifier') return node.name;
+  if (node.type === 'JSXNamespacedName') return `${node.namespace.name}:${node.name.name}`;
+  return null;
+}
+
+/**
+ * The client script blocks of an .astro file, each `{ text, filename, from,
+ * to }` (`from`/`to`: the offsets of its code in `text`), `unparsed`: `{
+ * offset, reason }` of each `<script>` element whose code could not be told
+ * apart, and `broken`: `{ offset, message }` when the template itself was
+ * not read to its end (its scripts were not linted, so either way the file
+ * is unscanned). `astro` is the astro-eslint-parser module: the Astro
+ * compiler's own template parser, so a `<script` or `<!--` inside a string,
+ * an expression or a comment is what Astro makes of it. Offsets are UTF-16
+ * code-unit indices into `withBom`. A leading BOM is set aside before the
+ * parse, so ESLint's processor (the file as read, BOM kept) and the driver
+ * (BOM dropped) scan the same text; each block keeps it, and ESLint drops
+ * it from a block as from the file.
+ */
+export function astroScan(withBom, astro) {
+  const bom = withBom.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const text = withBom.slice(bom);
+  const shifted = (list) => list.map((u) => ({ ...u, offset: u.offset + bom }));
+  const found = [];
+  const unparsed = [];
+  let template;
+  try {
+    template = astro.parseTemplate(text);
+  } catch (error) {
+    const offset = Number.isInteger(error?.index) ? error.index : 0;
+    return { blocks: [], unparsed, broken: shifted([{ offset, message: String(error?.message ?? error) }])[0] };
+  }
+  const { ast } = template.result;
+  // The compiler drops an unterminated `<!--` at the end of the file (HTML:
+  // a comment up to the end, so no code; astro-eslint-parser 3.2.0 then fails
+  // on the file, which leaves it unscanned); any other text past the last
+  // node it returns was not read (a stray `</div>` ends its reading silently).
+  const end = Math.max(ast.frontmatter?.end ?? 0, ...ast.body.map((n) => n.end));
+  const rest = text.slice(end);
+  // Only a comment that never closes is accepted: text after a closed one was dropped.
+  const openComment = rest.trimStart().startsWith('<!--') && !rest.includes('-->');
+  if (rest.trim() !== '' && !openComment) {
+    const offset = end + rest.length - rest.trimStart().length;
+    return { blocks: [], unparsed, broken: shifted([{ offset, message: 'the parser stopped reading here' }])[0] };
+  }
+  template.walk(ast, (node, _parents, walk) => {
+    if (node.type === 'AstroFrontmatter' || node.type === 'AstroScript') {
+      walk.skipChildren();
+      return;
+    }
+    if (node.type !== 'JSXElement') return;
+    const open = node.openingElement;
+    const name = jsxName(open.name);
+    // `is:raw` children are text to the compiler, but Astro writes them out
+    // as they are: a `<script>` there reaches the browser unlinted. (A
+    // `<script is:raw>` is a script with an attribute, read below.)
+    const isRaw = open.attributes.some((a) => a.type === 'JSXAttribute' && jsxName(a.name)?.toLowerCase() === 'is:raw');
+    if (isRaw && name?.toLowerCase() !== 'script') {
+      const raw = text.slice(open.end, node.closingElement?.start ?? node.end);
+      const script = /<script[\s/>]/i.exec(raw);
+      if (script) unparsed.push({ offset: open.end + script.index, reason: 'it is inside an is:raw element: Astro writes it out as it is, but reads it as text, not as a script' });
+      walk.skipChildren();
+      return;
+    }
+    // A capitalised `<Script>` is a component, not an HTML script.
+    if (name?.toLowerCase() !== 'script' || name[0] !== 's') return;
+    if (name !== 'script') {
+      unparsed.push({ offset: open.start, reason: 'its tag name is not lower-case, so the Astro compiler does not read its code as a script' });
+      return;
+    }
+    if (open.selfClosing) return;
+    const close = node.closingElement;
+    const from = open.end;
+    const to = close?.start;
+    if (!close || text[from - 1] !== '>' || !text.startsWith('</', to) || to < from) {
+      unparsed.push({ offset: open.start, reason: 'its end was not found' });
+      return;
+    }
+    const attrs = open.attributes.map((a) =>
+      a.type === 'JSXAttribute' ? { name: jsxName(a.name)?.toLowerCase() ?? '{', value: a.value } : { name: '{', value: a },
+    );
+    const attr = (wanted) => attrs.find((a) => a.name === wanted);
+    if (attr('src')) return;
+    const typeAttr = attr('type');
+    let type = '';
+    if (typeAttr?.value) {
+      if (typeAttr.value.type !== 'Literal' || typeof typeAttr.value.value !== 'string') {
+        unparsed.push({ offset: open.start, reason: 'its type is an expression, so whether it is JavaScript is not known' });
+        return;
+      }
+      type = typeAttr.value.value.trim().toLowerCase();
+    }
+    if (!SCRIPT_TYPES.has(type)) return;
+    const vars = Boolean(attr('define:vars'));
+    let kind = 'script';
+    if (attrs.length > 0) kind = type === 'module' && !vars ? 'module' : 'classic';
+    found.push({ from, to, kind });
+  });
+  const blocks = found
+    .toSorted((a, b) => a.from - b.from)
+    .map(({ from, to, kind }, i) => {
+      const n = i + 1;
+      const filename = { script: `script${n}.ts`, module: `inline${n}.mjs`, classic: `inline${n}.js` }[kind];
+      const code = withBom.slice(0, bom) + blank(text.slice(0, from)) + text.slice(from, to) + blank(text.slice(to));
+      return { text: code, filename, from: from + bom, to: to + bom };
+    });
+  return { blocks, unparsed: shifted(unparsed), broken: null };
+}
+
+/** The ESLint processor that adds the client script blocks of {@link astroScan}; a file it cannot read is reported by the driver. */
+const astroProcessor = (astro) => ({
+  meta: { name: 'modern-tara-astro-scripts' },
+  preprocess: (text) => [text, ...astroScan(text, astro).blocks],
+  postprocess: (messages) => messages.flat(),
+  supportsAutofix: true,
+});
+
+// A classic script (`sourceType: 'script'`, browser code in a package that
+// is not a module) cannot use these: they all ask for ES modules. A classic
+// script keeps `prefer-module` all the same: the driver keeps only its
+// `require`/`module`/`exports`/`__dirname`/`__filename` findings there (a
+// file that uses them is CommonJS, not a classic script) and warns.
+export const MODULE_ONLY = ['prefer-module', 'prefer-top-level-await', 'prefer-import-meta-properties'];
+// The CommonJS names a classic script is linted with, so prefer-module sees them.
+const COMMONJS_GLOBALS = { require: 'readonly', module: 'writable', exports: 'writable', __dirname: 'readonly', __filename: 'readonly' };
+
+/** `kind`: js, ts, vue, svelte or astro. `cjs`: TypeScript emits the file as CommonJS (`.cts`, `module: commonjs`, node16+ without `"type": "module"`). */
+export function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType, kind = ts ? 'ts' : 'js', cjs = false }) {
   const rules = {};
   for (const r of esxRules) rules[r] = 'warn';
   for (const r of UNICORN) rules[`unicorn/${r}`] = 'warn';
   for (const r of CORE) rules[r] = 'warn';
   if (!ts && sourceType === 'script') {
+    for (const r of MODULE_ONLY) if (r !== 'prefer-module') rules[`unicorn/${r}`] = 'off';
+  }
+  // tsc rejects top-level await and import.meta in CommonJS output (TS1309,
+  // TS1343, TS1470), and the module rules ask for a different module kind.
+  if (cjs) {
     for (const r of MODULE_ONLY) rules[`unicorn/${r}`] = 'off';
   }
+  // A component script is not a module top level: await there makes a Vue
+  // component async (it then needs <Suspense>) and is experimental in Svelte.
+  if (kind === 'vue' || kind === 'svelte') rules['unicorn/prefer-top-level-await'] = 'off';
   if (ts) {
     for (const r of TS_UNTYPED) rules[`@typescript-eslint/${r}`] = 'warn';
     if (typeAware) {
@@ -96,13 +246,35 @@ function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType }) {
   return rules;
 }
 
-/** @param files {{path: string, sourceType: string, typeAware: boolean, ts: boolean}[]} */
-export function buildConfig(root, files) {
+// The parser of each component kind; `<script lang="ts">` (and the Astro
+// frontmatter and client scripts) go to typescript-eslint's parser, plain
+// scripts to espree. Line and column numbers are the component file's own.
+const COMPONENT = {
+  vue: { module: 'vue-eslint-parser', parserOptions: { parser: { ts: tseslint.parser, tsx: tseslint.parser }, ecmaFeatures: { jsx: true } } },
+  svelte: { module: 'svelte-eslint-parser', parserOptions: { parser: { ts: tseslint.parser, typescript: tseslint.parser } } },
+  astro: { module: 'astro-eslint-parser', parserOptions: { parser: tseslint.parser } },
+};
+
+/** The parsers of the component kinds among `files`, loaded only when such a file is there. */
+export async function componentParsers(files) {
+  const parsers = {};
+  for (const kind of new Set(files.map((f) => f.kind))) {
+    if (COMPONENT[kind]) parsers[kind] = await import(COMPONENT[kind].module);
+  }
+  return parsers;
+}
+
+/**
+ * @param files {{path: string, kind?: string, sourceType: string, typeAware: boolean, ts: boolean, cjs?: boolean}[]}
+ * @param parsers what {@link componentParsers} loaded for them
+ */
+export function buildConfig(root, files, parsers = {}) {
   const groups = new Map();
   for (const f of files) {
-    const key = `${f.ts}|${f.sourceType}|${f.typeAware}|${(f.esx ?? []).join(',')}`;
+    const kind = f.kind ?? (f.ts ? 'ts' : 'js');
+    const key = `${kind}|${f.ts}|${f.sourceType}|${f.typeAware}|${Boolean(f.cjs)}|${(f.esx ?? []).join(',')}`;
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
+    groups.get(key).push({ ...f, kind });
   }
   const config = [
     {
@@ -111,24 +283,49 @@ export function buildConfig(root, files) {
     },
   ];
   for (const group of groups.values()) {
-    const { ts, sourceType, typeAware, esx: esxList } = group[0];
-    const languageOptions = ts
-      ? {
-          parser: tseslint.parser,
-          sourceType: 'module',
-          parserOptions: typeAware ? { projectService: true, tsconfigRootDir: root } : {},
-        }
-      : {
-          ecmaVersion: 'latest',
-          sourceType,
-          parserOptions: { ecmaFeatures: { jsx: true } },
-        };
+    const { ts, sourceType, typeAware, esx: esxList, kind, cjs } = group[0];
+    const component = COMPONENT[kind];
+    let languageOptions;
+    if (component) {
+      if (!parsers[kind]) throw new Error(`${component.module} was not loaded for the ${kind} files`);
+      languageOptions = { ecmaVersion: 'latest', sourceType: 'module', parser: parsers[kind], parserOptions: component.parserOptions };
+    } else if (ts) {
+      languageOptions = {
+        parser: tseslint.parser,
+        sourceType: 'module',
+        parserOptions: typeAware ? { projectService: true, tsconfigRootDir: root } : {},
+      };
+    } else {
+      languageOptions = {
+        ecmaVersion: 'latest',
+        sourceType,
+        parserOptions: { ecmaFeatures: { jsx: true } },
+        ...(sourceType === 'script' ? { globals: COMMONJS_GLOBALS } : {}),
+      };
+    }
+    const rules = rulesFor({ ts, typeAware, esx: esxList, sourceType, kind, cjs });
+    const files = matcher(root, group.map((f) => f.path));
     config.push({
-      files: [matcher(root, group.map((f) => f.path))],
+      files: [files],
+      ...(kind === 'astro' ? { processor: astroProcessor(parsers.astro) } : {}),
       languageOptions,
       plugins: ts ? { unicorn, '@typescript-eslint': tseslint.plugin } : { unicorn, 'es-x': esx },
-      rules: rulesFor({ ts, typeAware, esx: esxList, sourceType }),
+      rules,
     });
+    if (kind === 'astro') {
+      // The client scripts of these files, with the same rules: bundled ones
+      // with TypeScript's parser; inline ones as the plain JavaScript they
+      // stay, and a classic inline script without the module-only rules.
+      const block = (name) => (p) => ASTRO_BLOCK.test(p) && name.test(p) && files(p.replace(/[\\/]\d+_[^\\/]+$/, ''));
+      const classicRules = { ...rules };
+      for (const r of MODULE_ONLY) classicRules[`unicorn/${r}`] = 'off';
+      const plugins = { unicorn, 'es-x': esx };
+      config.push(
+        { files: [block(/_script\d+\.ts$/i)], languageOptions: { parser: tseslint.parser, sourceType: 'module' }, plugins, rules },
+        { files: [block(/_inline\d+\.mjs$/i)], languageOptions: { ecmaVersion: 'latest', sourceType: 'module' }, plugins, rules },
+        { files: [block(/_inline\d+\.js$/i)], languageOptions: { ecmaVersion: 'latest', sourceType: 'script' }, plugins, rules: classicRules },
+      );
+    }
   }
   return config;
 }

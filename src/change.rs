@@ -5,7 +5,7 @@ use crate::git::Git;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Never copied or listed: dependencies, VCS data, caches. Build output
 /// (`target/`, `bin/`, `obj/`) is skipped only next to its manifest and when
@@ -15,6 +15,10 @@ pub const SKIP_DIRS: [&str; 12] =
 
 /// Larger files are neither copied nor scanned.
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The index side of a blob spec: `:0:<path>`. A bare `:` would read a
+/// path such as `0:a.py` as stage 0 of `a.py`.
+const INDEX: &str = ":0:";
 
 pub enum Source {
     /// `git show <rev>:<path>`, through one cat-file batch.
@@ -55,12 +59,26 @@ pub struct Change {
     pub files: BTreeMap<String, Lines>,
     /// The `change` object of the JSON report.
     pub describe: serde_json::Value,
+    /// Changed files the temp copy cannot hold (see [`Change::unholdable`]),
+    /// with the reason; set before the stacks run. [`Change::materialize`]
+    /// never writes them, and the caller reports them unscanned.
+    pub unholdable: BTreeMap<String, String>,
+    /// Changed files a [`Change::materialize`] could not write, with the error.
+    copy_failures: Mutex<BTreeMap<String, String>>,
     listing: OnceLock<Result<Vec<String>, String>>,
 }
 
 impl Change {
     pub fn new(root: PathBuf, source: Source, files: BTreeMap<String, Lines>, describe: serde_json::Value) -> Change {
-        Change { root, source, files, describe, listing: OnceLock::new() }
+        Change { root, source, files, describe, unholdable: BTreeMap::new(), copy_failures: Mutex::default(), listing: OnceLock::new() }
+    }
+
+    /// A change whose listing is `listing` (tests: a source no OS can hold on disk).
+    #[cfg(test)]
+    pub fn with_listing(root: PathBuf, source: Source, files: BTreeMap<String, Lines>, listing: Vec<String>) -> Change {
+        let change = Change::new(root, source, files, serde_json::json!({}));
+        let _ = change.listing.set(Ok(listing));
+        change
     }
 
     /// Every file the source holds (repo-relative, `/`), skip dirs left out.
@@ -89,7 +107,7 @@ impl Change {
     pub fn read(&self, paths: &[String]) -> Result<HashMap<String, Vec<u8>>, String> {
         let mut found = match &self.source {
             Source::Rev(g, rev) => g.read_blobs(&format!("{rev}:"), paths, MAX_FILE_BYTES)?,
-            Source::Index(g) => g.read_blobs(":", paths, MAX_FILE_BYTES)?,
+            Source::Index(g) => g.read_blobs(INDEX, paths, MAX_FILE_BYTES)?,
             Source::WorkTree(_) | Source::Dir => paths
                 .iter()
                 .filter_map(|p| {
@@ -111,7 +129,7 @@ impl Change {
         let refs: Vec<&String> = paths.iter().collect();
         let ok: Vec<&String> = match &self.source {
             Source::Rev(g, rev) => g.blobs_within(&format!("{rev}:"), &refs, MAX_FILE_BYTES)?,
-            Source::Index(g) => g.blobs_within(":", &refs, MAX_FILE_BYTES)?,
+            Source::Index(g) => g.blobs_within(INDEX, &refs, MAX_FILE_BYTES)?,
             Source::WorkTree(_) | Source::Dir => refs
                 .iter()
                 .copied()
@@ -136,20 +154,80 @@ impl Change {
     }
 
     /// Writes `paths` under `dest` keeping their relative layout. Returns how
-    /// many were written.
+    /// many were written. [`Change::unholdable`] files and names this OS
+    /// cannot create are never written; a changed file that fails to write
+    /// is kept in [`Change::copy_failures`] (the caller reports it unscanned),
+    /// any other file the copy cannot take is left out. `Err` only when the
+    /// contents cannot be read.
     pub fn materialize(&self, dest: &Path, paths: &[String]) -> Result<usize, String> {
-        let contents = self.read(paths)?;
+        let wanted: Vec<String> = paths.iter().filter(|p| !self.unholdable.contains_key(*p) && invalid_name(p).is_none()).cloned().collect();
+        let contents = self.read(&wanted)?;
         let mut written = 0;
         for (path, bytes) in &contents {
             let Some(target) = safe_join(dest, path) else { continue };
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            let wrote = match target.parent() {
+                Some(parent) => fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display())),
+                None => Ok(()),
             }
-            if fs::write(&target, bytes).is_ok() {
-                written += 1;
+            .and_then(|()| fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display())));
+            match wrote {
+                Ok(()) => written += 1,
+                Err(e) if self.files.contains_key(path) => {
+                    self.copy_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(path.clone()).or_insert(e);
+                }
+                Err(_) => {}
             }
         }
         Ok(written)
+    }
+
+    /// Changed files some [`Change::materialize`] could not write, with the error.
+    pub fn copy_failures(&self) -> BTreeMap<String, String> {
+        self.copy_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The changed files the temp copy cannot hold, with the reason: a name
+    /// this OS cannot create (`a:b.py` on Windows), or, when the copy's file
+    /// system ignores letter case (`folds_case`), a path that only case tells
+    /// apart from another file or folder of the source (`Mod.py` and
+    /// `mod.py`): both would land in one file.
+    pub fn unholdable(&self, folds_case: bool) -> Result<BTreeMap<String, String>, String> {
+        let mut out = BTreeMap::new();
+        for f in self.files.keys() {
+            if let Some(why) = invalid_name(f) {
+                out.insert(f.clone(), format!("{why}: not copied"));
+            }
+        }
+        if !folds_case {
+            return Ok(out);
+        }
+        let listing = self.listing()?;
+        let mut paths: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut dirs: HashMap<String, &str> = HashMap::new();
+        for p in listing.iter().chain(self.files.keys()) {
+            let same = paths.entry(fold_case(p)).or_default();
+            if !same.contains(&p.as_str()) {
+                same.push(p);
+            }
+            let mut dir = parent(p);
+            while !dir.is_empty() {
+                dirs.entry(fold_case(dir)).or_insert(dir);
+                dir = parent(dir);
+            }
+        }
+        for f in self.files.keys() {
+            if out.contains_key(f) {
+                continue;
+            }
+            let folded = fold_case(f);
+            let other = paths.get(&folded).and_then(|same| same.iter().find(|p| **p != f.as_str()).copied()).or_else(|| dirs.get(&folded).copied());
+            let ancestor =
+                || ancestors(parent(f)).into_iter().filter(|d| !d.is_empty()).find_map(|d| paths.get(&fold_case(&d)).and_then(|s| s.first().copied()));
+            if let Some(other) = other.or_else(ancestor) {
+                out.insert(f.clone(), format!("same path as {other} but for letter case, which this file system does not tell apart: not copied"));
+            }
+        }
+        Ok(out)
     }
 
     /// Changed files of one stack, by extension (lowercase, no dot).
@@ -161,6 +239,80 @@ impl Change {
     pub fn under(&self, dir: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
         self.listing().map_or_default(|l| l.iter().filter(|p| p.starts_with(&prefix) && keep(p)).cloned().collect())
+    }
+}
+
+/// What a tool counts as a line break besides `\n`; every tool counts `\n`,
+/// and `\r\n` as one break. git counts `\n` alone. Which tool counts what:
+/// [`crate::stacks::line_breaks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineBreaks {
+    /// `\n` only.
+    Lf,
+    /// Also a lone `\r`.
+    Cr,
+    /// Also a lone `\r` and form feed.
+    CrFf,
+    /// Also a lone `\r`, U+2028 and U+2029.
+    CrLsPs,
+    /// Also a lone `\r`, U+0085, U+2028 and U+2029.
+    CrNelLsPs,
+}
+
+impl LineBreaks {
+    /// Whether `c` (not part of a `\r\n`) ends a line here, `\n` aside.
+    fn extra(self, c: char) -> bool {
+        match c {
+            '\r' => self != LineBreaks::Lf,
+            '\u{c}' => self == LineBreaks::CrFf,
+            '\u{2028}' | '\u{2029}' => matches!(self, LineBreaks::CrLsPs | LineBreaks::CrNelLsPs),
+            '\u{85}' => self == LineBreaks::CrNelLsPs,
+            _ => false,
+        }
+    }
+}
+
+/// The git line (`\n`-counted, 1-based) each line a tool with `breaks`
+/// counts in `text` starts on: `starts[tool_line - 1]`. `None` when the text
+/// holds no break besides git's, so every tool line already is a git line.
+pub fn git_line_starts(text: &str, breaks: LineBreaks) -> Option<Vec<u32>> {
+    let mut chars = text.chars().peekable();
+    let mut extra = false;
+    let mut git = 1u32;
+    let mut starts = vec![1u32];
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            git = git.saturating_add(1);
+            starts.push(git);
+        } else if c == '\r' && chars.peek() == Some(&'\n') {
+            // One break for every tool, counted at its `\n`.
+        } else if breaks.extra(c) {
+            extra = true;
+            starts.push(git);
+        }
+    }
+    extra.then_some(starts)
+}
+
+/// `tool_line` (1-based) as a git line, from [`git_line_starts`]; a line
+/// past the end keeps its distance from the last one, 0 (unknown) stays 0.
+pub fn to_git_line(starts: &[u32], tool_line: u32) -> u32 {
+    let Some(index) = tool_line.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else { return 0 };
+    if let Some(&git) = starts.get(index) {
+        return git;
+    }
+    let beyond = u32::try_from(index + 1 - starts.len()).unwrap_or(u32::MAX);
+    starts.last().copied().unwrap_or(1).saturating_add(beyond)
+}
+
+/// The text a tool reads from `bytes`: UTF-16 by its BOM, else UTF-8 (invalid
+/// bytes replaced, which never adds or removes a line break).
+pub fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|&pair| word(pair)).collect::<Vec<u16>>());
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -199,13 +351,61 @@ pub fn in_skip_dir(path: &str) -> bool {
     parts.iter().any(|seg| SKIP_DIRS.iter().any(|s| seg.eq_ignore_ascii_case(s)))
 }
 
-/// `root/rel` when `rel` is a plain relative path (no `..`, no drive, no root).
+/// `root/rel` when `rel` is a plain relative path (no `..`, no drive, no
+/// root). On Windows a `:` (drive, alternate stream) or a `\` (a separator
+/// there, a name character in git) is refused too; elsewhere both are name
+/// characters.
 pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     let candidate = Path::new(rel);
-    if rel.is_empty() || rel.contains(':') {
+    if rel.is_empty() || (cfg!(windows) && rel.contains([':', '\\'])) {
         return None;
     }
     candidate.components().all(|c| matches!(c, Component::Normal(_))).then(|| root.join(candidate))
+}
+
+/// Why `rel` (a git path, `/`-separated) cannot be created as a file on this
+/// OS, or `None`. Windows refuses `< > : " \ | ? *` and control characters,
+/// names ending in a dot or a space (it drops them, so the file would get
+/// another name) and device names (`CON`, `NUL`, `COM1`, `LPT¹`, also with
+/// an extension).
+pub fn invalid_name(rel: &str) -> Option<String> {
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Some("not a plain relative path".into());
+        }
+        if !cfg!(windows) {
+            continue;
+        }
+        if let Some(c) = seg.chars().find(|c| matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*') || c.is_ascii_control()) {
+            return Some(format!("name not allowed on Windows (`{}`)", c.escape_default()));
+        }
+        if seg.ends_with(['.', ' ']) {
+            return Some("name not allowed on Windows (ends with a dot or a space)".into());
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ').to_ascii_uppercase();
+        let numbered = stem.chars().count() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().last().is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
+        if numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+            return Some(format!("name not allowed on Windows (device name {stem})"));
+        }
+    }
+    None
+}
+
+/// `path` as a file system that ignores letter case compares it: every
+/// character's simple uppercase (when that is one character), so `ı`, `i`
+/// and `I` are one letter there and `ß` stays itself.
+pub fn fold_case(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 /// `path` below `dir`, compared component by component (case-insensitive),
@@ -277,25 +477,53 @@ fn walk(root: &Path) -> Vec<String> {
 /// Most plain patterns one brace pattern may expand to.
 pub const MAX_BRACE_EXPANSIONS: usize = 256;
 
-/// Glob match on `/` paths, ASCII case-insensitive: `**` spans segments,
-/// `*`, `?` and `[...]` classes stay inside one; `{a,b}` is expanded first.
-/// A pattern over the expansion cap matches nothing.
+/// Whether globs ignore letter case: on Windows (ASCII only), as its paths
+/// do; elsewhere a path's case is part of its name.
+pub const GLOB_IGNORES_CASE: bool = cfg!(windows);
+
+/// Glob match on `/` paths: `**` as a whole segment spans segments, `*`,
+/// `?` and `[...]` classes stay inside one (so `**.py` is `*.py`, as in
+/// `.gitignore`); `{a,b}` is expanded first. ASCII case-insensitive on
+/// Windows only ([`GLOB_IGNORES_CASE`]). A pattern over the expansion cap,
+/// or one ending in `/`, matches nothing.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     Glob::new(pattern).is_ok_and(|g| g.matches(path))
 }
 
 /// A glob compiled once: braces expanded, every alternative split into
-/// segments of chars. Matching never re-parses the pattern.
+/// segments of tokens. Matching never re-parses the pattern and takes at
+/// most (pattern length × path length) steps: no backtracking blow-up.
 #[derive(Debug, Clone)]
 pub struct Glob {
-    alternatives: Vec<Vec<Vec<char>>>,
+    alternatives: Vec<Vec<Segment>>,
+}
+
+#[derive(Debug, Clone)]
+enum Segment {
+    /// `**`: any number of whole segments.
+    Any,
+    Part(Vec<Token>),
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Star,
+    One,
+    Class(Class),
+    Char(char),
 }
 
 impl Glob {
-    /// Errors when braces expand to more than [`MAX_BRACE_EXPANSIONS`] patterns.
+    /// Errors when braces expand to more than [`MAX_BRACE_EXPANSIONS`]
+    /// patterns, or when an alternative ends in `/` (it would match no file).
     pub fn new(pattern: &str) -> Result<Glob, String> {
-        let alternatives =
-            expand_braces(pattern)?.iter().map(|plain| plain.split('/').filter(|seg| !seg.is_empty()).map(|seg| seg.chars().collect()).collect()).collect();
+        let mut alternatives = Vec::new();
+        for plain in expand_braces(pattern)? {
+            if plain.ends_with('/') {
+                return Err(format!("`{plain}` ends with `/` and matches no file: write `{plain}**` for every file below it"));
+            }
+            alternatives.push(plain.split('/').filter(|seg| !seg.is_empty()).map(compile_segment).collect());
+        }
         Ok(Glob { alternatives })
     }
 
@@ -303,6 +531,29 @@ impl Glob {
         let segments: Vec<Vec<char>> = path.split('/').map(|seg| seg.chars().collect()).collect();
         self.alternatives.iter().any(|p| match_segments(p, &segments))
     }
+}
+
+fn compile_segment(seg: &str) -> Segment {
+    if seg == "**" {
+        return Segment::Any;
+    }
+    let chars: Vec<char> = seg.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => tokens.push(Token::Star),
+            '?' => tokens.push(Token::One),
+            // No closing `]` in the segment: the `[` is a plain character.
+            '[' if let Some((class, used)) = parse_class(&chars[i + 1..]) => {
+                tokens.push(Token::Class(class));
+                i += used;
+            }
+            c => tokens.push(Token::Char(c)),
+        }
+        i += 1;
+    }
+    Segment::Part(tokens)
 }
 
 /// `{a,b}` alternation turned into plain patterns, nested braces and empty
@@ -354,27 +605,70 @@ fn brace_group(chars: &[char], open: usize) -> Option<(usize, Vec<usize>)> {
     None
 }
 
-fn match_segments(p: &[Vec<char>], s: &[Vec<char>]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some((head, rest)) if head == &['*', '*'] => (0..=s.len()).any(|i| match_segments(rest, &s[i..])),
-        Some((head, rest)) => s.first().is_some_and(|first| match_one(head, first)) && match_segments(rest, &s[1..]),
+/// Path segments against pattern segments: greedy, remembering only the
+/// last `**` (where to resume and which path segment it has taken up to).
+/// Every other segment takes exactly one path segment, so that one point is
+/// all a retry needs.
+fn match_segments(p: &[Segment], s: &[Vec<char>]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    let mut resume: Option<(usize, usize)> = None;
+    while si < s.len() {
+        match p.get(pi) {
+            Some(Segment::Any) => {
+                pi += 1;
+                resume = Some((pi, si));
+            }
+            Some(Segment::Part(tokens)) if match_part(tokens, &s[si]) => {
+                pi += 1;
+                si += 1;
+            }
+            _ => {
+                let Some((after, taken)) = resume else { return false };
+                pi = after;
+                si = taken + 1;
+                resume = Some((after, si));
+            }
+        }
     }
+    p[pi..].iter().all(|seg| matches!(seg, Segment::Any))
 }
 
-/// One path segment against one pattern segment.
-fn match_one(p: &[char], s: &[char]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some(('*', rest)) => (0..=s.len()).any(|i| match_one(rest, &s[i..])),
-        Some(('?', rest)) => !s.is_empty() && match_one(rest, &s[1..]),
-        // No closing `]` in the segment: the `[` is a plain character (last arm).
-        Some(('[', rest)) if let Some((class, after)) = parse_class(rest) => !s.is_empty() && class.matches(s[0]) && match_one(after, &s[1..]),
-        Some((c, rest)) => !s.is_empty() && c.eq_ignore_ascii_case(&s[0]) && match_one(rest, &s[1..]),
+/// One path segment against one pattern segment, the same way: only the last
+/// `*` is remembered.
+fn match_part(p: &[Token], s: &[char]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    let mut resume: Option<(usize, usize)> = None;
+    while si < s.len() {
+        match p.get(pi) {
+            Some(Token::Star) => {
+                pi += 1;
+                resume = Some((pi, si));
+            }
+            Some(token) if token_matches(token, s[si]) => {
+                pi += 1;
+                si += 1;
+            }
+            _ => {
+                let Some((after, taken)) = resume else { return false };
+                pi = after;
+                si = taken + 1;
+                resume = Some((after, si));
+            }
+        }
+    }
+    p[pi..].iter().all(|t| matches!(t, Token::Star))
+}
+
+fn token_matches(token: &Token, c: char) -> bool {
+    match token {
+        Token::Star | Token::One => true,
+        Token::Class(class) => class.matches(c),
+        Token::Char(want) => *want == c || (GLOB_IGNORES_CASE && want.eq_ignore_ascii_case(&c)),
     }
 }
 
 /// A parsed `[...]`: inclusive character ranges, maybe negated.
+#[derive(Debug, Clone)]
 struct Class {
     negated: bool,
     ranges: Vec<(char, char)>,
@@ -382,14 +676,16 @@ struct Class {
 
 impl Class {
     fn matches(&self, c: char) -> bool {
-        let hit = [c.to_ascii_lowercase(), c.to_ascii_uppercase()].iter().any(|x| self.ranges.iter().any(|&(a, b)| (a..=b).contains(x)));
+        let inside = |x: char| self.ranges.iter().any(|&(a, b)| (a..=b).contains(&x));
+        let hit = inside(c) || (GLOB_IGNORES_CASE && (inside(c.to_ascii_lowercase()) || inside(c.to_ascii_uppercase())));
         hit != self.negated
     }
 }
 
-/// The class whose `[` was just consumed (`rest` starts after it), and what
-/// follows its `]`. `None` when there is no closing `]` in the segment.
-fn parse_class(rest: &[char]) -> Option<(Class, &[char])> {
+/// The class whose `[` was just consumed (`rest` starts after it), and how
+/// many characters of `rest` it used, its `]` included. `None` when there is
+/// no closing `]` in the segment.
+fn parse_class(rest: &[char]) -> Option<(Class, usize)> {
     let negated = matches!(rest.first(), Some('!' | '^'));
     let start = usize::from(negated);
     // A `]` first is a member, not the end.
@@ -407,7 +703,7 @@ fn parse_class(rest: &[char]) -> Option<(Class, &[char])> {
             i += 1;
         }
     }
-    Some((Class { negated, ranges }, &rest[close + 1..]))
+    Some((Class { negated, ranges }, close + 1))
 }
 
 pub fn is_glob(pattern: &str) -> bool {
@@ -460,19 +756,63 @@ mod tests {
         assert!(!glob_match("demo-tool/src/*.rs", "demo-tool/src/sub/x.rs"));
         assert!(glob_match("**/*.rs", "a/b/c.rs"));
         assert!(glob_match("**/*.rs", "c.rs"));
-        assert!(glob_match("SRC/?.CS", "src/a.cs"));
+        assert!(glob_match("src/?.cs", "src/a.cs"));
+    }
+
+    /// Letter case counts off Windows (`SRC/**` used to waive `src/` on
+    /// Linux); on Windows, whose paths ignore it, ASCII case is ignored.
+    #[test]
+    fn glob_case_follows_the_os() {
+        for (pattern, path) in [("SRC/?.CS", "src/a.cs"), ("SRC/**", "src/x/y.rs"), ("*.PY", "a.py"), ("[A-L].rs", "b.rs"), ("[a-l].rs", "B.rs")] {
+            assert_eq!(glob_match(pattern, path), cfg!(windows), "{pattern} against {path}");
+        }
+        assert!(glob_match("src/**", "src/x/y.rs") && glob_match("[a-l].rs", "b.rs"));
+        assert_eq!(!glob_match("[!a].rs", "A.rs"), cfg!(windows), "a negated class follows the same rule");
+    }
+
+    /// `src/` used to match nothing, silently: it is refused with the fix.
+    #[test]
+    fn glob_ending_in_a_slash_is_refused_with_a_hint() {
+        let err = Glob::new("src/").unwrap_err();
+        assert_eq!(err, "`src/` ends with `/` and matches no file: write `src/**` for every file below it");
+        assert!(Glob::new("{lib,src/}").unwrap_err().contains("`src/`"), "every alternative is checked");
+        assert!(!glob_match("src/", "src/a.py"));
+        assert!(Glob::new("src/**").is_ok() && Glob::new("/src/*.py").is_ok());
+    }
+
+    /// `**` spans segments only as a whole segment; `**.py` is `*.py`, as in `.gitignore`.
+    #[test]
+    fn double_star_inside_a_segment_is_a_plain_star() {
+        assert!(glob_match("**.py", "a.py"));
+        assert!(!glob_match("**.py", "src/a.py"));
+        assert!(glob_match("**/*.py", "src/a.py") && glob_match("src/**/x/**", "src/a/x/b/c"));
+        assert!(glob_match("a/**", "a/b") && glob_match("a/**", "a"), "a trailing ** also takes no segment");
+        assert!(!glob_match("a/**/b", "a/c") && glob_match("a/**/b", "a/b") && glob_match("a/**/b", "a/x/y/b"));
+    }
+
+    /// Many stars against a name that almost matches used to take time
+    /// exponential in the number of stars (1.4 s to 68 s of a gate run).
+    #[test]
+    fn many_stars_take_linear_time() {
+        let started = std::time::Instant::now();
+        let stars = format!("{}c", "*a".repeat(16));
+        assert!(!glob_match(&stars, &"a".repeat(60)));
+        assert!(glob_match(&stars, &format!("{}c", "a".repeat(60))));
+        let deep = ["a"; 60].join("/");
+        let globstars = format!("{}/b", ["**/a"; 12].join("/"));
+        assert!(!glob_match(&globstars, &deep));
+        assert!(glob_match(&globstars, &format!("{deep}/b")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     #[test]
     fn glob_bracket_classes() {
         assert!(glob_match("tests/[a-l]*.test.js", "tests/alpha.test.js"));
-        assert!(glob_match("tests/[a-l]*.test.js", "tests/Lima.test.js"), "ranges ignore ASCII case");
+        assert_eq!(glob_match("tests/[a-l]*.test.js", "tests/Lima.test.js"), cfg!(windows), "ranges ignore ASCII case on Windows only");
         assert!(!glob_match("tests/[a-l]*.test.js", "tests/mike.test.js"));
         assert!(glob_match("[abc].rs", "b.rs") && !glob_match("[abc].rs", "d.rs"));
-        assert!(glob_match("[a-l].rs", "B.rs") && glob_match("[A-L].rs", "b.rs"));
         assert!(glob_match("[!_]*.py", "app.py") && !glob_match("[!_]*.py", "_private.py"));
         assert!(glob_match("[^_]*.py", "app.py") && !glob_match("[^_]*.py", "_private.py"));
-        assert!(!glob_match("[!a].rs", "A.rs"), "negation ignores case too");
         // A `]` right after `[`, `[!` or `[^` is a member.
         assert!(glob_match("[]a].rs", "].rs") && glob_match("[]a].rs", "a.rs") && !glob_match("[]a].rs", "b.rs"));
         assert!(glob_match("[!]a].rs", "b.rs") && !glob_match("[!]a].rs", "].rs"));
@@ -497,7 +837,7 @@ mod tests {
 
     #[test]
     fn glob_braces() {
-        assert!(glob_match("*.{js,mjs}", "a.js") && glob_match("*.{js,mjs}", "a.MJS") && !glob_match("*.{js,mjs}", "a.cjs"));
+        assert!(glob_match("*.{js,mjs}", "a.js") && glob_match("*.{js,mjs}", "a.mjs") && !glob_match("*.{js,mjs}", "a.cjs"));
         assert!(glob_match("{src,lib}/**/*.ts", "src/a/b/c.ts") && glob_match("{src,lib}/**/*.ts", "lib/c.ts"));
         assert!(!glob_match("{src,lib}/**/*.ts", "test/c.ts"));
         assert!(glob_match("{a,{b,c}}d", "ad") && glob_match("{a,{b,c}}d", "bd") && glob_match("{a,{b,c}}d", "cd") && !glob_match("{a,{b,c}}d", "dd"));
@@ -531,10 +871,10 @@ mod tests {
     #[test]
     fn compiled_glob_matches_like_glob_match() {
         let g = Glob::new("{src,lib}/**/[!_]*.{js,mjs}").unwrap();
-        for path in ["src/a.js", "lib/x/y/b.MJS", "src/_c.js", "app/a.js", "src/a.ts", "src"] {
+        for path in ["src/a.js", "lib/x/y/b.mjs", "lib/x/y/c.MJS", "src/_c.js", "app/a.js", "src/a.ts", "src"] {
             assert_eq!(g.matches(path), glob_match("{src,lib}/**/[!_]*.{js,mjs}", path), "{path}");
         }
-        assert!(g.matches("src/a.js") && g.matches("lib/x/y/b.MJS") && !g.matches("src/_c.js") && !g.matches("app/a.js"));
+        assert!(g.matches("src/a.js") && g.matches("lib/x/y/b.mjs") && !g.matches("src/_c.js") && !g.matches("app/a.js"));
         // One compiled glob serves many paths.
         let paths: Vec<String> = (0..2000).map(|i| format!("src/d{i}/f{i}.js")).collect();
         assert_eq!(paths.iter().filter(|p| g.matches(p)).count(), 2000);
@@ -555,7 +895,6 @@ mod tests {
         assert_eq!(normalize("./a/../b//c.rs").as_deref(), Some("b/c.rs"));
         assert_eq!(normalize("../x"), None);
         assert!(safe_join(Path::new("C:/t"), "../x").is_none());
-        assert!(safe_join(Path::new("C:/t"), "C:/x").is_none());
         assert!(safe_join(Path::new("C:/t"), "a/b.rs").is_some());
         assert!(in_skip_dir("Node_Modules/a.js") && in_skip_dir("a/.git/x"));
         assert!(!in_skip_dir("src/bin/tool.rs") && !in_skip_dir("src/obj/x.cs") && !in_skip_dir("target/x.rs"));
@@ -564,5 +903,161 @@ mod tests {
         assert_eq!(strip_dir("C:/ab/c", "C:/a"), None);
         assert_eq!(ancestors("a/b"), vec!["a/b", "a", ""]);
         assert_eq!(extension("dir.v2/File.TSX"), "tsx");
+    }
+
+    /// A `:` or `\` is a name character off Windows (`a:b.py` used to be
+    /// refused everywhere, so it was never copied and never reported).
+    #[test]
+    fn colon_and_backslash_are_refused_on_windows_only() {
+        for rel in ["C:/x", "a:b.py", "x\\y.py"] {
+            assert_eq!(safe_join(Path::new("/t"), rel).is_none(), cfg!(windows), "{rel}");
+        }
+    }
+
+    #[test]
+    fn names_windows_cannot_create() {
+        for rel in ["a:b.py", "x\\y.py", "q?.py", "dir/CON", "nul.txt", "Com1.py", "lpt¹.py", "aux/x.py", "end.py.", "space.py ", "tab\t.py"] {
+            let why = invalid_name(rel);
+            assert_eq!(why.is_some(), cfg!(windows), "{rel}: {why:?}");
+            if let Some(why) = why {
+                assert!(why.starts_with("name not allowed on Windows ("), "{why}");
+            }
+        }
+        if cfg!(windows) {
+            assert_eq!(invalid_name("a:b.py").as_deref(), Some("name not allowed on Windows (`:`)"));
+            assert_eq!(invalid_name("con.d/x.py").as_deref(), Some("name not allowed on Windows (device name CON)"));
+        }
+        for rel in ["src/app.py", "COM10.py", "console.py", "cond/x.py", "a.b.c", "İİ.py"] {
+            assert_eq!(invalid_name(rel), None, "{rel}");
+        }
+        assert_eq!(invalid_name("a//b").as_deref(), Some("not a plain relative path"));
+    }
+
+    /// `// note<U+2028>more` on line 1: `ESLint`'s line 4 is git's line 3. A
+    /// lone CR moves ruff the same way; `\r\n` is one break for everybody.
+    #[test]
+    fn tool_lines_turn_into_git_lines() {
+        let js = "// note\u{2028}more\nconst a = 1;\nvar b = a;\n";
+        let starts = git_line_starts(js, LineBreaks::CrLsPs).unwrap();
+        assert_eq!(starts, vec![1, 1, 2, 3, 4]);
+        assert_eq!((to_git_line(&starts, 4), to_git_line(&starts, 2), to_git_line(&starts, 1)), (3, 1, 1));
+        assert_eq!(git_line_starts(js, LineBreaks::Lf), None, "\\n only: nothing to convert");
+        assert_eq!(git_line_starts(js, LineBreaks::Cr), None, "ruff does not break at U+2028");
+        let py = "import os\r\n# a\rb = 1\r\nx = 1\ny = 2\n";
+        let starts = git_line_starts(py, LineBreaks::Cr).unwrap();
+        assert_eq!(to_git_line(&starts, 5), 4);
+        assert_eq!(to_git_line(&starts, 3), 2, "the text after the lone CR sits on git line 2");
+        let cs = "class A {} // x\u{85}y\nint b;\n";
+        assert_eq!(to_git_line(&git_line_starts(cs, LineBreaks::CrNelLsPs).unwrap(), 3), 2);
+        assert_eq!(git_line_starts(cs, LineBreaks::CrLsPs), None, "only Roslyn breaks at U+0085");
+        let css = "a{}\u{c}b{}\nc{margin-left:0}\n";
+        assert_eq!(to_git_line(&git_line_starts(css, LineBreaks::CrFf).unwrap(), 3), 2);
+        // Past the end keeps its distance; 0 stays unknown.
+        assert_eq!((to_git_line(&[1, 1, 2], 5), to_git_line(&[1, 1, 2], 0)), (4, 0));
+    }
+
+    #[test]
+    fn decoding_follows_the_bom() {
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("a\u{2028}b\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("a\nb".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!((decode_text(&le), decode_text(&be)), ("a\u{2028}b\n".to_string(), "a\nb".to_string()));
+        assert_eq!(decode_text(b"x\xff\ny"), "x\u{fffd}\ny");
+    }
+
+    #[test]
+    fn folding_follows_simple_uppercase() {
+        assert_eq!(fold_case("Mod.py"), fold_case("mod.PY"));
+        assert_eq!(fold_case("ı.py"), fold_case("I.py"), "dotless i folds to I");
+        assert_ne!(fold_case("İ.py"), fold_case("i.py"), "İ has no one-letter lowercase partner here");
+        assert_eq!(fold_case("ß"), "ß", "a two-letter uppercase keeps the letter");
+    }
+
+    fn rev_change(files: &[&str], listing: &[&str]) -> Change {
+        let files: BTreeMap<String, Lines> = files.iter().map(|f| ((*f).to_string(), Lines::All)).collect();
+        Change::with_listing(PathBuf::from("/r"), Source::Dir, files, listing.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// `Mod.py` and `mod.py` used to land in one copied file (one scanned with
+    /// the other's text); an invalid name was skipped without a word.
+    #[test]
+    fn unholdable_names_case_twins_and_folder_clashes() {
+        let listing = ["Mod.py", "mod.py", "lib/Util.py", "LIB/other.py", "a:b.py", "README", "readme/x.py", "keep.py"];
+        let change = rev_change(&["Mod.py", "mod.py", "a:b.py", "README", "keep.py", "LIB/other.py"], &listing);
+        let ignoring = change.unholdable(true).unwrap();
+        assert!(ignoring["Mod.py"].contains("same path as mod.py but for letter case") && ignoring["Mod.py"].ends_with(": not copied"), "{ignoring:?}");
+        assert!(ignoring["mod.py"].contains("same path as Mod.py"), "{ignoring:?}");
+        assert!(ignoring["README"].contains("same path as readme but for letter case"), "a file and a folder: {ignoring:?}");
+        assert!(!ignoring.contains_key("keep.py"));
+        assert!(!ignoring.contains_key("LIB/other.py"), "two folders that fold together still hold different files: {ignoring:?}");
+        assert_eq!(ignoring.contains_key("a:b.py"), cfg!(windows));
+        let exact = change.unholdable(false).unwrap();
+        assert_eq!(exact.keys().map(String::as_str).collect::<Vec<_>>(), if cfg!(windows) { vec!["a:b.py"] } else { Vec::new() });
+        // A changed file below a path that is a file in another case.
+        let nested = rev_change(&["a/x.py"], &["A", "a/x.py"]);
+        assert!(nested.unholdable(true).unwrap()["a/x.py"].contains("same path as A"));
+    }
+
+    /// `:0:a.py` is git's spec for stage 0 of `a.py`, so a staged file named
+    /// `0:a.py` (a valid name on Linux) used to be read as `a.py`, and scanned
+    /// with that file's text. The index prefix is `:0:` now.
+    #[test]
+    fn a_staged_file_named_like_a_stage_is_read_as_itself() {
+        assert_eq!(format!("{INDEX}0:a.py"), ":0:0:a.py");
+        // Git for Windows refuses `0:a.py` in the index (`Invalid path`), so
+        // the read itself is checked where such a name can be staged.
+        if cfg!(windows) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mt-index-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        // Index entries only, no work tree file needed.
+        for (name, body) in [("a.py", "print('a')\n"), ("0:a.py", "print('zero')\n")] {
+            fs::write(dir.join("body.txt"), body).unwrap();
+            let oid = git(&["hash-object", "-w", "body.txt"]);
+            git(&["update-index", "--add", "--cacheinfo", &format!("100644,{oid},{name}")]);
+        }
+        let g = crate::git::Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
+        let change = Change::new(dir.clone(), Source::Index(g), BTreeMap::new(), serde_json::json!({}));
+        let wanted = vec!["0:a.py".to_string(), "a.py".to_string()];
+        let found = change.read(&wanted).unwrap();
+        let unreadable = change.unreadable(&wanted).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found.get("0:a.py").map(Vec::as_slice), Some(b"print('zero')\n".as_slice()), "{found:?}");
+        assert_eq!(found.get("a.py").map(Vec::as_slice), Some(b"print('a')\n".as_slice()), "{found:?}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+    }
+
+    /// A changed file the copy fails to write is recorded for the caller;
+    /// the rest are written and counted. Unholdable files are never written.
+    #[test]
+    fn materialize_records_changed_files_it_cannot_write() {
+        let root = std::env::temp_dir().join(format!("mt-materialize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        for (p, body) in [("ok.py", "x"), ("blocked/inner.py", "y"), ("twin.py", "z"), ("support.txt", "s")] {
+            let f = src.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, body).unwrap();
+        }
+        let files: BTreeMap<String, Lines> = ["ok.py", "blocked/inner.py", "twin.py"].iter().map(|f| ((*f).to_string(), Lines::All)).collect();
+        let mut change = Change::new(src.clone(), Source::Dir, files, serde_json::json!({}));
+        change.unholdable.insert("twin.py".into(), "same path as Twin.py but for letter case: not copied".into());
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // A file where the copy needs a folder: `blocked/inner.py` cannot be written.
+        fs::write(dest.join("blocked"), "a file").unwrap();
+        let all: Vec<String> = ["ok.py", "blocked/inner.py", "twin.py", "support.txt"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(change.materialize(&dest, &all).unwrap(), 2, "ok.py and support.txt");
+        assert!(dest.join("ok.py").is_file() && !dest.join("twin.py").exists());
+        let failures = change.copy_failures();
+        assert_eq!(failures.keys().collect::<Vec<_>>(), vec!["blocked/inner.py"], "{failures:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

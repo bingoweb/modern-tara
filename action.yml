@@ -3,23 +3,35 @@ description: Runs modern-tara on the changed lines and stops only on high-confid
 
 inputs:
   version:
-    description: Release tag of modern-tara to run, such as v0.5.0 (0.5.0 or newer). Default is the tag this action is used at.
+    description: Release tag of modern-tara to run, such as v0.7.0 (0.5.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
     required: false
     default: ""
   range:
-    description: Commits to compare as <a>..<b>, or <a>...<b> for merge-base(a, b)..b. Default is the pull request's base...head, else github.event.before..github.sha.
+    description: Commits to compare as <a>..<b>, or <a>...<b> for merge-base(a, b)..b. Default is chosen from the event (see "Which commits are scanned" in docs/USAGE.md).
     required: false
     default: ""
   args:
-    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python`).
+    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python`). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
     required: false
     default: ""
   allow-skipped:
-    description: Stacks (comma-separated, or all) that may be skipped or leave touched files unscanned without failing the gate, passed as `--allow-skipped`. Default is none.
+    description: Stacks (comma-separated, or all) that may be skipped, leave touched files unscanned or be left out by `--stacks` without failing the gate, passed as `--allow-skipped`. Default is none.
     required: false
     default: ""
   waivers:
     description: Waiver file in the checkout, passed as `--waivers`. Default is the scanned revision's own modern-tara.toml.
+    required: false
+    default: ""
+  allow-pull-request-target:
+    description: true lets the action run under pull_request_target, where it builds the pull request's code (Rust build.rs, MSBuild targets) inside the base repository's job; read "pull_request_target" in docs/USAGE.md first. Default false, which stops the action with exit 2 under that event.
+    required: false
+    default: "false"
+  archive:
+    description: For testing this action. A local modern-tara-<target>.zip, with SHA256SUMS next to it, run instead of a release download; its build provenance is not checked, so it is taken only when this action runs from a folder in the workspace (uses ./...). Default none.
+    required: false
+    default: ""
+  test-event:
+    description: For testing this action. A JSON file whose event_name, sha, ref, before, default_branch, base and head stand in for the workflow's event when the range is chosen. Default none.
     required: false
     default: ""
 
@@ -28,18 +40,181 @@ outputs:
     description: Path of the JSON report.
     value: ${{ steps.scan.outputs.report }}
 
+# Every stop before the scan ends the step with exit 2 (the change could not be
+# scanned), never 1, which means findings. GitHub runs `pwsh -command ". 'step.ps1'"`,
+# where a dot-sourced `exit 2` ends the job with 1, hence `SetShouldExit`.
 runs:
   using: composite
   steps:
     - name: Runner check
       shell: pwsh
+      env:
+        MT_ALLOW_PRT: ${{ inputs.allow-pull-request-target }}
       run: |
+        $ErrorActionPreference = 'Stop'
+        trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
         if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_OS -notin 'Windows', 'Linux') {
           throw "modern-tara: releases exist for Windows and Linux x64 runners only; this runner is $($env:RUNNER_OS) $($env:RUNNER_ARCH)"
         }
+        $allow = "$env:MT_ALLOW_PRT".Trim()
+        if ($allow -notin '', 'true', 'false') { throw "modern-tara: allow-pull-request-target must be true or false; got '$allow'" }
+        if ($env:GITHUB_EVENT_NAME -eq 'pull_request_target') {
+          if ($allow -ne 'true') {
+            throw "modern-tara: refusing to run under pull_request_target: that event runs in the base repository with its token and secrets, and this action builds the pull request's code (Rust build.rs and procedural macros, MSBuild targets). Use pull_request, or read 'pull_request_target' in docs/USAGE.md and set allow-pull-request-target: true."
+          }
+          # Opted in: still no credential that the pull request's build could read.
+          $found = @(@('GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN') | Where-Object { [Environment]::GetEnvironmentVariable($_) } | ForEach-Object { "the $_ environment variable" })
+          # actions/checkout keeps its token as an http extraheader, in .git/config or (v6) in a file .git/config includes.
+          if (@(git config --get-regexp '^http\..*\.extraheader$' 2>$null).Count -gt 0) {
+            $found += 'the git credential actions/checkout left in the checkout (set persist-credentials: false)'
+          }
+          if ($found.Count -gt 0) {
+            throw "modern-tara: pull_request_target with allow-pull-request-target, but the pull request's build could read $($found -join ' and '); remove it from this job (see 'pull_request_target' in docs/USAGE.md)"
+          }
+          Write-Output "::warning title=modern-tara::pull_request_target is allowed by allow-pull-request-target: this job builds the pull request's code, so give it read-only permissions and no secrets"
+        }
 
-    # The ESLint and stylelint set needs Node 26; it stays on PATH for later steps.
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    # Before any download: the range decides which tools the change needs.
+    - name: Choose the range
+      id: range
+      shell: pwsh
+      env:
+        MT_RANGE: ${{ inputs.range }}
+        MT_ARGS: ${{ inputs.args }}
+        MT_TEST_EVENT: ${{ inputs.test-event }}
+        MT_BEFORE: ${{ github.event.before }}
+        MT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        MT_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        MT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        MT_MG_BASE: ${{ github.event.merge_group.base_sha }}
+        MT_MG_HEAD: ${{ github.event.merge_group.head_sha }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
+        $hint = 'use actions/checkout with fetch-depth: 0 (and, for a private repository, a token that can read it)'
+        if ($env:MT_TEST_EVENT) {
+          $e = Get-Content -LiteralPath $env:MT_TEST_EVENT -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+          $name, $sha, $ref, $before, $default = foreach ($k in 'event_name', 'sha', 'ref', 'before', 'default_branch') { [string]$e[$k] }
+          $base, $head = if ($name -like 'pull_request*' -or $name -eq 'merge_group') { [string]$e['base'], [string]$e['head'] } else { '', '' }
+        } else {
+          $name, $sha, $ref, $before, $default = $env:GITHUB_EVENT_NAME, $env:GITHUB_SHA, $env:GITHUB_REF, $env:MT_BEFORE, $env:MT_DEFAULT_BRANCH
+          $base, $head = if ($env:MT_PR_BASE -and $env:MT_PR_HEAD) { $env:MT_PR_BASE, $env:MT_PR_HEAD } elseif ($env:MT_MG_BASE -and $env:MT_MG_HEAD) { $env:MT_MG_BASE, $env:MT_MG_HEAD } else { '', '' }
+        }
+        foreach ($id in @($sha, $before, $base, $head) | Where-Object { $_ }) {
+          if ($id -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { throw "modern-tara: '$id' in the $name event is not a commit id" }
+        }
+        $range = "$env:MT_RANGE".Trim()
+        if ($range -and $range -notmatch '^[^-\s]\S*\.\.\S*$') { throw "modern-tara: range must be <a>..<b> or <a>...<b>; got '$range'" }
+        if ((git rev-parse --is-inside-work-tree 2>$null) -ne 'true') {
+          throw "modern-tara: run actions/checkout before this action: $((Get-Location).Path) is not a git checkout"
+        }
+        # Merge bases (a...b) and older revisions need the history.
+        if ((-not $range -or $range.Contains('...')) -and (git rev-parse --is-shallow-repository) -eq 'true') {
+          git fetch --no-tags --quiet --unshallow origin
+          if ($LASTEXITCODE -ne 0) { throw "modern-tara: could not fetch the full history from origin (git fetch --unshallow exited $LASTEXITCODE); $hint" }
+          # A shallow origin answers --unshallow with exit 0 and the history still cut; a merge base there can be wrong.
+          if ((git rev-parse --is-shallow-repository) -ne 'false') { throw "modern-tara: the clone is still shallow after git fetch --unshallow (is origin itself shallow?), so no merge base can be trusted; $hint" }
+        }
+        # git exit 0 is yes, 1 is no; anything else stops the step.
+        function Test-Git([string[]]$GitArgs) {
+          git @GitArgs *> $null
+          if ($LASTEXITCODE -gt 1) { throw "modern-tara: git $($GitArgs -join ' ') exited $LASTEXITCODE" }
+          $LASTEXITCODE -eq 0
+        }
+        $scope = ''
+        $all = $false
+        if ($range) {
+          $scope = $range
+          $why = 'the range input'
+        } elseif ($base -and $head) {
+          $what = if ($name -eq 'merge_group') { 'merge group' } else { 'pull request' }
+          # A full clone that holds both needs no fetch (and no credential, under persist-credentials: false).
+          git cat-file -e "$base^{commit}" 2>$null
+          if ($LASTEXITCODE -eq 0) { git cat-file -e "$head^{commit}" 2>$null }
+          if ($LASTEXITCODE -ne 0) {
+            git fetch --no-tags --quiet origin $base $head
+            if ($LASTEXITCODE -ne 0) { throw "modern-tara: could not fetch the $what commits $base and $head from origin (git fetch exited $LASTEXITCODE); $hint" }
+          }
+          # base...head: modern-tara diffs head against merge-base(base, head).
+          $scope = "$base...$head"
+          $why = "$name`: what the $what adds to its base"
+        } else {
+          if (-not $sha) { throw "modern-tara: the $name event names no commit" }
+          # Without a checkout every git call fails, and scanning an empty folder would be green and wrong.
+          git rev-parse --verify --quiet "$sha^{commit}" *> $null
+          if ($LASTEXITCODE -ne 0) { throw "modern-tara: run actions/checkout before this action: commit $sha is not in the working directory $((Get-Location).Path)" }
+          if (-not $default) {
+            # The event names no repository (schedule, for example): ask origin.
+            $line = @(git ls-remote --symref origin HEAD 2>$null) | Where-Object { $_ -match '^ref: refs/heads/\S+\s+HEAD$' } | Select-Object -First 1
+            if ($line -match '^ref: refs/heads/(\S+)\s+HEAD$') { $default = $Matches[1] }
+          }
+          if (-not $default) { throw "modern-tara: could not tell the default branch: the event names none and origin did not say (git ls-remote --symref origin HEAD); $hint" }
+          git check-ref-format "refs/heads/$default"
+          if ($LASTEXITCODE -ne 0) { throw "modern-tara: '$default' is not a branch name" }
+          if ($ref -eq "refs/heads/$default") {
+            # The default branch: what this push added.
+            $from = ''
+            if ($before -and $before -notmatch '^0+$') {
+              git cat-file -e "$before^{commit}" 2>$null
+              if ($LASTEXITCODE -ne 0) {
+                # Force-pushed away: GitHub still serves the commit by its id for a while.
+                git fetch --no-tags --quiet origin $before 2>$null
+                git cat-file -e "$before^{commit}" 2>$null
+              }
+              if ($LASTEXITCODE -eq 0) { $from = $before }
+            }
+            if (-not $from) {
+              # A new default branch, no earlier commit, or one that is gone: every file of the commit.
+              $all = $true
+              $why = if ($before -match '^0+$') { "$name creating $ref" } elseif ($before) { "$name to $ref, whose earlier commit $before is gone" } else { "$name on $ref with no earlier commit" }
+            } elseif (Test-Git @('merge-base', '--is-ancestor', $from, $sha)) {
+              $scope = "$from..$sha"
+              $why = "$name to $ref`: what it added since $from"
+            } elseif (Test-Git @('merge-base', $from, $sha)) {
+              # A force push (amend, rebase): from where the new history left the old one, never the empty $from..$sha of a reword.
+              $scope = "$from...$sha"
+              $why = "force $name to $ref`: from its merge base with $from"
+            } else {
+              $all = $true
+              $why = "force $name to $ref`: no history in common with $from"
+            }
+          } else {
+            # Any other branch or tag: everything it adds to the default branch, however it was pushed.
+            git fetch --no-tags --quiet origin "+refs/heads/${default}:refs/remotes/origin/${default}" 2>$null
+            $fetched = $LASTEXITCODE
+            $tip = git rev-parse --verify --quiet "refs/remotes/origin/$default^{commit}" 2>$null
+            if (-not $tip) { throw "modern-tara: could not fetch the default branch $default from origin (git fetch exited $fetched); $hint" }
+            if (Test-Git @('merge-base', $tip, $sha)) {
+              $scope = "$tip...$sha"
+              $why = "$name on $ref`: what it adds to origin/$default"
+            } else {
+              $all = $true
+              $why = "$name on $ref`: no history in common with origin/$default"
+            }
+          }
+          # Every file of the commit, read from the commit itself rather than the work tree.
+          if ($all) { $scope = "$sha..$sha" }
+        }
+        Write-Output "modern-tara: $(if ($all) { "every file of $sha" } else { $scope }) ($why)"
+        # The tools this change needs; `--files`, `--all-lines` or a failed listing need them all.
+        $files = if ($all) { git ls-tree -r -z --name-only --full-tree $sha 2>$null } else { git diff --name-only --no-renames -z --end-of-options $scope 2>$null }
+        $every = $LASTEXITCODE -ne 0 -or $env:MT_ARGS -match '(^|\s)--(files|all-lines|staged)(\s|=|$)'
+        $exts = @((@($files) -join "`n") -split "`0" | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetExtension($_).ToLowerInvariant() } | Sort-Object -Unique)
+        $touches = { param([string[]]$Wanted) $every -or @($exts | Where-Object { $_ -in $Wanted }).Count -gt 0 }
+        # The extensions of each stack (src/stacks/mod.rs `extensions`); tests/action.rs checks both ways.
+        $npm = & $touches '.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.css', '.scss', '.less', '.vue', '.svelte', '.astro'
+        $parts = @('ast-grep') + @(if (& $touches '.py', '.pyi', '.pyw') { 'ruff' }) + @(if (& $touches '.ps1', '.psm1') { 'PSScriptAnalyzer' }) + @(if ($npm) { 'npm' })
+        "range=$scope" >> $env:GITHUB_OUTPUT
+        "all-lines=$("$all".ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+        "parts=$($parts -join ',')" >> $env:GITHUB_OUTPUT
+        "node=$("$npm".ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+    # The npm set (ESLint, stylelint) needs Node 26. setup-node keeps it on PATH for
+    # the rest of the job, so it runs only when the change has files that set lints.
+    - name: Node 26 for the npm set
+      if: steps.range.outputs.node == 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: "26"
         package-manager-cache: false
@@ -50,51 +225,121 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         MT_VERSION: ${{ inputs.version }}
+        MT_ARCHIVE: ${{ inputs.archive }}
         MT_ACTION_REF: ${{ github.action_ref }}
         MT_ACTION_REPO: ${{ github.action_repository }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = if ($env:MT_VERSION) { $env:MT_VERSION } elseif ($env:MT_ACTION_REF) { $env:MT_ACTION_REF } else { Split-Path -Leaf $env:GITHUB_ACTION_PATH }
-        if ($version -notmatch '^v\d') { throw "modern-tara: set the version input to a release tag (v...); got '$version'" }
-        # This action passes `--range a...b` and `--allow-skipped`, which releases before 0.5.0 reject.
-        if ($version -match '^v(\d+)\.(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -lt [version]'0.5.0') {
-          throw "modern-tara: version '$version' is older than this action, which needs modern-tara 0.5.0 or newer (older releases reject --range a...b and --allow-skipped); use v0.5.0 or later, or leave the version input empty"
-        }
-        $repo = if ($env:MT_ACTION_REPO) { $env:MT_ACTION_REPO } else { 'bingoweb/modern-tara' }
+        trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
         $target, $exe = if ($IsWindows) { 'x86_64-pc-windows-msvc', 'modern-tara.exe' } else { 'x86_64-unknown-linux-gnu', 'modern-tara' }
-        $dir = Join-Path $env:RUNNER_TEMP "modern-tara-$version"
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $zip = Join-Path $dir "modern-tara-$target.zip"
-        $base = "https://github.com/$repo/releases/download/$version"
-        $sumsFile = Join-Path $dir 'SHA256SUMS'
-        Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sumsFile -MaximumRetryCount 3
-        Invoke-WebRequest -Uri "$base/modern-tara-$target.zip" -OutFile $zip -MaximumRetryCount 3
-        # The build provenance first: the zip must come from this repository's release workflow.
-        & gh attestation verify $zip --repo bingoweb/modern-tara
-        if ($LASTEXITCODE -ne 0) { throw "modern-tara: modern-tara-$target.zip has no valid build attestation from bingoweb/modern-tara" }
-        $line = Get-Content -LiteralPath $sumsFile | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?modern-tara-$target\.zip\s*$" } | Select-Object -First 1
-        if (-not $line) { throw "modern-tara: SHA256SUMS has no line for modern-tara-$target.zip" }
+        $name = "modern-tara-$target.zip"
+        if ($env:MT_ARCHIVE) {
+          if ($env:MT_VERSION) { throw "modern-tara: set the archive input or the version input, not both" }
+          # Only a checkout of this action in the workspace (`uses: ./...`, its own CI) may skip the provenance check.
+          $sep = [IO.Path]::DirectorySeparatorChar
+          $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+          $workspace = if ($env:GITHUB_WORKSPACE) { [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd($sep) } else { '' }
+          $actionPath = if ($env:GITHUB_ACTION_PATH) { [IO.Path]::GetFullPath($env:GITHUB_ACTION_PATH).TrimEnd($sep) } else { '' }
+          if (-not $workspace -or -not $actionPath -or -not ($actionPath.Equals($workspace, $cmp) -or $actionPath.StartsWith("$workspace$sep", $cmp))) {
+            throw "modern-tara: the archive input is for testing this action from a checkout in the workspace (uses: ./...); this action runs from '$actionPath', outside the workspace '$workspace'"
+          }
+          if (-not (Test-Path -LiteralPath $env:MT_ARCHIVE -PathType Leaf)) { throw "modern-tara: archive '$($env:MT_ARCHIVE)' not found" }
+          $zip = (Get-Item -LiteralPath $env:MT_ARCHIVE).FullName
+          $name = Split-Path -Leaf $zip
+          $sumsFile = Join-Path (Split-Path -Parent $zip) 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sumsFile -PathType Leaf)) { throw "modern-tara: no SHA256SUMS next to the archive $zip" }
+          $dir = Join-Path $env:RUNNER_TEMP 'modern-tara-archive'
+          Write-Output "::warning title=modern-tara::running the local archive $zip; its build provenance is not checked (the archive input is for testing this action)"
+        } else {
+          # The version input, else the tag this action is used at, else the release of the commit it is used at.
+          $ref = if ($env:MT_ACTION_REF) { $env:MT_ACTION_REF } else { Split-Path -Leaf $env:GITHUB_ACTION_PATH }
+          $digest = ''
+          if ($env:MT_VERSION) {
+            $version = $env:MT_VERSION
+          } elseif ($ref -match '^[0-9a-fA-F]{40}$') {
+            $manifest = Join-Path $env:GITHUB_ACTION_PATH 'Cargo.toml'
+            $line = if (Test-Path -LiteralPath $manifest -PathType Leaf) { Get-Content -LiteralPath $manifest | Where-Object { $_ -match '^version\s*=\s*"[^"]*"\s*$' } | Select-Object -First 1 }
+            if ($line -notmatch '"(\d+\.\d+\.\d+)"') { throw "modern-tara: this action is used at commit $ref, but its Cargo.toml names no version; set the version input" }
+            $version = "v$($Matches[1])"
+            $digest = $ref.ToLowerInvariant()
+            Write-Output "modern-tara: this action is used at commit $digest, so it runs release $version (the version in that commit's Cargo.toml), which must have been built from that commit"
+          } else {
+            $version = $ref
+          }
+          # A release tag only: the value goes into a download URL and into --source-ref.
+          if ($version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') { throw "modern-tara: set the version input to a release tag (v...); got '$version'" }
+          # This action passes `--range a...b` and `--allow-skipped`, which releases before 0.5.0 reject.
+          if ($version -match '^v(\d+)\.(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" -lt [version]'0.5.0') {
+            throw "modern-tara: version '$version' is older than this action, which needs modern-tara 0.5.0 or newer (older releases reject --range a...b and --allow-skipped); use v0.5.0 or later, or leave the version input empty"
+          }
+          # Before any download: the build attestation is checked with the GitHub CLI.
+          if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            throw "modern-tara: the GitHub CLI (gh) is not on this runner's PATH; the action needs it to check the release's build attestation (gh attestation verify)"
+          }
+          # Made by release.yml of bingoweb/modern-tara for this very tag on a GitHub-hosted
+          # runner, so an older attested zip cannot pass under a newer tag.
+          $flags = @('--repo', 'bingoweb/modern-tara', '--signer-workflow', 'bingoweb/modern-tara/.github/workflows/release.yml', '--source-ref', "refs/tags/$version", '--deny-self-hosted-runners')
+          if ($digest) { $flags += @('--source-digest', $digest) }
+          $repo = if ($env:MT_ACTION_REPO) { $env:MT_ACTION_REPO } else { 'bingoweb/modern-tara' }
+          $dir = Join-Path $env:RUNNER_TEMP "modern-tara-$version"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir $name
+          $base = "https://github.com/$repo/releases/download/$version"
+          $sumsFile = Join-Path $dir 'SHA256SUMS'
+          try {
+            Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sumsFile -MaximumRetryCount 3
+            Invoke-WebRequest -Uri "$base/$name" -OutFile $zip -MaximumRetryCount 3
+          } catch {
+            $at = if ($digest) { " (this action is used at commit ${digest}: it must be the commit of a release tag)" } else { '' }
+            throw "modern-tara: could not download release $version from $base$at`: $($_.Exception.Message)"
+          }
+          # Build provenance first. `gh attestation verify` alone decides: its help
+          # (which can hide a deprecated flag or colour the text) only explains a refusal.
+          $verify = @('attestation', 'verify', $zip) + $flags
+          & gh @verify
+          if ($LASTEXITCODE -ne 0) {
+            $at = if ($digest) { " built from commit $digest (the commit this action is used at must be the commit of that tag)" } else { '' }
+            $help = ((& gh attestation verify --help 2>$null) -join "`n") -replace "`e\[[0-9;]*m", ''
+            $missing = @($flags | Where-Object { $_.StartsWith('--') -and $help -notmatch "(?m)(^|\s)$([regex]::Escape($_))(\s|=|\[|$)" })
+            $old = if ($missing.Count -gt 0) { "; gh may be too old: its help lacks $($missing -join ', ')" } else { '' }
+            throw "modern-tara: $name has no valid build attestation from the release workflow of bingoweb/modern-tara for tag $version$at$old"
+          }
+        }
+        $line = Get-Content -LiteralPath $sumsFile | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?$([regex]::Escape($name))\s*$" } | Select-Object -First 1
+        if (-not $line) { throw "modern-tara: SHA256SUMS has no line for $name" }
         $want = ($line -split '\s+')[0]
         $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($got -ne $want) { throw "modern-tara: SHA-256 of modern-tara-$target.zip is $got, SHA256SUMS says $want" }
+        if ($got -ne $want) { throw "modern-tara: SHA-256 of $name is $got, SHA256SUMS says $want" }
         $app = Join-Path $dir 'app'
         Expand-Archive -LiteralPath $zip -DestinationPath $app -Force
         if (-not $IsWindows) { & chmod 0755 (Join-Path $app $exe) }
         "home=$app" >> $env:GITHUB_OUTPUT
         "exe=$(Join-Path $app $exe)" >> $env:GITHUB_OUTPUT
 
+    # ruff and ast-grep go to ~/.local/bin, which only the scan step puts first on its
+    # own PATH; nothing is added to the job's PATH.
     - name: Install the pinned tools
       shell: pwsh
       env:
         MT_HOME: ${{ steps.download.outputs.home }}
+        MT_PARTS: ${{ steps.range.outputs.parts }}
       run: |
+        $ErrorActionPreference = 'Stop'
+        trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
+        # Only what the changed files need: a PowerShell Gallery outage cannot stop a Python-only change.
+        $parts = @($env:MT_PARTS -split ',' | Where-Object { $_ })
+        if ($parts.Count -eq 0) { throw 'modern-tara: the range step chose no tools' }
+        Write-Output "modern-tara: installing $($parts -join ', ')"
         if ($IsWindows) {
-          & (Join-Path $env:MT_HOME 'scripts' 'install-tools.ps1')
+          # A script's `exit 1` is no exception: its exit code must be read, or the step would end with 1.
+          $global:LASTEXITCODE = 0
+          & (Join-Path $env:MT_HOME 'scripts' 'install-tools.ps1') -Only $parts
+          if ($LASTEXITCODE -ne 0) { throw "modern-tara: install-tools.ps1 exited $LASTEXITCODE" }
         } else {
-          bash (Join-Path $env:MT_HOME 'scripts' 'install-tools.sh')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Releases before 0.7.0 ignore --only and install every part.
+          bash (Join-Path $env:MT_HOME 'scripts' 'install-tools.sh') --only ($parts -join ',')
+          if ($LASTEXITCODE -ne 0) { throw "modern-tara: install-tools.sh exited $LASTEXITCODE" }
         }
-        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $HOME '.local' 'bin')
 
     - name: Scan
       id: scan
@@ -102,61 +347,19 @@ runs:
       env:
         MT_EXE: ${{ steps.download.outputs.exe }}
         MODERN_TARA_HOME: ${{ steps.download.outputs.home }}
-        MT_RANGE: ${{ inputs.range }}
+        MT_SCOPE: ${{ steps.range.outputs.range }}
+        MT_ALL_LINES: ${{ steps.range.outputs.all-lines }}
         MT_ARGS: ${{ inputs.args }}
         MT_WAIVERS: ${{ inputs.waivers }}
         MT_ALLOW_SKIPPED: ${{ inputs.allow-skipped }}
-        MT_PR_BASE: ${{ github.event.pull_request.base.sha }}
-        MT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        MT_BEFORE: ${{ github.event.before }}
       run: |
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-        $hint = 'use actions/checkout with fetch-depth: 0 (and, for a private repository, a token that can read it)'
-        # Merge bases (a...b) and older revisions need the history.
-        if ((-not $env:MT_RANGE -or $env:MT_RANGE.Contains('...')) -and (git rev-parse --is-shallow-repository) -eq 'true') {
-          git fetch --no-tags --quiet --unshallow origin
-          if ($LASTEXITCODE -ne 0) { throw "modern-tara: could not fetch the full history from origin (git fetch --unshallow exited $LASTEXITCODE); $hint" }
-        }
-        if ($env:MT_RANGE) {
-          $scope = @('--range', $env:MT_RANGE)
-        } else {
-          if ($env:MT_PR_BASE -and $env:MT_PR_HEAD) {
-            git fetch --no-tags --quiet origin $env:MT_PR_BASE $env:MT_PR_HEAD
-            if ($LASTEXITCODE -ne 0) { throw "modern-tara: could not fetch the pull request commits $($env:MT_PR_BASE) and $($env:MT_PR_HEAD) from origin (git fetch exited $LASTEXITCODE); $hint" }
-            # base...head: modern-tara diffs head against merge-base(base, head).
-            $scope = @('--range', "$($env:MT_PR_BASE)...$($env:MT_PR_HEAD)")
-          } else {
-            $sha = $env:GITHUB_SHA
-            $from = $null
-            $before = $env:MT_BEFORE
-            if ($before -and $before -notmatch '^0+$') {
-              git cat-file -e "$before^{commit}" 2>$null
-              if ($LASTEXITCODE -ne 0) {
-                # Force-pushed away: fetch that one commit if GitHub still has it.
-                git fetch --no-tags --quiet origin $before 2>$null
-                git cat-file -e "$before^{commit}" 2>$null
-              }
-              if ($LASTEXITCODE -eq 0) { $from = $before }
-            }
-            if (-not $from) {
-              # A new branch, or `before` is gone: the last commit only.
-              git rev-parse --verify --quiet "$sha~1^{commit}" *> $null
-              if ($LASTEXITCODE -eq 0) { $from = "$sha~1" }
-            }
-            if (-not $from) {
-              # Without a checkout every git call fails and `--all-lines` would scan an empty folder: green and wrong.
-              git rev-parse --verify --quiet "$sha^{commit}" *> $null
-              if ($LASTEXITCODE -ne 0) {
-                [Console]::Error.WriteLine("modern-tara: run actions/checkout before this action: commit $sha is not in the working directory $((Get-Location).Path)")
-                $host.SetShouldExit(2)
-                exit 2
-              }
-            }
-            # A root commit: every tracked file is a changed file.
-            $scope = @(if ($from) { '--range', "$from..$sha" } else { '--all-lines' })
-          }
-        }
+        trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
+        if (-not $env:MT_SCOPE) { throw 'modern-tara: the range step chose no range' }
+        # The pinned ruff and ast-grep before any other on the runner's PATH, for this step only.
+        $env:PATH = (Join-Path $HOME '.local' 'bin') + [IO.Path]::PathSeparator + $env:PATH
+        $scope = @('--range', $env:MT_SCOPE) + @(if ($env:MT_ALL_LINES -eq 'true') { '--all-lines' })
         $report = Join-Path $env:RUNNER_TEMP 'modern-tara.json'
         $summary = Join-Path $env:RUNNER_TEMP 'modern-tara-summary.txt'
         $extra = @($env:MT_ARGS -split '\s+' | Where-Object { $_ })
@@ -170,8 +373,10 @@ runs:
         $text = Get-Content -LiteralPath $summary -Raw -Encoding utf8
         if ($null -eq $text) { $text = '' }
         [Console]::Error.Write($text)
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ("``````text`n" + $text.TrimEnd() + "`n``````")
+        # A fence longer than any backtick run in the text (a file name may hold ```).
+        $longest = (@([regex]::Matches($text, '`+')) | ForEach-Object Length | Measure-Object -Maximum).Maximum
+        $fence = '`' * [Math]::Max(3, 1 + [int]$longest)
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ("${fence}text`n" + $text.TrimEnd() + "`n$fence")
         "report=$report" >> $env:GITHUB_OUTPUT
-        # GitHub runs `pwsh -command ". 'step.ps1'"`, where a dot-sourced `exit 2` ends the job with 1.
         $host.SetShouldExit($code)
         exit $code

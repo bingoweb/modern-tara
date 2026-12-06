@@ -788,6 +788,52 @@ fn not_a_repo_without_all_lines_is_a_tool_error() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// A stand-in `git`: `--version` says 2.29.2, any other call goes to the
+/// real git named in `MT_REAL_GIT`.
+const OLD_GIT_SHIM: &str = r#"fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("git version 2.29.2");
+        return;
+    }
+    let real = std::env::var_os("MT_REAL_GIT").expect("MT_REAL_GIT");
+    let status = std::process::Command::new(real).args(&args).status().expect("the real git");
+    std::process::exit(status.code().unwrap_or(1));
+}
+"#;
+
+/// A git below 2.30 (no `rev-parse --end-of-options`) is refused before the
+/// scan with a message that names the cause, and the run is exit 2: the first
+/// `git` on PATH is a stand-in that reports 2.29.2 (built with rustc, so it is
+/// an executable on Windows too, where a `git.exe` is found before any shim).
+#[test]
+fn a_git_older_than_2_30_is_refused_as_too_old() {
+    let real = installed("git").expect("git is on PATH");
+    let r = repo("python");
+    let shims = PathBuf::from(format!("{}-old-git", r.0.display()));
+    fs::create_dir_all(&shims).unwrap();
+    let _shims = TempRepo(shims.clone());
+    let source = shims.join("git_shim.rs");
+    fs::write(&source, OLD_GIT_SHIM).unwrap();
+    let exe = shims.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = Command::new(rustc).args(["--edition", "2024", "-o"]).arg(&exe).arg(&source).current_dir(&shims).output().expect("rustc");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let path = std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .args(["scan", "--stacks", "python", "--repo"])
+        .arg(&r.0)
+        .env("PATH", path)
+        .env("MT_REAL_GIT", &real)
+        .env("MODERN_TARA_CACHE", cache_for(&r.0))
+        .env("MODERN_TARA_HOME", env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("modern-tara");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("git 2.29 is too old: modern-tara needs git 2.30 or newer"), "{stderr}");
+}
+
 #[test]
 fn clean_change_exits_zero_with_shape() {
     let r = repo("python");
@@ -1420,7 +1466,7 @@ fn gate_fails_on_an_unscanned_file_and_lists_it() {
     if installed("cargo").is_none() {
         return;
     }
-    let r = plain_repo("gate-loose", &[("scripts/tool.rs", "fn main() {}\n"), ("notes.html", "<p>x</p>\n"), ("site.scss", "a { b: c; }\n"), ("README", "x\n")]);
+    let r = plain_repo("gate-loose", &[("scripts/tool.rs", "fn main() {}\n"), ("notes.html", "<p>x</p>\n"), ("site.styl", "a\n  b c\n"), ("README", "x\n")]);
     let (code, v, stderr) = scan_home(&r.0, own_home(), &["--all-lines", "--gate"]);
     let list = unscanned(&v, "rust");
     assert_eq!(list.len(), 1, "{v}");
@@ -1429,14 +1475,17 @@ fn gate_fails_on_an_unscanned_file_and_lists_it() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("1 unscanned"), "{stderr}");
     assert_eq!(v["no_stack"]["files"], 3, "{v}");
-    assert_eq!(v["no_stack"]["extensions"], serde_json::json!({"(none)": 1, "html": 1, "scss": 1}), "{v}");
+    assert_eq!(v["no_stack"]["extensions"], serde_json::json!({"(none)": 1, "html": 1, "styl": 1}), "{v}");
     assert!(stderr.contains("3 changed file(s) match no stack"), "{stderr}");
     let (code, _, _) = scan_home(&r.0, own_home(), &["--all-lines", "--gate", "--allow-skipped", "rust"]);
     assert_eq!(code, 0);
     let (code, _, _) = scan_home(&r.0, own_home(), &["--all-lines"]);
     assert_eq!(code, 0, "without --gate unscanned files are reported only");
+    // A touched stack left out by --stacks stops the gate unless --allow-skipped names it (user decision 2026-12-06).
     let (code, v, _) = scan_home(&r.0, own_home(), &["--all-lines", "--gate", "--stacks", "python"]);
-    assert_eq!(code, 0, "only no-stack files and an unselected stack: {v}");
+    assert_eq!(code, 2, "an unselected touched stack: {v}");
+    let (code, v, _) = scan_home(&r.0, own_home(), &["--all-lines", "--gate", "--stacks", "python", "--allow-skipped", "rust"]);
+    assert_eq!(code, 0, "only no-stack files and an unselected stack it allows: {v}");
 }
 
 /// A3: an `ESLint` fatal parse error and a ruff syntax error are unscanned
@@ -1469,8 +1518,10 @@ fn parse_errors_are_unscanned_files() {
         assert_eq!(list.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["bad.py"], "{v}");
         assert!(v["findings"].as_array().unwrap().iter().all(|f| f["rule"] != "invalid-syntax"), "{v}");
     }
-    // `var` in fine.js is a high modern finding: 1 comes before 2.
-    assert_eq!(code, 1, "{v}");
+    // `var` in fine.js is a high modern finding: 1 comes before 2. Without
+    // ESLint (`js/node_modules` missing) the js stack is skipped: 2.
+    let js_ran = stack_of(&v, "js")["status"] == "ok";
+    assert_eq!(code, if js_ran { 1 } else { 2 }, "{v}");
 }
 
 /// A3: a broken ast-grep rule file makes the stack an error, never clean.
@@ -1869,4 +1920,450 @@ fn go_over_cap_files_that_a_later_pass_compiles_are_not_unscanned() {
     assert_eq!(list.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), vec!["tc.go"], "{v}");
     assert!(list[0].1.contains("more than 3 extra"), "{list:?}");
     assert!(v["findings"].as_array().unwrap().iter().any(|f| f["file"] == "f.go" && f["rule"] == "go/any"), "f.go is compiled by the z pass: {v}");
+}
+
+// ---------- Change sources, the temp copy and line numbers ----------
+
+/// The `pyproject.toml` of the core tests' Python repositories.
+const PYPROJECT: &str = "[project]\nname = \"core\"\nversion = \"0\"\nrequires-python = \">=3.12\"\n";
+
+/// A repository with no commit yet.
+fn empty_repo(name: &str) -> TempRepo {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mt-test-{name}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let guard = TempRepo(dir.clone());
+    git(&dir, &["init", "-q", "-b", "main"]);
+    guard
+}
+
+/// Writes `(path, bytes)` pairs below `dir`.
+fn write_files(dir: &Path, files: &[(&str, &[u8])]) {
+    for (path, body) in files {
+        let target = dir.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, body).unwrap();
+    }
+}
+
+fn commit_all(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--no-verify", "-m", message]);
+}
+
+/// git with `input` on stdin; its trimmed stdout.
+fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .args(["-c", "user.name=modern-tara-test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `scan` with the own home and extra environment variables; also returns stderr.
+fn scan_env(dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let (code, stdout, stderr) = scan_raw_env(dir, extra, env);
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad JSON ({e}): {stderr}"));
+    (code, v, stderr)
+}
+
+/// `scan_raw` with extra environment variables.
+fn scan_raw_env(dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .arg("scan")
+        .arg("--repo")
+        .arg(dir)
+        .args(extra)
+        .envs(env.iter().copied())
+        .env("MODERN_TARA_CACHE", cache_for(dir))
+        .env("MODERN_TARA_HOME", own_home())
+        .output()
+        .expect("modern-tara");
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Whether the file system holding `dir` treats `A` and `a` as one name.
+fn folds_case(dir: &Path) -> bool {
+    let probe = dir.join(format!("mt-case-PROBE-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    fs::write(&probe, b"").unwrap();
+    let lower = probe.with_file_name(probe.file_name().unwrap().to_string_lossy().to_lowercase());
+    let folds = lower.exists();
+    let _ = fs::remove_file(&probe);
+    folds
+}
+
+fn utf16le(text: &str) -> Vec<u8> {
+    [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+}
+
+/// git prints "Binary files differ" for UTF-16 and for a `-diff` attribute:
+/// such a change of a stack's file is scanned whole, never dropped (the
+/// gate used to pass on it). A binary file no stack takes stays out.
+#[test]
+fn binary_changes_of_stack_files_are_scanned_whole() {
+    let r = empty_repo("binary");
+    let ps_base = utf16le("Get-Date\r\n");
+    let ps_change = utf16le("Get-Date\r\nGet-WmiObject Win32_OperatingSystem\r\n");
+    write_files(
+        &r.0,
+        &[
+            ("pyproject.toml", PYPROJECT.as_bytes()),
+            (".gitattributes", b"gen.py -diff\n"),
+            ("s.ps1", &ps_base),
+            ("gen.py", b"x = 1\n"),
+            ("logo.png", b"\x89PNG\0\0"),
+        ],
+    );
+    commit_all(&r.0, "base");
+    write_files(&r.0, &[("s.ps1", &ps_change), ("gen.py", OLD_JOIN.as_bytes()), ("logo.png", b"\x89PNG\0\x01")]);
+    commit_all(&r.0, "change");
+    let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "powershell,python", "--gate"], &[]);
+    assert_eq!(stack_of(&v, "powershell")["files"], serde_json::json!(["s.ps1"]), "{v}");
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["gen.py"]), "{v}");
+    assert_eq!(v["change"]["files"], 2, "the png is no stack's file: {v}");
+    assert_ne!(code, 0, "{stderr}");
+    let shell_ok = stack_of(&v, "powershell")["status"] == "ok";
+    let python_ok = stack_of(&v, "python")["status"] == "ok";
+    if shell_ok {
+        assert!(findings_in(&v, "s.ps1").contains(&("PSAvoidUsingWMICmdlet".to_string(), 2)), "{v}");
+    }
+    if python_ok {
+        assert!(findings_in(&v, "gen.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+    }
+    if shell_ok || python_ok {
+        assert_eq!(code, 1, "{stderr}");
+    }
+}
+
+/// Paths the temp copy cannot hold apart are unscanned, never silently
+/// lost: `Mod.py` next to `mod.py` where the file system ignores case,
+/// `a:b.py` on Windows. Elsewhere they are scanned like any other file.
+#[test]
+fn changed_files_the_copy_cannot_hold_are_unscanned() {
+    let r = empty_repo("unholdable");
+    write_files(&r.0, &[("README", b"x\n")]);
+    commit_all(&r.0, "base");
+    let old = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], OLD_JOIN.as_bytes());
+    let clean = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], b"x = 1\n");
+    let readme = git_stdin(&r.0, &["rev-parse", "HEAD:README"], b"");
+    // git refuses such names in the index on Windows; a tree from another OS can hold them.
+    let entries = format!("100644 blob {readme}\tREADME\n100644 blob {old}\tMod.py\n100644 blob {clean}\tmod.py\n100644 blob {old}\ta:b.py\n");
+    let tree = git_stdin(&r.0, &["mktree"], entries.as_bytes());
+    let commit = git_stdin(&r.0, &["commit-tree", "-p", "HEAD", "-m", "change", &tree], b"");
+    git(&r.0, &["update-ref", "refs/heads/main", &commit]);
+    let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &[]);
+    let report = stack_of(&v, "python");
+    assert_eq!(report["files"], serde_json::json!(["Mod.py", "a:b.py", "mod.py"]), "{v}");
+    if report["status"] != "ok" {
+        return;
+    }
+    let ignores_case = folds_case(&std::env::temp_dir());
+    let mut want: Vec<&str> = Vec::new();
+    if ignores_case {
+        want.extend(["Mod.py", "mod.py"]);
+    }
+    if cfg!(windows) {
+        want.push("a:b.py");
+    }
+    want.sort_unstable();
+    let list = unscanned(&v, "python");
+    assert_eq!(list.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), want, "{v}");
+    for (file, why) in &list {
+        let expected = if file == "a:b.py" { "Windows" } else { "letter case" };
+        assert!(why.contains(expected) && why.contains("not copied"), "{file}: {why}");
+        assert!(findings_in(&v, file).is_empty(), "no finding on a file that was not copied: {v}");
+    }
+    if !ignores_case {
+        assert!(findings_in(&v, "Mod.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+    }
+    if !cfg!(windows) {
+        assert!(findings_in(&v, "a:b.py").contains(&(JOIN_RULE.to_string(), 3)), "{v}");
+    }
+    let high = v["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "modern" && f["confidence"] == "high");
+    assert_eq!(code, if high { 1 } else { 2 }, "{stderr}");
+}
+
+/// ruff counts a lone CR as a line break and `ESLint` also U+2028; git counts
+/// `\n` only. A finding's line is turned into git's before it is matched to
+/// the changed lines (the gate used to pass here, `--all-lines` said line 5).
+#[test]
+fn tool_lines_are_turned_into_git_lines() {
+    let base = "import os\n# a\rb = 1\nx = 1\n";
+    let js_base = "// note\u{2028}more\nconst a = 1;\n";
+    let py_change = format!("{base}y = os.path.join('a', 'b')\n");
+    let js_change = format!("{js_base}var b = a;\nconsole.log(b);\n");
+    let r = files_repo(
+        "lone-cr",
+        &[("pyproject.toml", PYPROJECT), ("app.py", base), ("package.json", "{\"name\":\"l\",\"private\":true,\"type\":\"module\"}\n"), ("app.js", js_base)],
+        &[("app.py", &py_change), ("app.js", &js_change)],
+    );
+    let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python,js", "--gate"], &[]);
+    assert_eq!(v["change"]["changed_lines"], 3, "{v}");
+    let py_ok = stack_of(&v, "python")["status"] == "ok";
+    let js_ok = stack_of(&v, "js")["status"] == "ok";
+    if py_ok {
+        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
+    }
+    if js_ok {
+        assert!(findings_in(&v, "app.js").contains(&("no-var".to_string(), 3)), "{v}");
+    }
+    if py_ok || js_ok {
+        assert_eq!(code, 1, "{stderr}");
+    }
+}
+
+/// `--stacks ""` used to scan nothing and pass. Changed files of the
+/// stacks `--stacks` leaves out are counted, not silently gone, and under
+/// `--gate` they stop it (exit 2) unless `--allow-skipped` names their stack
+/// (user decision 2026-12-06; `--stacks python --gate` with a touched `.rs` used to pass).
+#[test]
+fn empty_stacks_list_is_refused_and_left_out_stacks_are_counted() {
+    let r = plain_repo("excluded", &[("app.py", "x = 1\n"), ("tool.rs", "fn main() {}\n"), ("b.rs", "pub fn b() {}\n"), ("notes.html", "<p></p>\n")]);
+    for list in ["", ",", " , "] {
+        let (code, _, stderr) = scan_raw_env(&r.0, &["--all-lines", "--stacks", list, "--gate"], &[]);
+        assert_eq!(code, 2, "--stacks {list:?}: {stderr}");
+        assert!(stderr.contains("--stacks needs at least one stack"), "{stderr}");
+    }
+    let (code, v, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python", "--gate"], &[]);
+    assert_eq!(v["excluded"], serde_json::json!({"files": 2, "stacks": {"rust": 2}, "left_out": ["rust"]}), "{v}");
+    assert!(stderr.contains("modern-tara: 2 changed file(s) left out by --stacks (rust 2)\n"), "{stderr}");
+    assert_eq!(v["no_stack"]["files"], 1, "{v}");
+    assert_eq!(code, 2, "a touched stack left out stops the gate: {stderr}");
+    assert!(stderr.contains("rust 2 left out by --stacks; --allow-skipped <stack> accepts skipped, unscanned or left out)\n"), "{stderr}");
+    let python_ok = stack_of(&v, "python")["status"] == "ok";
+    let (code, _, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python"], &[]);
+    if python_ok {
+        assert_eq!(code, 0, "without --gate a left-out stack is only reported: {stderr}");
+    }
+    let (code, v, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python", "--gate", "--allow-skipped", "rust"], &[]);
+    assert_eq!(v["excluded"], serde_json::json!({"files": 2, "stacks": {"rust": 2}, "left_out": []}), "still counted: {v}");
+    if python_ok {
+        assert_eq!(code, 0, "--allow-skipped rust accepts it: {stderr}");
+    }
+    let (code, _, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python", "--gate", "--allow-skipped", "js"], &[]);
+    assert_eq!(code, 2, "--allow-skipped must name the left-out stack: {stderr}");
+    let (_, v, _) = scan_env(&r.0, &["--all-lines", "--stacks", "python,rust"], &[]);
+    assert_eq!(v["excluded"], serde_json::json!({"files": 0, "stacks": {}, "left_out": []}), "{v}");
+}
+
+/// `git mv notes.txt tool.py` adds no line, but the file is new to the
+/// Python stack: it is scanned whole. A rename inside one stack adds nothing.
+#[test]
+fn rename_into_a_stack_is_scanned_whole() {
+    let same = format!("{OLD_JOIN}# same\n");
+    let r = files_repo("rename", &[("pyproject.toml", PYPROJECT), ("notes.txt", OLD_JOIN), ("same.py", &same)], &[]);
+    git(&r.0, &["mv", "notes.txt", "tool.py"]);
+    git(&r.0, &["mv", "same.py", "moved.py"]);
+    git(&r.0, &["commit", "-q", "--no-verify", "-m", "rename"]);
+    let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &[]);
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["tool.py"]), "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert_eq!(findings_in(&v, "tool.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(code, 1, "{stderr}");
+    }
+}
+
+/// A component file is js and css: `--stacks js` leaves its `<style>` blocks
+/// out, and the report counts it under css instead of nowhere.
+#[test]
+fn a_component_left_half_out_by_stacks_is_counted() {
+    let r = plain_repo("excluded-vue", &[("src/App.vue", "<template><p>x</p></template>\n<style>\np { margin-left: 1px; }\n</style>\n")]);
+    let (_, v, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "js", "--gate"], &[]);
+    assert_eq!(v["excluded"], serde_json::json!({"files": 1, "stacks": {"css": 1}, "left_out": ["css"]}), "{v}");
+    assert!(stderr.contains("modern-tara: 1 changed file(s) left out by --stacks (css 1)\n"), "{stderr}");
+    let (_, v, _) = scan_env(&r.0, &["--all-lines", "--stacks", "js,css"], &[]);
+    assert_eq!(v["excluded"], serde_json::json!({"files": 0, "stacks": {}, "left_out": []}), "{v}");
+}
+
+/// `git mv a.js a.vue` stays in js but moves into css: the file is scanned
+/// whole. A rename between two components adds nothing.
+#[test]
+fn rename_into_a_second_stack_is_scanned_whole() {
+    let a = "<style>\na { margin-left: 1px; }\n</style>\n";
+    let b = "<template><b>y</b></template>\n<style>\nb { padding-right: 2px; }\n</style>\n";
+    let r = files_repo("rename-vue", &[("a.js", a), ("b.vue", b)], &[]);
+    git(&r.0, &["mv", "a.js", "a.vue"]);
+    git(&r.0, &["mv", "b.vue", "c.vue"]);
+    git(&r.0, &["commit", "-q", "--no-verify", "-m", "rename"]);
+    let (_, v, _) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "css"], &[]);
+    assert_eq!(stack_of(&v, "css")["files"], serde_json::json!(["a.vue"]), "{v}");
+}
+
+/// The user's diff settings cannot widen the changed lines: `GIT_DIFF_OPTS`
+/// (context lines), `diff.interHunkContext`, prefixes, colour, relative
+/// paths and an external diff. Line 12 holds an old form nobody touched.
+#[test]
+fn users_diff_settings_do_not_widen_the_changed_lines() {
+    let lines = |changed: bool| -> String {
+        (1..=20)
+            .map(|i| match i {
+                1 => "import os\n".to_string(),
+                12 => "y = os.path.join('a', 'b')\n".to_string(),
+                5 | 9 if changed => format!("v{i} = {}\n", i * 10),
+                _ => format!("v{i} = {i}\n"),
+            })
+            .collect()
+    };
+    let r = files_repo("diff-opts", &[("pyproject.toml", PYPROJECT), ("app.py", &lines(false))], &[("app.py", &lines(true))]);
+    for (key, value) in [
+        ("diff.interHunkContext", "5"),
+        ("diff.context", "4"),
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.relative", "true"),
+        ("diff.external", "mt-no-such-differ"),
+        ("color.ui", "always"),
+        ("color.diff", "always"),
+        ("core.quotePath", "true"),
+    ] {
+        git(&r.0, &["config", key, value]);
+    }
+    let env = [("GIT_DIFF_OPTS", "--unified=3"), ("GIT_EXTERNAL_DIFF", "mt-no-such-differ")];
+    let (code, v, stderr) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--gate"], &env);
+    assert_eq!(v["change"]["changed_lines"], 2, "{v}");
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py"]), "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert!(findings_in(&v, "app.py").is_empty(), "line 12 did not change: {v}");
+        assert_eq!(code, 0, "{stderr}");
+    }
+}
+
+/// The default mode: edits in the work tree against HEAD and untracked files
+/// whole, but never an untracked file under a dependency folder or in build
+/// output (`--all-lines` always left those out).
+#[test]
+fn worktree_mode_leaves_dependency_and_build_folders_out() {
+    let cargo = "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let r = files_repo("worktree", &[("pyproject.toml", PYPROJECT), ("app.py", "import os\n\nx = 1\n"), ("Cargo.toml", cargo)], &[]);
+    write_files(
+        &r.0,
+        &[
+            ("app.py", b"import os\n\nx = 1\ny = os.path.join('a', 'b')\n"),
+            ("new.py", OLD_JOIN.as_bytes()),
+            ("src/bin/keep.py", OLD_JOIN.as_bytes()),
+            ("node_modules/dep/dep.py", OLD_JOIN.as_bytes()),
+            (".venv/lib/site.py", OLD_JOIN.as_bytes()),
+            ("target/debug/out.py", OLD_JOIN.as_bytes()),
+        ],
+    );
+    let (code, v) = scan(&r.0, &["--stacks", "python"]);
+    assert_eq!(v["change"]["mode"], "worktree", "{v}");
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py", "new.py", "src/bin/keep.py"]), "{v}");
+    assert_eq!(v["change"]["changed_lines"], 1, "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
+        assert_eq!(findings_in(&v, "new.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(code, 1);
+    }
+}
+
+/// `--staged` scans what the index holds, not the work tree, and no untracked file.
+#[test]
+fn staged_mode_scans_the_index() {
+    let r = files_repo("staged", &[("pyproject.toml", PYPROJECT), ("app.py", "import os\n\nx = 1\n")], &[]);
+    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\ny = os.path.join('a', 'b')\n")]);
+    git(&r.0, &["add", "app.py"]);
+    // The work tree moves on after staging; the index stays what is scanned.
+    write_files(&r.0, &[("app.py", b"import os\n\nx = 1\n"), ("loose.py", OLD_JOIN.as_bytes())]);
+    let (code, v) = scan(&r.0, &["--staged", "--stacks", "python"]);
+    assert_eq!((v["change"]["mode"].as_str(), v["change"]["to"].as_str()), (Some("staged"), Some("index")), "{v}");
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py"]), "{v}");
+    assert_eq!(v["change"]["changed_lines"], 1, "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert_eq!(findings_in(&v, "app.py"), vec![(JOIN_RULE.to_string(), 4)], "{v}");
+        assert_eq!(code, 1);
+    }
+}
+
+/// A repository without a commit diffs against the empty tree: the work tree
+/// mode sees staged and untracked files, `--staged` only the staged one.
+#[test]
+fn unborn_head_diffs_against_the_empty_tree() {
+    let r = empty_repo("unborn");
+    write_files(&r.0, &[("pyproject.toml", PYPROJECT.as_bytes()), ("staged.py", OLD_JOIN.as_bytes())]);
+    git(&r.0, &["add", "pyproject.toml", "staged.py"]);
+    write_files(&r.0, &[("loose.py", OLD_JOIN.as_bytes())]);
+    let (_, v) = scan(&r.0, &["--stacks", "python"]);
+    assert_eq!(v["change"]["from"], "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "{v}");
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["loose.py", "staged.py"]), "{v}");
+    let (code, v) = scan(&r.0, &["--staged", "--stacks", "python"]);
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["staged.py"]), "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert_eq!(findings_in(&v, "staged.py"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(code, 1);
+    }
+}
+
+/// `--repo <subdir>` with a range keeps only the changes below that folder
+/// (`sub2/` shares the prefix but is not below `sub/`).
+#[test]
+fn repo_subdir_limits_a_range_scan() {
+    let r = files_repo(
+        "subdir-range",
+        &[("pyproject.toml", PYPROJECT), ("sub/a.py", "x = 1\n"), ("top.py", "x = 1\n")],
+        &[("sub/a.py", OLD_JOIN), ("top.py", OLD_JOIN), ("sub2/c.py", OLD_JOIN)],
+    );
+    let (_, v) = scan(&r.0.join("sub"), &["--range", "HEAD~1..HEAD", "--stacks", "python"]);
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["sub/a.py"]), "{v}");
+    assert_eq!(v["change"]["files"], 1, "{v}");
+}
+
+/// `--git-safe` from a subfolder trusts the top level: git compares
+/// `safe.directory` with the work tree's top, never with a subfolder.
+#[test]
+fn git_safe_from_a_subfolder_trusts_the_top_level() {
+    let r = files_repo("git-safe", &[("sub/a.py", "x = 1\n")], &[("sub/a.py", OLD_JOIN)]);
+    let sub = r.0.join("sub");
+    // git's own switch for "owned by someone else" (its test suite uses it).
+    let env = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")];
+    let (code, _, stderr) = scan_raw_env(&sub, &["--range", "HEAD~1..HEAD", "--stacks", "python"], &env);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("--git-safe"), "{stderr}");
+    let (_, v, stderr) = scan_env(&sub, &["--range", "HEAD~1..HEAD", "--stacks", "python", "--git-safe"], &env);
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["sub/a.py"]), "{v} {stderr}");
+    assert_eq!(v["change"]["git_safe"], true);
+}
+
+/// No arguments at all is a usage error, not a successful run.
+#[test]
+fn no_arguments_is_a_usage_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage: modern-tara scan"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+}
+
+/// `--timeout 18446744073709551615` used to panic in every child process
+/// (the stack ended as an internal error).
+#[test]
+fn a_huge_timeout_is_no_panic() {
+    let r = python_repo("huge-timeout", ">=3.12", OLD_JOIN);
+    let (code, v, stderr) = scan_env(&r.0, &["--all-lines", "--stacks", "python", "--timeout", "18446744073709551615"], &[]);
+    let report = stack_of(&v, "python");
+    assert_ne!(report["status"], "error", "{v}");
+    if report["status"] == "ok" {
+        assert_eq!(code, 1, "{stderr}");
+    }
+}
+
+/// `.pyw` (a Python script without a console) belongs to the Python stack.
+#[test]
+fn pyw_files_are_python() {
+    let r = python_repo_with("pyw", ">=3.12", "x = 1\n", &[("gui.pyw", OLD_JOIN)]);
+    let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "python"]);
+    assert_eq!(stack_of(&v, "python")["files"], serde_json::json!(["app.py", "gui.pyw"]), "{v}");
+    if stack_of(&v, "python")["status"] == "ok" {
+        assert_eq!(findings_in(&v, "gui.pyw"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
+        assert_eq!(code, 1);
+    }
 }

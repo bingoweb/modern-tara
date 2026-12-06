@@ -6,7 +6,7 @@ use super::Ctx;
 use crate::change::{self, Change};
 use crate::pins::NEWEST_PWSH;
 use crate::proc::Cmd;
-use crate::report::{Finding, Kind, StackReport};
+use crate::report::{Confidence, Finding, Kind, StackReport};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +16,11 @@ use std::fs;
 /// (output streams), `PSAvoidUsingCmdletAliases` (alias vs. full name) and
 /// `PSAvoidUsingPositionalParameters` (parameter names).
 pub const RULES: [&str; 2] = ["PSAvoidUsingWMICmdlet", "PSUseCompatibleSyntax"];
+
+/// Findings that are `low`: the fix is not behaviour-neutral. The CIM
+/// cmdlets return other objects (`CimInstance`, no WMI methods to call on
+/// them, `Invoke-CimMethod` instead) and reach remote hosts over `WinRM`, not `DCOM`.
+const LOW_CONFIDENCE: [&str; 1] = ["PSAvoidUsingWMICmdlet"];
 
 /// Files where a launcher may name a script.
 const LAUNCHER_EXT: [&str; 13] = ["cmd", "bat", "ps1", "psm1", "psd1", "xml", "json", "yml", "yaml", "vbs", "reg", "txt", "sh"];
@@ -152,8 +157,20 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
             report.fail(e.to_string());
             return report;
         }
-        let abs: Vec<String> = members.iter().filter_map(|m| change::safe_join(&dir, m)).map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut abs = Vec::new();
+        for m in members {
+            // A name the copy cannot hold (`x:y.ps1` on Linux) was never written there.
+            match change::safe_join(&dir, m) {
+                Some(p) => abs.push(p.to_string_lossy().into_owned()),
+                None => report.unscanned(m.clone(), "its path cannot be copied to the temp folder: PSScriptAnalyzer did not run on it"),
+            }
+        }
         job_groups.push(json!({"settings": settings.to_string_lossy(), "files": abs, "host": host.label()}));
+    }
+    let runner = ctx.home.join("ps").join("run-pssa.ps1");
+    if !runner.is_file() {
+        fail_unscanned(&mut report, format!("{} is missing", runner.display()));
+        return report;
     }
     let job_file = ctx.temp.path().join("pssa-job.json");
     let out_file = ctx.temp.path().join("pssa-out.json");
@@ -163,7 +180,7 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
     }
     let out = Cmd::new(&pwsh)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(ctx.home.join("ps").join("run-pssa.ps1"))
+        .arg(&runner)
         .arg("-Job")
         .arg(&job_file)
         .arg("-Out")
@@ -174,22 +191,22 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
     let out = match out {
         Ok(o) => o,
         Err(e) => {
-            report.fail(e);
+            fail_unscanned(&mut report, e);
             return report;
         }
     };
     if out.timed_out {
-        report.fail(format!("PSScriptAnalyzer timed out after {}s (raise --timeout)", out.ms / 1000));
+        fail_unscanned(&mut report, format!("PSScriptAnalyzer timed out after {}s (raise --timeout)", out.ms / 1000));
         return report;
     }
     let Ok(text) = fs::read_to_string(&out_file) else {
-        report.fail(format!("PSScriptAnalyzer runner failed: {}", out.tail(3)));
+        fail_unscanned(&mut report, format!("PSScriptAnalyzer runner failed: {}", out.tail(3)));
         return report;
     };
     let v: Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
         Ok(v) => v,
         Err(e) => {
-            report.fail(format!("PSScriptAnalyzer output: {e}"));
+            fail_unscanned(&mut report, format!("PSScriptAnalyzer output: {e}"));
             return report;
         }
     };
@@ -232,6 +249,7 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         if compat && host_of.get(&file) == Some(&Host::Unknown) {
             message = format!("If run by Windows PowerShell 5.1: {message}");
         }
+        let confidence = if LOW_CONFIDENCE.contains(&rule.as_str()) { Confidence::Low } else { Confidence::High };
         report.findings.push(Finding {
             stack: "powershell",
             file,
@@ -241,11 +259,20 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
             message,
             kind: if compat { Kind::Baseline } else { Kind::Modern },
             source: "tool",
-            confidence: crate::report::Confidence::High,
+            confidence,
             upgrade: None,
         });
     }
     report
+}
+
+/// The runner did not analyse anything: every file is unscanned and the stack fails.
+fn fail_unscanned(report: &mut StackReport, why: impl Into<String>) {
+    let why = why.into();
+    for f in report.files.clone() {
+        report.unscanned(f, format!("PSScriptAnalyzer did not run on it: {why}"));
+    }
+    report.fail(why);
 }
 
 /// Texts of files that may launch scripts and mention one of `files`.

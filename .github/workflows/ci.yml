@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs every job here on the tagged commit before it builds.
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,7 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
           package-manager-cache: false
@@ -55,3 +57,266 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # The action itself (`uses: ./mt`), run by the runner on throwaway
+  # repositories made here: a bare origin under RUNNER_TEMP, and the workspace
+  # as its depth-1 checkout, made again for every case. The `archive` input
+  # runs the zip this job builds, so no release of this commit is needed; the
+  # `test-event` input gives each case its push. The last case downloads a
+  # published release instead: the path that checks a real build attestation.
+  action:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      # `gh attestation verify` in the published-release case.
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mt
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100 --profile minimal
+          rustup default 1.100
+      - name: Build
+        shell: bash
+        working-directory: mt
+        run: cargo build --release --locked
+      # The layout release.yml gives its zips, and the SHA256SUMS line.
+      - name: Archive
+        id: archive
+        shell: pwsh
+        working-directory: mt
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target, $exe = if ($IsWindows) { 'x86_64-pc-windows-msvc', 'modern-tara.exe' } else { 'x86_64-unknown-linux-gnu', 'modern-tara' }
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath (Join-Path 'target' 'release' $exe) -Destination $stage
+          foreach ($d in 'js', 'rules', 'ps', 'scripts') { Copy-Item -LiteralPath $d -Destination (Join-Path $stage $d) -Recurse }
+          Remove-Item -LiteralPath (Join-Path $stage 'js' 'node_modules') -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($f in 'sgconfig.yml', 'tools.toml', 'LICENSE') { Copy-Item -LiteralPath $f -Destination $stage }
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $zip = Join-Path $dist "modern-tara-$target.zip"
+          if ($IsWindows) {
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          } else {
+            Push-Location $stage
+            zip -q -r -X $zip .
+            Pop-Location
+          }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS') -Value "$hash  modern-tara-$target.zip"
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+      # main: A - B (clean ok.py, web.mjs, tool.ps1) - R (red app.py), R reworded to R2 and force-pushed;
+      # feature: B - F1 (red feat.py) - F2 (notes only).
+      - name: Throwaway repositories
+        id: repo
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $origin = Join-Path $env:RUNNER_TEMP 'origin.git'
+          $author = Join-Path $env:RUNNER_TEMP 'author'
+          git init -q --bare -b main $origin
+          # GitHub serves a force-pushed-away commit by its id; so does this origin.
+          git -C $origin config uploadpack.allowAnySHA1InWant true
+          git init -q -b main $author
+          git -C $author config user.name modern-tara-ci
+          git -C $author config user.email ci@example.invalid
+          git -C $author config core.autocrlf false
+          git -C $author remote add origin $origin
+          function Add-Commit([string]$Path, [string]$Text) {
+            [IO.File]::WriteAllText((Join-Path $author $Path), $Text)
+            git -C $author add -A
+            git -C $author commit -q -m $Path
+            git -C $author rev-parse HEAD
+          }
+          $red = "import os.path`n`nprint(os.path.join(`"a`", `"b`"))`n"
+          $a = Add-Commit 'notes.md' "a`n"
+          [IO.File]::WriteAllText((Join-Path $author 'ok.py'), "print(`"ok`")`n")
+          [IO.File]::WriteAllText((Join-Path $author 'web.mjs'), "export const x = 1;`n")
+          [IO.File]::WriteAllText((Join-Path $author 'tool.ps1'), "Write-Output 'ok'`n")
+          $b = Add-Commit 'notes.md' "a`nb`n"
+          $r = Add-Commit 'app.py' $red
+          git -C $author push -q origin main
+          git -C $author commit -q --amend -m 'app.py, reworded'
+          $r2 = git -C $author rev-parse HEAD
+          git -C $author push -q --force origin main
+          git -C $author checkout -q -b feature $b
+          $f1 = Add-Commit 'feat.py' $red
+          $f2 = Add-Commit 'notes.md' "a`nb`nf`n"
+          git -C $author push -q origin feature
+          $events = Join-Path $env:RUNNER_TEMP 'events'
+          New-Item -ItemType Directory -Force -Path $events | Out-Null
+          $cases = @{
+            'normal' = @{ sha = $b; ref = 'refs/heads/main'; before = $a }
+            'force' = @{ sha = $r2; ref = 'refs/heads/main'; before = $r }
+            'new-branch' = @{ sha = $f2; ref = 'refs/heads/feature'; before = '0' * 40 }
+            'after-red' = @{ sha = $f2; ref = 'refs/heads/feature'; before = $f1 }
+          }
+          foreach ($case in $cases.GetEnumerator()) {
+            $event = [ordered]@{ event_name = 'push'; sha = $case.Value.sha; ref = $case.Value.ref; before = $case.Value.before; default_branch = 'main' }
+            $event | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $events "$($case.Key).json") -Encoding utf8
+          }
+          # The checkout actions/checkout would leave for one case.
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'mt-checkout.ps1') -Encoding utf8 -Value @'
+          param([string]$Sha, [string]$Branch)
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'modern-tara.json') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath .git -Recurse -Force -ErrorAction SilentlyContinue
+          git init -q
+          New-Item -ItemType Directory -Force -Path (Join-Path '.git' 'info') | Out-Null
+          Add-Content -LiteralPath (Join-Path '.git' 'info' 'exclude') -Value '/mt/'
+          git remote add origin $env:MT_ORIGIN
+          git fetch -q --no-tags --depth=1 origin "+$($Sha):refs/remotes/origin/$Branch"
+          git checkout -q -f --detach $Sha
+          git clean -q -f -d
+          '@
+          # What the report of one case must say.
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'mt-check.ps1') -Encoding utf8 -Value @'
+          param([string]$Outcome, [string]$Want, [string]$From, [string]$To, [string]$MergeBase)
+          $ErrorActionPreference = 'Stop'
+          $report = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'modern-tara.json') -Raw | ConvertFrom-Json
+          $change = $report.change
+          $high = @($report.findings | Where-Object { $_.kind -eq 'modern' -and $_.confidence -eq 'high' }).Count
+          $problems = @()
+          if ($Outcome -ne $Want) { $problems += "the action's outcome is $Outcome, expected $Want" }
+          if ($change.from -ne $From) { $problems += "from is $($change.from), expected $From" }
+          if ($change.to -ne $To) { $problems += "to is $($change.to), expected $To" }
+          if ("$($change.merge_base)".ToLowerInvariant() -ne $MergeBase) { $problems += "merge_base is $($change.merge_base), expected $MergeBase" }
+          # A failure must be the gate's exit 1 (findings), not an exit 2.
+          if (($Want -eq 'failure') -ne ($high -gt 0)) { $problems += "$high high-confidence modern findings" }
+          # Every touched stack scanned in full: a skipped stack next to a red finding is still exit 1.
+          foreach ($s in @($report.stacks)) {
+            if ($s.status -ne 'ok') { $problems += "stack $($s.stack) is $($s.status): $($s.message)" }
+            $unscanned = @($s.unscanned | Where-Object { $_ }).Count
+            if ($unscanned -gt 0) { $problems += "stack $($s.stack) left $unscanned file(s) unscanned" }
+          }
+          if ($report.excluded.files -gt 0) { $problems += "$($report.excluded.files) changed file(s) left out by --stacks" }
+          if ($problems) { throw "modern-tara action: $($problems -join '; ')" }
+          "ok: $($change.from)$(if ($change.merge_base) { '...' } else { '..' })$($change.to), $high high-confidence modern findings"
+          '@
+          "origin=file:///$($origin.Replace('\', '/').TrimStart('/'))" >> $env:GITHUB_OUTPUT
+          "a=$a", "b=$b", "r=$r", "r2=$r2", "f1=$f1", "f2=$f2" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+      - name: Checkout, normal push
+        shell: pwsh
+        env:
+          MT_ORIGIN: ${{ steps.repo.outputs.origin }}
+          MT_SHA: ${{ steps.repo.outputs.b }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch main'
+      - name: Action, normal push
+        id: normal
+        continue-on-error: true
+        uses: ./mt
+        with:
+          archive: ${{ steps.archive.outputs.zip }}
+          test-event: ${{ runner.temp }}/events/normal.json
+      - name: Check, normal push
+        shell: pwsh
+        env:
+          OUTCOME: ${{ steps.normal.outcome }}
+          FROM: ${{ steps.repo.outputs.a }}
+          TO: ${{ steps.repo.outputs.b }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-check.ps1") -Outcome $env:OUTCOME -Want success -From $env:FROM -To $env:TO -MergeBase false'
+
+      # A reword of the red commit: the old before..sha was an empty diff and passed.
+      - name: Checkout, force push
+        shell: pwsh
+        env:
+          MT_ORIGIN: ${{ steps.repo.outputs.origin }}
+          MT_SHA: ${{ steps.repo.outputs.r2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch main'
+      - name: Action, force push
+        id: force
+        continue-on-error: true
+        uses: ./mt
+        with:
+          archive: ${{ steps.archive.outputs.zip }}
+          test-event: ${{ runner.temp }}/events/force.json
+      - name: Check, force push
+        shell: pwsh
+        env:
+          OUTCOME: ${{ steps.force.outcome }}
+          FROM: ${{ steps.repo.outputs.b }}
+          TO: ${{ steps.repo.outputs.r2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-check.ps1") -Outcome $env:OUTCOME -Want failure -From $env:FROM -To $env:TO -MergeBase true'
+
+      # A new branch whose last commit is clean: the old sha~1..sha passed.
+      - name: Checkout, new branch
+        shell: pwsh
+        env:
+          MT_ORIGIN: ${{ steps.repo.outputs.origin }}
+          MT_SHA: ${{ steps.repo.outputs.f2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch feature'
+      - name: Action, new branch
+        id: new-branch
+        continue-on-error: true
+        uses: ./mt
+        with:
+          archive: ${{ steps.archive.outputs.zip }}
+          test-event: ${{ runner.temp }}/events/new-branch.json
+      - name: Check, new branch
+        shell: pwsh
+        env:
+          OUTCOME: ${{ steps.new-branch.outcome }}
+          FROM: ${{ steps.repo.outputs.b }}
+          TO: ${{ steps.repo.outputs.f2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-check.ps1") -Outcome $env:OUTCOME -Want failure -From $env:FROM -To $env:TO -MergeBase true'
+
+      # A red push and then a clean one on the same branch: the old before..sha passed.
+      - name: Checkout, branch after a red push
+        shell: pwsh
+        env:
+          MT_ORIGIN: ${{ steps.repo.outputs.origin }}
+          MT_SHA: ${{ steps.repo.outputs.f2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch feature'
+      - name: Action, branch after a red push
+        id: after-red
+        continue-on-error: true
+        uses: ./mt
+        with:
+          archive: ${{ steps.archive.outputs.zip }}
+          test-event: ${{ runner.temp }}/events/after-red.json
+      - name: Check, branch after a red push
+        shell: pwsh
+        env:
+          OUTCOME: ${{ steps.after-red.outcome }}
+          FROM: ${{ steps.repo.outputs.b }}
+          TO: ${{ steps.repo.outputs.f2 }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-check.ps1") -Outcome $env:OUTCOME -Want failure -From $env:FROM -To $env:TO -MergeBase true'
+
+      # Download, SHA-256 and `gh attestation verify` with the signer workflow,
+      # source ref and hosted-runner checks, against a published release.
+      - name: Checkout, published release
+        shell: pwsh
+        env:
+          MT_ORIGIN: ${{ steps.repo.outputs.origin }}
+          MT_SHA: ${{ steps.repo.outputs.b }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch main'
+      - name: Action, published release
+        id: release
+        continue-on-error: true
+        uses: ./mt
+        with:
+          version: v0.6.0
+          test-event: ${{ runner.temp }}/events/normal.json
+      - name: Check, published release
+        shell: pwsh
+        env:
+          OUTCOME: ${{ steps.release.outcome }}
+          FROM: ${{ steps.repo.outputs.a }}
+          TO: ${{ steps.repo.outputs.b }}
+        run: '& (Join-Path $env:RUNNER_TEMP "mt-check.ps1") -Outcome $env:OUTCOME -Want success -From $env:FROM -To $env:TO -MergeBase false'

@@ -19,11 +19,11 @@ mod stacks;
 mod toolset;
 mod waiver;
 
-use change::{Change, Lines, Source};
+use change::{Change, LineBreaks, Lines, Source};
 use git::Git;
 use report::{Finding, StackReport};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -32,11 +32,17 @@ use std::time::Instant;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
+    // Before any child starts: a cancelled or killed run takes its tools with it.
+    proc::contain_children();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let code = match cli::parse(&args) {
         Ok(cli::Command::Help) => {
             println!("{}", cli::USAGE);
             0
+        }
+        Ok(cli::Command::Usage) => {
+            eprintln!("{}", cli::USAGE);
+            2
         }
         Ok(cli::Command::Version) => {
             print!("{}", versions());
@@ -89,14 +95,20 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     if !dir.is_dir() {
         return Err(format!("{}: not a folder", dir.display()));
     }
-    let change = build_change(o, &dir)?;
+    let mut change = build_change(o, &dir)?;
     let config = load_config(o, &change)?;
     let mut waivers = config.waivers;
     let temp = copy::TempRoot::create()?;
+    // Before any stack copies a file: what the copy cannot hold is never written.
+    change.unholdable = change.unholdable(temp.folds_case())?;
+    let change = change;
     let ctx =
         stacks::Ctx { change: &change, temp: &temp, home: home(), tools: stacks::Tools::find(), timeout: o.timeout, classic_scripts: &config.classic_scripts };
 
     let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| l.iter().any(|x| x == s))).collect();
+    let excluded = excluded(&change, &selected);
+    // Under --gate a touched stack left out stops the gate, unless --allow-skipped names it.
+    let left_out: report::NoStack = excluded.iter().filter(|(s, _)| !o.allow_skipped.contains(*s)).map(|(s, n)| (s.clone(), *n)).collect();
     let work: Vec<(&'static str, Vec<String>)> =
         selected.into_iter().map(|s| (s, change.files_with(stacks::extensions(s)))).filter(|(_, f)| !f.is_empty()).collect();
 
@@ -120,25 +132,15 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
             .collect()
     });
 
-    // Touched files no stack can copy (unreadable or too large) are unscanned everywhere.
     let touched: Vec<String> = work.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
-    let unreadable = change.unreadable(&touched)?;
-    for r in &mut reports {
-        r.allowed = o.allow_skipped.iter().any(|s| s == r.stack);
-        for f in r.files.iter().filter(|f| unreadable.contains(f)).cloned().collect::<Vec<_>>() {
-            r.unscanned(f, format!("unreadable or over {} MiB: not copied", change::MAX_FILE_BYTES >> 20));
-        }
-    }
+    let not_copied = not_copied(&change, &mut reports, &touched, &o.allow_skipped)?;
     let no_stack = no_stack(&change);
 
-    let mut findings: Vec<Finding> = Vec::new();
-    for r in &mut reports {
-        for f in r.findings.drain(..) {
-            if change.files.get(&f.file).is_some_and(|l| l.contains(f.line)) {
-                findings.push(f);
-            }
-        }
-    }
+    let mut all: Vec<Finding> = reports.iter_mut().flat_map(|r| r.findings.drain(..)).collect();
+    to_git_lines(&change, &mut all)?;
+    // A file that was not copied has no findings of its own (a case twin's text may stand in for it).
+    let mut findings: Vec<Finding> =
+        all.into_iter().filter(|f| !not_copied.contains_key(&f.file) && change.files.get(&f.file).is_some_and(|l| l.contains(f.line))).collect();
     report::tidy(&mut findings);
     drop(temp);
     let today = waiver::today_utc();
@@ -148,7 +150,14 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     warnings.extend(waivers.warnings(today, o.all_lines));
 
     let repo = change.root.to_string_lossy().replace('\\', "/");
-    let extras = report::Extras { waived: &waived, waivers: &waivers.to_json(today), warnings: &warnings, no_stack: &no_stack };
+    let extras = report::Extras {
+        waived: &waived,
+        waivers: &waivers.to_json(today),
+        warnings: &warnings,
+        no_stack: &no_stack,
+        excluded: &excluded,
+        left_out: &left_out,
+    };
     let doc = report::document(VERSION, &repo, &change.describe, &reports, &findings, &extras);
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(path) = &o.json_out {
@@ -159,23 +168,80 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
         let _ = out.flush();
     }
     let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let code = report::exit_code(&findings, &reports, o.gate);
+    let code = report::exit_code(&findings, &reports, &left_out, o.gate);
     if !o.quiet {
-        eprint!("{}", report::summary(&reports, &findings, waived.len(), &warnings, total_ms, o.gate.then_some(code), &no_stack));
+        eprint!("{}", report::summary(&reports, &findings, &extras, total_ms, o.gate.then_some(code)));
     }
     Ok(code)
+}
+
+/// Touched files no stack could copy are unscanned everywhere: a name or a
+/// letter case the copy cannot hold, a write that failed (`not copied: <error>`),
+/// unreadable or too large. Marks them on each report, with whether
+/// `--allow-skipped` names its stack; returns the files not copied.
+fn not_copied(change: &Change, reports: &mut [StackReport], touched: &[String], allow_skipped: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let unreadable = change.unreadable(touched)?;
+    let mut not_copied = change.copy_failures();
+    for why in not_copied.values_mut() {
+        *why = format!("not copied: {why}");
+    }
+    not_copied.extend(change.unholdable.iter().map(|(f, why)| (f.clone(), why.clone())));
+    for r in reports {
+        r.allowed = allow_skipped.iter().any(|s| s == r.stack);
+        for f in r.files.clone() {
+            if let Some(why) = not_copied.get(&f) {
+                r.unscanned(f, why.clone());
+            } else if unreadable.contains(&f) {
+                r.unscanned(f, format!("unreadable or over {} MiB: not copied", change::MAX_FILE_BYTES >> 20));
+            }
+        }
+    }
+    Ok(not_copied)
 }
 
 /// Changed files whose extension no stack takes, per extension.
 fn no_stack(change: &Change) -> report::NoStack {
     let mut by = report::NoStack::new();
-    for f in change.files.keys() {
+    for f in change.files.keys().filter(|f| stacks::stacks_of(f).is_empty()) {
         let ext = change::extension(f);
-        if !stacks::ALL.iter().any(|s| stacks::extensions(s).contains(&ext.as_str())) {
-            *by.entry(if ext.is_empty() { "(none)".into() } else { ext }).or_default() += 1;
-        }
+        *by.entry(if ext.is_empty() { "(none)".into() } else { ext }).or_default() += 1;
     }
     by
+}
+
+/// Changed files of the stacks `--stacks` left out, per stack: a component
+/// file counts once for each of its stacks left out.
+fn excluded(change: &Change, selected: &[&str]) -> report::NoStack {
+    let mut by = report::NoStack::new();
+    for stack in change.files.keys().flat_map(|f| stacks::stacks_of(f)).filter(|s| !selected.contains(s)) {
+        *by.entry(stack.to_string()).or_default() += 1;
+    }
+    by
+}
+
+/// Every finding's line as git counts it (`\n` alone): ruff and the
+/// PowerShell tokenizer also break at a lone CR, `ESLint` and Roslyn at U+2028
+/// and more (see [`stacks::line_breaks`]), so on such a file a tool's line
+/// is not the changed line git names. The scanned text tells.
+fn to_git_lines(change: &Change, findings: &mut [Finding]) -> Result<(), String> {
+    let breaks = |f: &Finding| stacks::line_breaks(f.stack, f.source, &f.rule);
+    let files: Vec<String> = findings.iter().filter(|f| breaks(f) != LineBreaks::Lf).map(|f| f.file.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let contents = change.read(&files)?;
+    let mut starts: HashMap<(String, LineBreaks), Option<Vec<u32>>> = HashMap::new();
+    for f in findings {
+        let kind = breaks(f);
+        if kind == LineBreaks::Lf {
+            continue;
+        }
+        let Some(bytes) = contents.get(&f.file) else { continue };
+        if let Some(map) = starts.entry((f.file.clone(), kind)).or_insert_with(|| change::git_line_starts(&change::decode_text(bytes), kind)) {
+            f.line = change::to_git_line(map, f.line);
+        }
+    }
+    Ok(())
 }
 
 /// Folders `--all-lines` alone leaves out of a plain folder (besides
@@ -200,7 +266,11 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
         "css" => stacks::js::run_css(ctx, files),
         "powershell" => stacks::powershell::run(ctx, files),
         "go" => stacks::go::run(ctx, files),
-        _ => StackReport::new(stack, files.to_vec()),
+        _ => {
+            let mut r = StackReport::new(stack, files.to_vec());
+            r.fail(format!("internal error: no stack named {stack}"));
+            r
+        }
     };
     r.duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
     r
@@ -232,6 +302,7 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         return Ok(change);
     };
     let exe = git.ok_or("git not found")?;
+    git::check_version(&exe)?;
     let g = Git { exe, repo: top.clone(), safe: o.git_safe };
     // `--files` paths are relative to --repo, which may be below the top level.
     let prefix = change::strip_dir(&dir.to_string_lossy(), &top.to_string_lossy()).unwrap_or_default();
@@ -266,9 +337,23 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         };
         list.into_iter().map(|f| (f, Lines::All)).collect()
     } else {
-        let mut map: BTreeMap<String, Lines> = g.diff(&base, target.as_deref(), &[])?.into_iter().map(|(f, r)| (f, Lines::Ranges(r))).collect();
+        let diff = g.diff(&base, target.as_deref())?;
+        let mut map: BTreeMap<String, Lines> = diff.lines.into_iter().map(|(f, r)| (f, Lines::Ranges(r))).collect();
+        // No line to name, so the whole file: a stack's file git compared as
+        // binary (UTF-16, NUL bytes, `-diff`), and a file that moved into a stack.
+        for f in diff.binary.into_iter().filter(|f| !stacks::stacks_of(f).is_empty()) {
+            map.insert(f, Lines::All);
+        }
+        for (old, new) in diff.renames {
+            // `a.js` to `a.vue` moves into css too.
+            let from = stacks::stacks_of(&old);
+            if stacks::stacks_of(&new).iter().any(|to| !from.contains(to)) {
+                map.insert(new, Lines::All);
+            }
+        }
         if mode == "worktree" {
-            for u in g.ls_untracked()? {
+            // The same filters as the listing: no dependency folder, no untracked build output.
+            for u in g.ls_untracked()?.into_iter().filter(|u| !change::in_skip_dir(u) && !change::is_build_output(&top, u)) {
                 map.entry(u).or_insert(Lines::All);
             }
         }
@@ -354,8 +439,10 @@ fn unmatched_warnings(change: &Change) -> Vec<String> {
 /// `--files` patterns resolved against the source's listing, relative to the
 /// `--repo` folder (`prefix` below the top level). Per pattern: first the
 /// literal path (so `app/[id]/page.tsx` and a `--repo` folder named `[id]`
-/// are never read as globs), else, when the pattern itself has glob
-/// characters, the glob over the listed files under `prefix`, else an error.
+/// are never read as globs), the exact name before one in another letter
+/// case (that one only where globs ignore case, on Windows), else, when the
+/// pattern itself has glob characters, the glob over the listed files under
+/// `prefix`, else an error. A pattern ending in `/` is an error with a hint.
 /// Returns the files and the globs (as given) that matched nothing: those are
 /// warnings, an error only when no pattern matched anything.
 fn select(change: &Change, patterns: &[String], prefix: &str, dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
@@ -364,11 +451,15 @@ fn select(change: &Change, patterns: &[String], prefix: &str, dir: &Path) -> Res
     let mut out = Vec::new();
     let mut unmatched = Vec::new();
     let literal = |n: &str| -> Option<String> {
-        match listing.iter().find(|l| l.eq_ignore_ascii_case(n)) {
-            Some(l) => Some(l.clone()),
-            None if matches!(change.source, Source::WorkTree(_) | Source::Dir) && change.root.join(n).is_file() => Some(n.to_string()),
-            None => None,
+        if let Ok(i) = listing.binary_search_by(|l| l.as_str().cmp(n)) {
+            return Some(listing[i].clone());
         }
+        if change::GLOB_IGNORES_CASE
+            && let Some(l) = listing.iter().find(|l| l.eq_ignore_ascii_case(n))
+        {
+            return Some(l.clone());
+        }
+        (matches!(change.source, Source::WorkTree(_) | Source::Dir) && change.root.join(n).is_file()).then(|| n.to_string())
     };
     for raw in patterns {
         let mut p = raw.replace('\\', "/");
@@ -379,6 +470,10 @@ fn select(change: &Change, patterns: &[String], prefix: &str, dir: &Path) -> Res
                 .ok_or_else(|| format!("--files {raw}: outside {}", dir.display()))?;
         }
         let p = p.trim_start_matches("./");
+        if p.ends_with('/') {
+            // Refused with its hint (`src/` names a folder, never a file).
+            change::Glob::new(p).map_err(|e| format!("--files {raw}: {e}"))?;
+        }
         let full = if prefix.is_empty() { p.to_string() } else { format!("{prefix}/{p}") };
         let normalized = change::normalize(&full);
         if let Some(found) = normalized.as_deref().and_then(literal) {
@@ -632,6 +727,109 @@ mod tests {
         let over = "{a,b}".repeat(9);
         let err = select(&change, &pats(&["a.py", &over]), "", &root).unwrap_err();
         assert!(err.starts_with(&format!("--files {over}: ")) && err.contains("256"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--files mod.py` used to scan `Mod.py`: the first case-insensitive
+    /// match came before the exact name.
+    #[test]
+    fn select_takes_the_exact_name_before_another_case() {
+        let root = PathBuf::from("/modern-tara-nowhere");
+        let listing = pats(&["Mod.py", "Only.py", "mod.py"]);
+        let change = Change::with_listing(root.clone(), Source::Dir, BTreeMap::new(), listing);
+        assert_eq!(select(&change, &pats(&["mod.py"]), "", &root).unwrap().0, vec!["mod.py"]);
+        assert_eq!(select(&change, &pats(&["Mod.py"]), "", &root).unwrap().0, vec!["Mod.py"]);
+        // Another case only where paths ignore it.
+        let other = select(&change, &pats(&["only.py"]), "", &root);
+        if cfg!(windows) {
+            assert_eq!(other.unwrap().0, vec!["Only.py"]);
+        } else {
+            assert_eq!(other.unwrap_err(), "--files only.py: no such file");
+        }
+    }
+
+    #[test]
+    fn select_refuses_a_trailing_slash_with_a_hint() {
+        let (root, change) = folder("slash", &["src/a.py"]);
+        for p in ["src/", "src\\", "s*/"] {
+            let err = select(&change, &pats(&[p]), "", &root).unwrap_err();
+            assert!(err.starts_with(&format!("--files {p}: ")) && err.contains("write `s"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unknown stack name used to give an `ok` report with no findings.
+    #[test]
+    fn an_unknown_stack_is_an_error_not_an_empty_pass() {
+        let change = Change::new(PathBuf::new(), Source::Dir, BTreeMap::new(), json!({}));
+        let temp = copy::TempRoot::create().unwrap();
+        let ctx = stacks::Ctx { change: &change, temp: &temp, home: PathBuf::new(), tools: stacks::Tools::default(), timeout: None, classic_scripts: &[] };
+        let r = run_stack(&ctx, "cobol", &pats(&["a.cbl"]));
+        assert_eq!(r.status, report::Status::Error);
+        assert_eq!(r.messages, vec!["internal error: no stack named cobol"]);
+    }
+
+    fn finding(stack: &'static str, source: &'static str, rule: &str, file: &str, line: u32) -> Finding {
+        Finding {
+            stack,
+            file: file.into(),
+            line,
+            column: 1,
+            rule: rule.into(),
+            message: String::new(),
+            kind: report::Kind::Modern,
+            confidence: report::Confidence::High,
+            source,
+            upgrade: None,
+        }
+    }
+
+    /// The scanned text turns each tool's line into git's; ast-grep (tree-sitter)
+    /// already counts `\n` like git.
+    #[test]
+    fn findings_get_git_line_numbers() {
+        let (root, change) = folder("lines", &[]);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.js"), "// note\u{2028}more\nconst a = 1;\nvar b = a;\n").unwrap();
+        std::fs::write(root.join("app.py"), "import os\n# a\rb = 1\ny = os.path.join('a', 'b')\n").unwrap();
+        std::fs::write(root.join("plain.py"), "x = 1\n").unwrap();
+        let mut all = vec![
+            finding("js", "tool", "no-var", "app.js", 4),
+            finding("js", "ast-grep", "javascript-http-client-package", "app.js", 3),
+            finding("python", "tool", "PTH118", "app.py", 4),
+            finding("python", "tool", "UP006", "plain.py", 1),
+            finding("python", "tool", "UP006", "gone.py", 7),
+        ];
+        to_git_lines(&change, &mut all).unwrap();
+        let lines: Vec<u32> = all.iter().map(|f| f.line).collect();
+        assert_eq!(lines, vec![3, 3, 3, 1, 7]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A changed file whose copy failed to write is unscanned for every stack
+    /// that takes it (`not copied: <error>`), so `--gate` cannot pass on it;
+    /// `--allow-skipped` marks only its own stacks.
+    #[test]
+    fn a_failed_copy_is_unscanned_not_copied() {
+        let (root, _) = folder("not-copied", &["ok.py", "blocked/inner.py", "big.py"]);
+        let files: BTreeMap<String, Lines> = pats(&["ok.py", "blocked/inner.py"]).into_iter().map(|f| (f, Lines::All)).collect();
+        let change = Change::new(root.clone(), Source::Dir, files, json!({}));
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        // A file where the copy needs a folder: `blocked/inner.py` cannot be written.
+        std::fs::write(dest.join("blocked"), "a file").unwrap();
+        assert_eq!(change.materialize(&dest, &pats(&["ok.py", "blocked/inner.py"])).unwrap(), 1);
+        std::fs::remove_file(root.join("big.py")).unwrap();
+        let mut reports = vec![StackReport::new("python", pats(&["ok.py", "blocked/inner.py", "big.py"])), StackReport::new("rust", Vec::new())];
+        let touched = pats(&["ok.py", "blocked/inner.py", "big.py"]);
+        let not_copied = not_copied(&change, &mut reports, &touched, &pats(&["rust"])).unwrap();
+        assert_eq!(not_copied.keys().collect::<Vec<_>>(), vec!["blocked/inner.py"]);
+        let python = &reports[0];
+        assert!(python.unscanned["blocked/inner.py"].starts_with("not copied: "), "{:?}", python.unscanned);
+        assert!(python.unscanned["big.py"].starts_with("unreadable or over "), "{:?}", python.unscanned);
+        assert!(!python.unscanned.contains_key("ok.py"));
+        assert!(!python.allowed && reports[1].allowed);
+        assert_eq!(report::exit_code(&[], &reports, &report::NoStack::new(), true), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

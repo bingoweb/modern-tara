@@ -36,6 +36,25 @@ Side effects outside the repository:
   `GOTOOLCHAIN=local`, so a go.mod `go` or `toolchain` line never downloads
   a toolchain.
 
+How the tools end with the run:
+
+- Windows: modern-tara joins a Job Object with `KILL_ON_JOB_CLOSE` before it
+  starts anything (as cargo does for its builds). Only modern-tara holds a
+  handle to that job, and Windows closes it when the process ends, however
+  it ends, so Ctrl+C, `taskkill /F` or a cancelled CI job ends every tool it
+  started. If Windows refuses to create or join the job, modern-tara runs on
+  without it, and the tools of a run killed then live on.
+- Linux and macOS: each tool leads its own process group. modern-tara passes
+  SIGINT, SIGTERM, SIGHUP and SIGQUIT on to every running tool's group, kills
+  a group still running 2 s later (at once on a second such signal), starts
+  nothing new and then ends as the signal would have ended it. A SIGKILL to
+  modern-tara itself cannot be caught: the tools running at that moment live
+  on. A process that leaves its tool's group (`setsid`) is out of reach of
+  the signal and of the timeout.
+- A timeout kills the tool's whole tree: its process group, or on Windows
+  `taskkill /T` and the tool's own Job Object, which also holds a process
+  whose parent already exited.
+
 ## Command line
 
 ```
@@ -49,24 +68,50 @@ modern-tara --version     # this tool, every underlying tool, and tools.toml mis
 | change source | lines | file contents |
 |---|---|---|
 | `--range a..b` | `git diff -U0 a b` | revision `b` (`git cat-file --batch`), never the work tree |
-| `--range a...b` | `git diff -U0 $(git merge-base a b) b` (what a pull request adds; histories with no common commit are an error that says to use `a..b`) | revision `b` |
+| `--range a...b` | `git diff -U0 $(git merge-base a b) b` (what a pull request adds; histories with no common commit are an error that says to use `a..b`, or, in a shallow clone, to fetch more history) | revision `b` |
 | `--staged` | `git diff -U0 --cached HEAD` | the index |
-| neither | `git diff -U0 HEAD`, untracked files whole | the work tree |
+| neither | `git diff -U0 HEAD`, untracked files whole (none under the `node_modules`-style folders `--all-lines` leaves out, none in untracked build output) | the work tree |
 | `--files f... --all-lines` | whole files (globs allowed, also outside git) | work tree / folder |
 | `--all-lines` alone | git: every tracked file and every untracked file that is not ignored; a plain folder: every file except under `.git`, `node_modules`, `target`, `bin` (but `src/bin`), `obj`, `.venv`, `__pycache__`, `dist`, `build` | as above |
 
+In a repository without a commit, `HEAD` is the empty tree. Two kinds of
+change have no lines to name, so a stack's file is then scanned **whole**: a
+file git compares as binary (UTF-16 with a BOM, NUL bytes, a `-diff` or
+`binary` attribute; `git diff --numstat` prints `-` `-` for it), and a file
+renamed into a stack (`git mv notes.txt tool.py`) from no stack or another
+one. A rename inside one stack adds only its changed lines. A binary file no
+stack takes is left out, as before.
+
+The user's git settings never shape the diff: `GIT_DIFF_OPTS` and
+`GIT_EXTERNAL_DIFF` are removed from git's environment, and every diff runs
+with `-U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv
+--no-relative --src-prefix=a/ --dst-prefix=b/` and `-c diff.noprefix=false -c
+diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
+`+` lines themselves, never a hunk's context.
+
 - stdout: JSON (or `--json FILE`); stderr: one line per stack, a total line,
   and with `--gate` a final gate line. `--quiet` drops all of stderr.
+- No arguments at all print the usage on stderr and exit 2.
 - `--repo <subdir>` without `--files` limits the change to that subfolder.
-- `--git-safe` adds `-c safe.directory=<repo>` to each git call (for
-  repositories owned by another user). Git always runs with
+- `--stacks` takes at least one stack name; an empty list (`--stacks ""`,
+  `--stacks ","`) is an error (exit 2). Changed files of the stacks it leaves
+  out are counted in `excluded` and on stderr (`modern-tara: <n> changed
+  file(s) left out by --stacks (rust 2)`). Under `--gate` they stop the gate
+  (exit 2) unless `--allow-skipped` names their stack; without `--gate` they
+  are only reported.
+- `--git-safe` adds `-c safe.directory=<top level>` to each git call (for
+  repositories owned by another user). Git compares that value with the top
+  level of the work tree, so from `--repo <subdir>` the first git call names
+  the nearest folder above it that holds `.git`. Git always runs with
   `--no-optional-locks` and fsmonitor off.
 - `--timeout` (and each default) applies **per child process**, not per stack,
   except for Go: there it is one budget for all go calls of the stack
-  (default 600 s).
+  (default 600 s). A value above 4294967295 (about 136 years) counts as that.
 - Every tool that takes a file list on its command line (ruff, ast-grep,
   `go list`/`go vet`) runs in chunks that keep each command line under 24000
-  UTF-16 units (Windows allows 32767); the results are merged. For
+  UTF-16 units (Windows allows 32767); a `.cmd` or `.bat` program (npm's
+  `ast-grep.cmd`) runs through `cmd.exe`, so its chunks stay under 8000
+  (cmd allows 8191); the results are merged. For
   `dotnet format` a list that does not fit drops `--include` and formats the
   touched projects whole (findings are still cut to the changed lines).
 - `--waivers FILE` reads the waivers from FILE instead of the repository's
@@ -76,15 +121,22 @@ modern-tara --version     # this tool, every underlying tool, and tools.toml mis
 ### `--files` patterns
 
 Paths are relative to `--repo`, with `/` or `\`. A pattern with `*`, `?`, `[`
-or `{` is a glob, matched ASCII case-insensitively against the change
-source's file list:
+or `{` is a glob, matched against the change source's file list. Letter case
+counts, except on Windows, whose paths ignore it: there the match is ASCII
+case-insensitive (`SRC/**` matches `src/a.py` on Windows only). The same
+rules hold for waiver `paths` and `[js] classic-scripts`:
 
 | syntax | matches |
 |---|---|
 | `*`, `?` | any run of characters, one character, inside one path segment |
-| `**` | any number of whole segments (`src/**/*.js`, `**/*.css`) |
+| `**` | as a whole segment, any number of whole segments (`src/**/*.js`, `**/*.css`); inside a segment it is a plain `*`, as in `.gitignore`, so `**.py` is `*.py` (top level only): write `**/*.py` |
 | `[abc]`, `[a-l]`, `[!_]` or `[^_]` | one character from the class, or not from it; `]` first in the class is literal |
 | `{js,mjs}`, `{src,lib}/**`, `x{,.min}.js` | each alternative in turn, nested braces allowed (at most 256 expansions) |
+
+A pattern (or a brace alternative) ending in `/` matches no file and is
+refused with the fix: `` `src/` ends with `/` and matches no file: write
+`src/**` for every file below it ``. Matching takes at most pattern length
+times path length steps, however many stars a pattern holds.
 
 ```
 modern-tara scan --range origin/main..HEAD --files "tests/[a-l]*.test.js" "src/*.{js,mjs}"
@@ -93,7 +145,9 @@ modern-tara scan --range origin/main..HEAD --files "tests/[a-l]*.test.js" "src/*
 Quote patterns in the shell so it does not expand them first. A pattern
 that names an existing file is always taken literally first, so
 `--files "app/[id]/page.tsx"` scans that file and never `app/d/page.tsx`
-(`--repo "app/[id]"` is a plain folder too). A glob that matches nothing is
+(`--repo "app/[id]"` is a plain folder too). The exact name wins over one in
+another letter case (`--files mod.py` next to `Mod.py` is `mod.py`); another
+case is taken only on Windows. A glob that matches nothing is
 **a warning, not an error**: the scan goes on with the other patterns,
 `change.unmatched` lists it and stderr says
 `modern-tara: warning: --files <p> matches nothing`. Only when every pattern
@@ -106,7 +160,7 @@ scanning nothing. A plain path that does not exist is always an error.
 |---|---|---|
 | `0` | no findings | no finding with `kind: "modern"` and `confidence: "high"` (other findings are warnings) |
 | `1` | at least one finding (any kind) | at least one `modern` + `high` finding |
-| `2` | tool error, or a stack failed and nothing was found | tool error, or a stack failed, or a stack with touched files was `skipped` or left a touched file unscanned (see below), and no `modern` + `high` finding was found |
+| `2` | tool error, or a stack failed and nothing was found | tool error, or a stack failed, or a stack with touched files was `skipped`, left a touched file unscanned or was left out by `--stacks` (see below), and no `modern` + `high` finding was found |
 
 `needs-newer`, `baseline` and every `low` finding never stop the gate; they
 are still in the JSON and in the counts. A finding an active waiver covers is
@@ -114,7 +168,7 @@ never counted, with or without `--gate` ([Waivers](#waivers)). With `--gate` the
 `modern-tara: gate passed` (exit 0) or
 `modern-tara: gate stopped (<n> high-confidence modern findings)` (exit 1);
 an exit 2 caused by stacks prints
-`modern-tara: gate failed (<stack> error, <stack> skipped, <stack> <n> unscanned; ...)`.
+`modern-tara: gate failed (<stack> error, <stack> skipped, <stack> <n> unscanned, <stack> <n> left out by --stacks; ...)`.
 
 **No false green.** Under `--gate`, a stack that has at least one touched
 file and ends `skipped` (tool missing, `js/node_modules` missing) or leaves a
@@ -126,18 +180,43 @@ stylelint, @eslint/css or PSScriptAnalyzer could not parse (a fatal parse
 error is an unscanned file, never a clean one and never a finding; a missing
 module (`using module`) or type in PowerShell is only a note, and a file ruff
 cannot read, such as one that is not UTF-8, is unscanned), a file
-over 8 MiB or unreadable, every file of a skipped stack, and the files of a
-workspace or project whose tool did not finish. `--allow-skipped
-<stack,...|all>` (every name is checked like `--stacks`, also next to `all`) accepts skipped and
-unscanned for those stacks; it never accepts an `error`, which stays exit 2
+over 8 MiB or unreadable, a file the temp copy cannot hold (see below), every
+file of a skipped stack, and the files of a workspace or project whose tool
+did not finish. A stack with touched files that `--stacks` left out stops
+the gate the same way: its files were never scanned. `--allow-skipped
+<stack,...|all>` (every name is checked like `--stacks`, also next to `all`) accepts skipped,
+unscanned and left out for those stacks; it never accepts an `error`, which stays exit 2
 as before. A stack with no touched file never fails. Without `--gate` the exit
 codes stay as in the table; the same facts are reported. Changed files
 under `vendor/`, `testdata/`, `_`/`.` folders or `//go:build ignore`
 (Go) are left out by design and are not unscanned.
 
+**Files the copy cannot hold.** Before any stack runs, every changed file
+whose path the temp copy cannot hold is unscanned for its stack, with the
+reason, and never written: a name Windows does not allow (`< > : " \ | ? *`,
+control characters, a name ending in a dot or a space, a device name such as
+`CON`, `NUL`, `COM1`, also with an extension), and, when the temp folder's
+file system ignores letter case (Windows, macOS by default; a probe file
+tells), a path that only case tells apart from another file or folder of the
+source (`Mod.py` and `mod.py`: both would land in one file, one scanned with
+the other's text). A `:` is a plain name character on Linux and macOS. A
+changed file whose copy fails to write is unscanned the same way
+(`not copied: <error>`). Not covered: two names that differ only in Unicode
+normalization (NFC/NFD), which macOS also takes for one.
+
 Changed files no stack takes (`.html`, `.scss`, no extension, ...) are
 counted in `no_stack` and on stderr (`modern-tara: <n> changed file(s) match
 no stack (html 2, scss 1)`); they never fail anything.
+
+**Line numbers.** A finding's `line` is git's line (counted at `\n`), which
+is also what the changed lines are. Some tools count more line breaks, so on
+a file that holds one their line is moved back to git's before it is matched
+to the changed lines: ruff and the PowerShell tokenizer also break at a lone
+CR, @eslint/css (CSSTree) at a lone CR and form feed, ESLint (acorn/espree,
+TypeScript) at a lone CR, U+2028 and U+2029, and Roslyn (`dotnet format`) also
+at U+0085. rustc, `go vet`, stylelint (PostCSS) and ast-grep (tree-sitter)
+count `\n` like git. Every tool counts `\r\n` once. `column` stays the tool's,
+counted from where the tool's line starts.
 
 The summary counts findings per kind and confidence, per stack and in total:
 
@@ -152,7 +231,7 @@ modern-tara: gate stopped (2 high-confidence modern findings)
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.6.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.7.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -168,7 +247,8 @@ modern-tara: gate stopped (2 high-confidence modern findings)
                "entries": [ { "index", "rule", "paths", "stack", "reason", "card", "expires",
                               "status": "active|expired", "matched" } ] },
   "warnings": [],
-  "no_stack": { "files": 3, "extensions": { "html": 2, "(none)": 1 } } }
+  "no_stack": { "files": 3, "extensions": { "html": 2, "(none)": 1 } },
+  "excluded": { "files": 2, "stacks": { "rust": 2 }, "left_out": [ "rust" ] } }
 ```
 
 `rules` lists the rule ids that ran, from the same constants the stack passes
@@ -181,6 +261,10 @@ stack. `change.merge_base` is true for `--range a...b` (`from` is then the
 merge base).
 
 `change.unmatched` is there only when a `--files` glob matched nothing.
+`excluded` counts the changed files of the stacks `--stacks` left out, per
+stack (`{"files": 0, "stacks": {}, "left_out": []}` without `--stacks`);
+`left_out` names the stacks among them that `--allow-skipped` does not name,
+the ones that stop `--gate` (exit 2).
 `warnings` holds the texts of the warning lines stderr prints, without their
 `modern-tara: warning: ` prefix (also under `--quiet`).
 
@@ -219,10 +303,19 @@ with `ignoreDisables`, and clippy gets every reported lint (and the
 `--force-warn`, so `#[allow]`, `#[expect]` and `deny` do not change them.
 Waivers in `modern-tara.toml` are the only sanctioned suppression.
 PSScriptAnalyzer runs with `-IncludeSuppressed`, so `[SuppressMessageAttribute]`
-does not hide a finding either. `dotnet format` still honours its own
-suppressions: a `#pragma warning disable` (or `[SuppressMessage]`) hides the
-Roslyn findings (IDE, CA) on the lines it covers; only the ast-grep catalogue
-rules still see those lines.
+does not hide a finding either. `dotnet format` still honours the
+suppressions in the code: a `#pragma warning disable` or a
+`[SuppressMessage]` (also `[assembly: SuppressMessage]`, as in
+`GlobalSuppressions.cs`) hides the Roslyn findings (IDE, CA) it covers; only
+the ast-grep catalogue rules still see those lines. The project-level
+switches do not hide them: in the copy, `NoWarn`, `EnableNETAnalyzers=false`,
+`RunAnalyzers=false`, `WarningLevel` 0, a ruleset (`CodeAnalysisRuleSet`),
+`AnalysisLevel` `none` and a `dotnet_diagnostic.<id>.severity` in an
+`.editorconfig` or `.globalconfig` are overridden for the reported IDs (see
+the C# part of [Stacks](#stacks)). A style option the repository's
+`.editorconfig` sets still wins over the tool's preference:
+`csharp_style_namespace_declarations = block_scoped` there means no IDE0161
+for those files.
 
 ## Waivers
 
@@ -300,19 +393,26 @@ classic-scripts = ["public/**/*.js", "kiosk/*.js"]
 ```
 
 The globs follow the `paths` rules. A matching `.js` or `.jsx` file is parsed
-with `sourceType: "script"`, and `unicorn/prefer-module`,
-`unicorn/prefer-top-level-await` and `unicorn/prefer-import-meta-properties`
-are not run on it; every other rule is. Each file's entry in the stack's
-`pins.files` has `type` (the package kind, as before) and `sourceType` (the
-kind it was parsed as). `.mjs`, `.cjs` and TypeScript files keep their own
-kind even when a glob matches (the stack message counts them). A file in the
-list that only parses as an ES module is linted as a module with every rule,
-the three included, and raises the warning `<file> is in classic-scripts but
-parses only as an ES module`, so a too-broad glob cannot hide a module's
-findings. This is a fact about the files, not a waiver:
-no reason, no expiry. It is always read from the scanned source's
-`modern-tara.toml`; `--no-waivers` and `--waivers` leave it alone, and a
-`[js]` table in a `--waivers` file is refused.
+with `sourceType: "script"`, and `unicorn/prefer-top-level-await` and
+`unicorn/prefer-import-meta-properties` are not run on it; every other rule
+is. `unicorn/prefer-module` still runs, but only its `require`, `module`,
+`exports`, `__dirname` and `__filename` findings count there (a `'use strict'`
+directive is fine in a classic script): a listed file that uses them is
+CommonJS, not a classic script, so it keeps its `prefer-module` finding and
+raises the warning `<file> is in classic-scripts but uses
+require/module/exports/__dirname (CommonJS): unicorn/prefer-module still
+applies`. Each file's entry in the stack's `pins.files` has `type` (the
+package kind, as before) and `sourceType` (the kind it was parsed as), and
+the stack's `pins.classic-scripts` lists each entry that applied (`entry`, its
+1-based position, `pattern` and `files`), as the report lists waivers.
+`.mjs`, `.cjs` and TypeScript files keep their own kind even when a glob
+matches (the stack message counts them). A file in the list that only parses
+as an ES module is linted as a module with every rule and raises the warning
+`<file> is in classic-scripts but parses only as an ES module`, so a
+too-broad glob cannot hide a module's findings. The list describes files;
+it is not a waiver, so it is always read from the scanned source's
+`modern-tara.toml`: `--no-waivers` and `--waivers FILE` leave it alone (a
+`[js]` table in a `--waivers` file is refused).
 
 ## Rule selection
 
@@ -333,7 +433,8 @@ Kept from the reviewed sets: `PSAvoidUsingWMICmdlet` (WMI → CIM cmdlets),
 `PSUseCompatibleSyntax` (baseline), ESLint `no-var`, `prefer-template`,
 `object-shorthand` (ES2015 constructs), `prefer-object-has-own` (ES2022),
 stylelint `color-function-notation`, `media-feature-range-notation`, the five
-`*-no-vendor-prefix` rules (standard over prefixed), `plugin/use-baseline`.
+`*-no-vendor-prefix` rules (standard over prefixed; `high` only when the
+unprefixed form is Baseline for the file, see [CSS](#stacks)), `plugin/use-baseline`.
 stylelint `declaration-block-no-redundant-longhand-properties` stays only for
 shorthands newer than their longhands (`inset`, `inset-block`, `inset-inline`,
 `margin-block`, `margin-inline`, `padding-block`, `padding-inline`, `gap`,
@@ -365,9 +466,8 @@ its fix is longer and clashes with `redundant_closure`.
 Known limits. CA1829 (`Count()` instead of the `Count` property) also fires on
 a custom type's own `Count` property, a Roslyn limitation; its fix is
 mechanical for the common case, so it stays `high`. The ES2023 check
-(`no-array-sort`, `no-array-reverse`) reads only the `compilerOptions.target` of
-the nearest `tsconfig.json`, not `references`, `extends` or `lib`, so a target
-set elsewhere is not seen; these findings are always `low`.
+(`no-array-sort`, `no-array-reverse`) is the tsconfig `lib` check of every ES
+API rule (see [JS/TS](#stacks)); these findings are always `low`.
 
 **PowerShell adds nothing.** No PSScriptAnalyzer rule replaces long code with a
 shorter construct: its rules are about correctness, security, naming, aliases
@@ -377,48 +477,180 @@ style.
 ## Stacks
 
 **C#** (`.cs`). Pins: nearest `*.csproj`, then the `Directory.Build.props` chain
-(`TargetFramework(s)`, `LangVersion`, `AnalysisLevel`), then `global.json`. The
-touched projects and their `ProjectReference` closure are copied twice, along
-with the props, `nuget.config` and `.editorconfig` above them. A
-`modern-tara.slnx` is generated and restored in each copy. The two copies then
-run in parallel: `dotnet format style` with IDE0019 IDE0020 IDE0028 IDE0038
-IDE0041 IDE0066 IDE0078 IDE0083 IDE0161 IDE0290 IDE0300-IDE0306 IDE0330
-IDE0360 IDE0090 IDE0057 IDE0056 IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, and
-`dotnet format analyzers` with CA1510 CA1511 CA1512 CA1513 CA1839 CA1854
-CA1860 CA1863 CA1870 CA1877 CA2263 SYSLIB1045 SYSLIB1054 CA1829 CA1865 CA1866
-CA1847 CA1858 CA1872 (all present in the .NET 10 and .NET 11 SDKs). A section appended to the copy's root `.editorconfig`
-sets these IDs to `suggestion` and picks the modern style options (for
-example, file-scoped namespaces). A closer `.editorconfig` still wins. Messages
-are in English because of `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`.
+(`TargetFramework(s)`, `LangVersion`, `AnalysisLevel`), then `global.json`.
+The MSBuild files are read as MSBuild reads them: comments are no
+definitions, the last unconditioned definition wins (one with a `Condition`,
+or inside a conditioned `PropertyGroup` or a `When`, only fills a gap), an
+empty value unsets, and a set `TargetFramework` is the one framework built
+even when `TargetFrameworks` is set too (MSBuild cross-targets only when
+`TargetFramework` is empty). The global.json is the nearest at or above the
+touched project's folder (the shallowest one when touched projects differ,
+with a note), read like the .NET host reads it: comments are fine, but a
+trailing comma makes it invalid, the host ignores it, and it pins nothing.
+It is put at the copy's root when an installed SDK satisfies its
+`rollForward` (without one, `latestPatch`: the same feature band, `10.0.4xx`,
+with a patch at least as high); otherwise its `sdk` section is left out, and
+so is that of every other global.json the copy holds (the MSBuild SDK
+resolver reads the one nearest each project), while `msbuild-sdks` (the
+versions of project SDKs such as MSTest.Sdk or Traversal) stays; a copied
+global.json that is not JSON even with comments allowed goes whole.
+`message` says the copy runs on the installed SDK. The
+touched projects and their
+`ProjectReference` closure are copied twice, along with the props,
+`nuget.config` and `.editorconfig` above them. A `modern-tara.slnx` is
+generated and restored in each copy. The two copies then run in parallel:
+`dotnet format style` with IDE0019 IDE0020 IDE0028 IDE0038 IDE0041 IDE0066
+IDE0078 IDE0083 IDE0161 IDE0290 IDE0300-IDE0306 IDE0330 IDE0360 IDE0090
+IDE0057 IDE0056 IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, and `dotnet format
+analyzers` with CA1510 CA1511 CA1512 CA1513 CA1839 CA1854 CA1860 CA1870
+CA1877 CA2263 SYSLIB1045 SYSLIB1054 CA1829 CA1865 CA1866 CA1847 CA1858
+CA1872 (all present in the .NET 10 and .NET 11 SDKs). `dotnet format`
+reports only diagnostics that have a code fix, so CA1863 (`CompositeFormat`,
+no fix) is not run: it reported nothing on SDK 10.0.404 or 11.0.100.
+
+The tool's files sit in the copy's `.modern-tara/` folder.
+`modern-tara.globalconfig` (`is_global`, `global_level = 1000000`, above a
+repository `.globalconfig`'s default 100) sets these IDs to `suggestion` and
+picks the modern style options (for example, file-scoped namespaces;
+collection expressions only where the types match exactly,
+`when_types_exactly_match`, because on a looser match such as
+`IEnumerable<int> e = new List<int> { 1 }` the expression builds another
+runtime type); every
+`.editorconfig` of the copy also ends with the severities, because an
+`.editorconfig` severity beats a global config. A nested `.editorconfig`
+with `root = true` therefore cuts nothing off, and a style option the
+repository sets in an `.editorconfig` still wins. `modern-tara.targets`
+joins every project through the `CustomAfterMicrosoftCommonTargets`
+environment variable (`modern-tara.crosstargeting.targets` through
+`CustomAfterMicrosoftCommonCrossTargetingTargets`), which MSBuild imports
+after the project's own Directory.Build.targets; that file stays as it is,
+and a value the caller's environment already had is imported from the
+tool's file. The targets add the global config to the compilation, set
+`EnableNETAnalyzers` and `RunAnalyzers` to true, clear `CodeAnalysisRuleSet`,
+raise `WarningLevel` 0 to 4 and remove the reported IDs from `NoWarn` (any
+case, `;` or `,` lists), at evaluation and again just before `CoreCompile`.
+
+After the restore, `dotnet msbuild` asks each copied project (each framework
+of a multi-targeting one) for its `Compile` items and its
+`ProjectAssetsFile`. A changed `.cs` file no framework of its project
+compiles (a `<Compile Remove>` or a condition leaves it out) is unscanned;
+so is every changed file of a project MSBuild cannot evaluate, except the
+files `dotnet format` reported on (it still loads a project with a missing
+import). `dotnet format --no-restore` skips a project without
+`project.assets.json` ("Required references did not load ... Run `dotnet
+restore`") and exits 0, so when the restore fails, `message` says so and
+the files of every touched project whose closure has a project without
+that file in the copy are unscanned: a `net11.0` project on SDK 10, for
+example. An offline NU1301 or an unknown package (NU1101) still writes the
+assets file, so those projects are analysed (package types stay
+unresolved). A project `dotnet format` names in that message makes the
+files of every touched project that references it unscanned; a name that is
+none of theirs makes every touched project's files unscanned. `dotnet
+format` runs with `--verbosity diag`, which prints each project whose
+design-time build failed while the workspace loaded ("Msbuild failed when
+processing the file '...' with message: ..."; the default verbosity says only
+"Warnings were encountered while loading the workspace", and the exit code
+stays 0). Such a project can load without its references or documents, so
+the files of every touched project whose closure holds it are unscanned and
+`message` has the error. This is conservative: an `<Error>` in a target before
+`CoreCompile` or reference resolution also counts, although `dotnet format`
+was seen to analyse such a project anyway. An exit code other than 0 or 2
+(`--verify-no-changes` found something) fails the stack. When the changed
+files do not fit on one command line, `dotnet format` runs on the whole
+solution without `--include` (`message` says so; findings are still cut to
+the changed lines).
+
+`dotnet format` analyses a file once per target framework of its project, so
+`netstandard2.0;net10.0` reports a shared file twice. Each finding is kept
+once; one that fewer of the file's frameworks report than compile it (MSBuild
+lists them per framework, else the project's `TargetFrameworks`) needs an API
+or language version the lowest framework lacks, as CA1510's
+`ArgumentNullException.ThrowIfNull` is missing from netstandard2.0: it is
+`needs-newer`, `upgrade.pin` `TargetFramework`, `from` the lowest framework
+and `to` the highest. A style rule that needs only a language version (an
+IDE rule other than IDE0056, IDE0057, IDE0330, IDE0303 and IDE0304, which
+also need an API) is missed there only because that framework's default C#
+version is older (7.3 for .NET Framework and netstandard2.0, 8 for
+netstandard2.1 and .NET Core 3.x, major + 4 from .NET 5): when the project
+sets no `LangVersion` and that default is below the rule's C# version, the
+pin is `LangVersion`, `from` `default (7.3 for netstandard2.0)`, `to` the C#
+version the rule needs (`<LangVersion>` in the project). A finding on a line
+inside an `#if` block that fewer frameworks report than compile the file
+stays `modern` but `low` (with a note), since that line may be compiled for
+some frameworks only. Without
+ast-grep every changed `.cs` file is unscanned (the catalogue rules did not
+run); a tool home without C# catalogue rules makes the stack an error.
+Messages are in English because of `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`
+(`dotnet format` follows the OS culture and ignores `DOTNET_CLI_UI_LANGUAGE`).
+In that mode MSBuild cannot tell that `Strings.tr.resx` is culture-specific
+and embeds it as a neutral resource; the build still succeeds and what the
+projects compile, and so what is analysed, does not change. In that mode a
+package's satellite cultures (`cs`, `de`, ... in MSTest's packages) are "not
+recognized by .NET" and the design-time build would report a load failure,
+so the copy also runs with `SatelliteResourceLanguages=en` (an MSBuild
+property from the environment; a project's own value wins): only English
+satellites are resolved, which changes nothing that is analysed.
 `newest` (.NET 11 / C# 15) comes from a constant table; when `dotnet
 --list-sdks` has no SDK 11 or newer, `message` says the C# 15 checks need it
 (catalogue only), and no C# needs-newer findings come from the tools. An
 IDE0090 finding on a file and line another finding already reports is
 dropped.
 The IDE rules report without any `.editorconfig` severity, except IDE0161
-(needs `file_scoped`). `--no-restore` works on a project that was never
-restored, but package types stay unresolved, so the restore runs in the copy
-(about 2 s with a warm NuGet cache). A combined `dotnet format` run is not
-used: its whitespace pass shifts the line numbers.
+(needs `file_scoped`). The restore runs in the copy (about 2 s with a warm
+NuGet cache), the `Compile` listing adds about 3 s to the style copy. A
+combined `dotnet format` run is not used: its whitespace pass shifts the
+line numbers.
 
 **Rust** (`.rs`). Pins: nearest `Cargo.toml`, with workspace inheritance
-(`edition`, `rust-version`). The workspace and its path dependencies are
-copied, but `rust-toolchain*` is left out, so rustup never installs anything.
-The tool runs `cargo clippy --message-format=json --workspace --all-targets --keep-going -- --force-warn <groups and lints>`
+(`edition`, `rust-version`). The workspace and its path dependencies (including
+`[patch]` and `[replace]` paths outside it) are copied, together with any
+`clippy.toml` or `.clippy.toml` above a sub-workspace root, but `rust-toolchain*` is
+left out, so rustup never installs anything.
+The tool runs `cargo clippy --message-format=json --workspace --all-targets --keep-going -- --cap-lints warn --force-warn <groups and lints>`
 (`--workspace`: every member of a workspace whose root is also a package).
+`--cap-lints warn` keeps a deny-by-default lint (clippy's `correctness` group,
+for example `absurd_extreme_comparisons`) from becoming a build error: it is
+only a warning and the file is scanned. A real compile error is still an
+error and leaves the workspace's files unscanned.
+**Every pin is the pin of the crate that holds the file**, never the oldest
+of the workspace: the catalogue's `rust-version` check, the `from` of an
+`incompatible_msrv` finding and the choice between an `edition` and a
+`rust-version` upgrade in the raised run are all made per crate (a
+`clippy.toml` `msrv` is the nearest one above the crate; it wins over
+`rust-version`). `pins.workspaces.<root>.edition` and `rust-version` in the JSON
+are the oldest of the touched crates and are for information only; each crate's
+own pins are in `crates`.
 It reports only modern-idiom lints: `WARN`, every `manual_*` lint,
 `MODERN_EXTRA` and `SHORTENING` in `src/stacks/rust.rs` (map_unwrap_or,
 io_other_error, legacy_numeric_constants, question_mark, ptr_as_ptr, …; the
 shortening lints are listed under [Shortening rules](#shortening-rules)), and
 any message that mentions stabilization or MSRV. A second copy gets `rust-version` raised to the
-toolchain version and edition 2024 (if older), and clippy msrv is removed.
+newest Rust (the larger of the installed toolchain's version and `NEWEST_RUST`)
+and edition 2024 (if older), and clippy msrv is removed. That run passes
+`--ignore-rust-version` to cargo, because cargo refuses a `rust-version` above
+the installed `rustc` ("requires rustc 1.101") and every needs-newer finding
+would otherwise be lost on an older toolchain.
 `clippy::incompatible_msrv` in the base run is `needs-newer`, with
 `rust-version` raised to the version the lint names. Findings that appear only
 in the raised run are `needs-newer`, and `message` says how many there were.
-If the raised copy fails to compile, `message` says that instead.
+If the raised copy fails to compile (for example edition 2024 on a toolchain
+older than 1.85, or code that uses a word edition 2024 reserves), `message`
+says so and so does a `warnings` entry (`rust: the raised copy (...) of <root>
+did not compile, so there are no needs-newer findings: ...`), so it is never
+silent; the base findings are unaffected and the exit code does not change.
+A raised run that cannot run at all (a timeout, a manifest that cannot be
+rewritten, a copy that cannot be made) fails the stack (exit 2).
+The ast-grep catalogue is part of the scan: a missing ast-grep, a missing
+`rules/rust.yml` (or one without a `rust-version` rule) or a catalogue copy that
+cannot be made makes the stack `error` (exit 2 under `--gate` unless a
+high-confidence `modern` finding already stops it), never a clean pass.
 A `.rs` file with no `Cargo.toml` above it is unscanned (catalogue rules
-only). `collapsible_if` is collected in both runs but reported only when the raised
-run alone shows it: that means let chains (edition 2024, Rust 1.88). Clippy
+only). `collapsible_if` is collected in both runs and reported only for a `let`
+chain (clippy's suggestion writes `if let ... &&`; a plain nested `if` is a style
+lint and is never reported). It is `needs-newer` when the raised run alone shows
+it, and `modern` (high) when the base run already shows it: the crate's edition
+is 2024 and its `rust-version` (or, without one, the toolchain) is 1.88 or newer.
+Clippy
 will not collapse an `if` whose block contains a comment. `CARGO_TARGET_DIR`
 is the [cache](#cache) folder for `fnv(repo|rust|workspace)`, with
 `CARGO_INCREMENTAL=0`. Local-crate artifacts older than the run are pruned,
@@ -428,8 +660,37 @@ reaches (a stray script next to `main.rs`) is not compiled by clippy, so only
 the ast-grep catalogue rules see it; the report does not list it as unscanned
 when a `Cargo.toml` is above it.
 
-**Python** (`.py .pyi`). Pins: nearest `pyproject.toml` `requires-python`,
-else `.python-version`, else unknown (assumed 3.15). The tool runs
+**Python** (`.py .pyi .pyw`). Pins, in this order (the first that applies to the
+file wins; `pins.requires-python` in the JSON shows the one used):
+
+1. `target-version` of the ruff config ruff itself would load for the file:
+   in the nearest folder (from the file's own up) that has a `.ruff.toml`, a
+   `ruff.toml` or a `pyproject.toml` with a `[tool.ruff]` table, in that order
+   inside one folder (checked against ruff 0.17.6, whose docs say
+   `target-version` "takes precedence over `requires-python`"); `extend` to
+   another file inside the repository is followed (at most 8 deep). That config
+   decides alone: ruff does not merge in a farther one. A config without a
+   readable `target-version` (`py38`, `py312`) gives no pin, and the next
+   sources apply. ruff does not read `.python-version`, so this pin is only
+   needed because the scan runs `ruff --isolated`, which also drops the
+   project's `[tool.ruff]`.
+2. folder by folder, nearest first, and in each folder in this order:
+   `pyproject.toml` `project.requires-python`; `[tool.poetry.dependencies]
+   python` (`^3.8`, `~3.9`, `~=3.9`, `>=3.8,<4.0`, `>=3.8 <4`, `3.11.*`, `3.11`,
+   `^3.9 || ^3.11`, or `{ version = "..." }`; the lowest lower bound, and no pin
+   when it has none, like `*` or `<4`); `setup.cfg` `[options] python_requires`;
+   `.python-version`.
+3. otherwise unknown (assumed 3.15).
+
+`upgrade.pin` names the source: `ruff target-version` (with `to` like
+`py312`), `requires-python`, `poetry python`, `setup.cfg python_requires` or
+`.python-version` (the last four with `to` like `>=3.12`). The catalogue's
+`asyncio.gather` rule uses the same pin; it reaches `.pyw` files and
+upper-case extensions too (`sgconfig.yml` `languageGlobs`: ast-grep alone
+would skip them without a word). A missing ast-grep, a missing
+`rules/python.yml` (or one without a `requires-python` rule) makes the stack
+`error`, never a clean pass; a failed needs-newer ruff pass is a `warnings`
+entry, not a silent note. The tool runs
 `ruff check --no-cache --isolated --ignore-noqa --select UP,FURB,PTH,SIM,PERF101,PERF102,PERF401,PERF403,C4,RUF005,RUF015,RUF017,PLR1714,PLR1730,PLR1733,PLR1736,FLY002,E902 --target-version pyXY`
 with no `--preview`, then the same at `py315`. Findings that only the newer
 targets show are `needs-newer`. `to` is the first target that shows them,
@@ -438,10 +699,44 @@ the [shortening rules](#shortening-rules): `high` only with a `safe` fix. E902 (
 a file ruff cannot read (for example Windows-1254 bytes, which are not UTF-8,
 ruff's `Failed to lint ... not valid UTF-8`) is an unscanned file.
 
-**JS/TS** (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`). Pins: nearest
-`package.json` (`engines.node`, `type`, `browserslist`) and `tsconfig.json`.
-ESLint runs through `js/modern-tara.mjs` with the tool-owned flat config
-`js/modern-tara.eslint.mjs`, which never loads a repository config. The rules:
+**JS/TS** (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`, and the `<script>` blocks
+of `.vue .svelte .astro`). Pins: nearest `package.json` (`engines.node`,
+`type`), the nearest `tsconfig.json` as TypeScript resolves it (`extends`
+included: `target`, `lib`, `module`, `allowJs`, `checkJs`; when that config
+does not take the file, as a create-vite `files: []` solution config with
+`references` does not, the first referenced config that takes it, breadth
+first, `.vue`/`.svelte`/`.astro` included), and browserslist (see below). ESLint runs through `js/modern-tara.mjs` with the tool-owned flat
+config `js/modern-tara.eslint.mjs`, which never loads a repository config. A
+file under `node_modules/` or `.git/` that is passed in is linted like any
+other (ESLint's default ignores are lifted); a file ESLint still returns no
+result for, or ignores, is unscanned with ESLint's reason.
+
+Component files go to their own parsers: `vue-eslint-parser` (`<script>` and
+`<script setup>`), `svelte-eslint-parser` (with `svelte`) and
+`astro-eslint-parser` (frontmatter and template); a `<script lang="ts">` block,
+the Astro frontmatter and Astro's bundled client `<script>` blocks (lifted out
+by a processor, with everything else blanked so lines and columns stay the
+file's own) go to typescript-eslint's parser. Astro bundles only a
+`<script>` with no attribute other than `src`
+([script processing](https://docs.astro.build/en/guides/client-side-scripts/#script-processing));
+any other attribute (`is:inline`, `type="module"`, `defer`, `data-*`, a
+spread) leaves it as written, so it is linted as plain JavaScript: a classic
+script (no `prefer-module`, `prefer-top-level-await`,
+`prefer-import-meta-properties`) unless `type="module"`; a `define:vars`
+script is always a classic one (Astro wraps it in a function). A `src=`
+script, a non-JavaScript `type` and a commented-out script are not code.
+Script tags are found by the Astro compiler's own template parser (through
+`astro-eslint-parser`), so a `<script` or `<!--` inside a string or an
+expression is not markup, and a capitalised `<Script>` is a component, not a
+script; a template it cannot read (or stops reading early), a `<script>`
+whose `type` is an expression, a mixed-case `<sCript>` or a `<script>` inside
+an `is:raw` element (written out as it is, but read as text) leaves the file
+unscanned. They get the same rules as JS, without type information (the four
+type-aware typescript-eslint rules are skipped and the stack message counts
+the files) and without es-x;
+`prefer-top-level-await` is off in `.vue` and `.svelte` (await in a component
+script makes a Vue component async, needing `<Suspense>`, and is experimental
+in Svelte). A component that does not parse is unscanned. The rules:
 
 - unicorn (`prefer-module` is reduced to one finding per file: its first use on
   a changed line, with the number of uses): prefer-at, prefer-structured-clone,
@@ -464,14 +759,70 @@ ESLint runs through `js/modern-tara.mjs` with the tool-owned flat config
   `node_modules` through a read-only `ts.sys` overlay.
 - core: prefer-object-has-own, no-var, prefer-template, object-shorthand.
 
-`RULES` in `src/stacks/js.rs` maps each rule to the first Node version that
-supports it. Above the lower bound of `engines.node` the finding is
-`needs-newer` (`to: "26"`). TS syntax rules stay `modern`, because tsc
-compiles them down. no-array-sort and no-array-reverse need ES2023: they are
-`needs-newer` below Node 20, and in a TypeScript file whose nearest tsconfig
-`compilerOptions.target` is below ES2023 (`upgrade.pin` is `tsconfig target`,
-`to` `ES2023`; only the nearest tsconfig's own `target` is read: not `extends`,
-`references` or `lib`).
+`RULES` in `src/stacks/js.rs` gives each rule the first Node version that
+supports it, the ES edition of TypeScript's `lib` it needs, and the BCD keys of
+what it suggests. A finding is `needs-newer` when the first of these pins is
+below it, in this order, and `modern` otherwise:
+
+1. `engines.node`: its lower bound (npm's semver range grammar: `||`, hyphen
+   ranges, `^`, `~`, `x`, `>=`, `>`, `<`, spaces; `>20` is 21.0.0) below the
+   rule's Node version (`to: "26"`). TS syntax rules are exempt: tsc compiles
+   them down. So is browser code: an Astro client script, and a `.vue` or
+   `.svelte` script unless the nearest `package.json` lists a framework that
+   renders components on the server (`nuxt`, `@sveltejs/kit`, `astro`,
+   `vike`, `vite-plugin-ssr`, `vitepress`, `vuepress`, `@vuepress/core`,
+   `vite-ssg`, in any dependency list); the
+   Astro frontmatter runs on Node and is limited.
+2. The tsconfig, for a file tsc checks (TS, a `lang="ts"` component, Astro, JS
+   with `allowJs` and `checkJs`): an ES API (`.at()`, `Object.hasOwn` ES2022,
+   `replaceAll` ES2021, the ES2023 copy methods, ...) above the `lib` (or the
+   default lib of `target`) is tsc's TS2550, so `upgrade.pin` is `tsconfig lib`
+   (from the list) or `tsconfig target`, `to` the edition (`ESNext` above
+   ES2025). Iteration syntax (spread, for-of) needs target ES2015.
+   Top-level await needs `module` es2022/esnext/system/node16+/preserve and
+   target ES2017 (TS1378), `import.meta` `module` es2020 or newer (TS1343):
+   `upgrade.pin` is `tsconfig module` or `tsconfig target`.
+3. The module kind of plain CommonJS JS: top-level await and `import.meta`
+   are syntax errors there, so `upgrade.pin` is `package.json type`
+   (`commonjs` to `module`), or `file extension` (`.cjs` to `.mjs`).
+4. browserslist (not for TS syntax rules, which tsc lowers): a target that
+   lacks one of the rule's BCD keys.
+
+tsc emits CommonJS for a `.cts` file, and for a `.ts` (or an `allowJs` `.js`)
+under `module: commonjs`, or under `module: node16`/`nodenext` without
+`"type": "module"`: there `prefer-module`, `prefer-top-level-await` and
+`prefer-import-meta-properties` are not run (tsc rejects top-level await and
+`import.meta` in CommonJS output, TS1309 and TS1343). `pins.files.<file>.ts`
+shows what the driver read (`target`, `lib`, `libYear`, `module`, `cjs`,
+`topLevelAwait`, `importMeta`, `checked`). A tsconfig TypeScript cannot
+resolve (an `extends` package that is not installed) is named in the stack
+message, and the findings it would limit are `low`.
+
+browserslist is resolved by the `browserslist` package in Node, never by hand:
+the nearest `browserslist` file, `.browserslistrc` or `package.json`
+`browserslist` key at or above the file (never above the repository), its
+`production` section (else its default queries), then the queries to browser
+versions. For each finding the driver checks every target against the
+rule's BCD keys with web-features (`status.by_compat_key`, the first version
+of Chrome, Edge, Firefox and Safari, desktop and mobile); Samsung Internet,
+Opera, Android WebView, UC, QQ and KaiOS count as the Blink or Gecko version
+baseline-browser-mapping gives them. A target neither covers (Opera Mini,
+IE, BlackBerry, Baidu, a downstream version it does not list) is left out of
+the floor and named once in the stack message (`browserslist: no feature
+data, not evaluated: op_mini all`); the targets with data still form the
+floor (with `defaults`, KaiOS 2.5/3.0 as Gecko 48/84 keep `.at()`
+`needs-newer`).
+`upgrade.pin` is `browserslist`, `from` the queries and `to` the versions that
+have it (`safari 15.4`). `pins.files.<file>.browserslist` holds `config`,
+`queries` and `targets`; a config that does not resolve makes the findings
+it would limit `low`, with the error in the stack message.
+
+The JS catalogue (`rules/js.yml`) runs through ast-grep on the JS and TS
+files (ast-grep has no grammar for components). Nothing here passes
+silently: without ast-grep those files are unscanned (`ast-grep not found:
+...`); a missing `rules/js.yml`, or one without an `engines.node` rule, is a
+stack error; a scanned file the temp copy lacks is unscanned, and a pin file
+(package.json, tsconfig, browserslist config) the copy lacks is a stack error.
 
 eslint-plugin-es-x adds a `baseline` check for JS files. It covers ES2022+
 features only, from the per-feature table `ES_X` in `src/stacks/js.rs`, which
@@ -487,20 +838,47 @@ carry the same minimum in both tables, and a test checks this. The check is
 skipped when `engines.node` is missing, and for TS files (tsc lowers the
 syntax).
 
-**CSS** (`.css`; scss is not scanned). stylelint 17 with
-`js/modern-tara.stylelint.mjs`. These rules give `modern`:
+**CSS** (`.css .scss .less`, and the `<style>` blocks of `.vue .svelte
+.astro`, and their `style="..."` attributes; extensions in any case). stylelint 18 with
+`js/modern-tara.stylelint.mjs`; `.scss` is parsed by `postcss-scss`, `.less`
+by `postcss-less`, components by `postcss-html` (a `<style lang="scss">` or
+`lang="less"` block by those two). A `<style>` block in another language
+(`stylus`, `sass`) is not parsed, so the file is unscanned with that reason,
+as is a block postcss-html skips for any other reason (a `postcss-disable`
+comment); an empty `<style src="...">` holds no code and does not count.
+A file under `node_modules/` or `.git/` is linted like any other
+(`disableDefaultIgnores`), and a file stylelint returns no result for or
+ignores is unscanned. These rules give `modern`:
 color-function-notation (modern), media-feature-range-notation (context) and
 the five `*-no-vendor-prefix` rules; declaration-block-no-redundant-longhand-properties
-gives `modern` + `low` for the newer shorthands only. stylelint 17 has no core rule for logical
-properties, so @eslint/css `css/prefer-logical-properties` covers them (kind
-`modern`), as the CSS catalogue prescribes: its `allowProperties` and
-`allowUnits` options keep only `margin-left/right`, `padding-left/right`,
+gives `modern` + `low` for the newer shorthands only. A vendor-prefix finding is
+`high` only when stylelint's own fix gives a form that
+stylelint-plugin-use-baseline knows and finds Baseline at the file's
+`available` level, and that every browserslist target has; else `low`, since
+removing the prefix breaks a browser that still needs it
+(`-webkit-user-select`, `-webkit-backdrop-filter`, `-webkit-text-size-adjust`,
+`-webkit-box-decoration-break`, `-webkit-background-clip: text`). The old
+prefixed gradients (`-webkit-linear-gradient(top, ...)`, a different syntax)
+and `media-feature-name-no-vendor-prefix` (its fix,
+`min-device-pixel-ratio`, is no standard feature) are always `low`.
+Logical properties come from @eslint/css `css/prefer-logical-properties` in
+`.css` files (kind `modern`), as the CSS catalogue prescribes, and a stylelint
+rule of the same name and messages covers `.scss`, `.less` and `<style>`
+blocks, which @eslint/css does not parse (stylelint's own
+`property-layout-mappings` and `value-keyword-layout-mappings` have other
+rule ids and messages, so they are not used): the options keep only
+`margin-left/right`, `padding-left/right`,
 `border-left/right` (and their `-color`, `-style`, `-width`), `left` and
 `right` (`LOGICAL_PROPERTIES` in `src/stacks/js.rs`), `high` except `left` and `right`, which are `low` (a positioned box is often physical on purpose); `text-align:
 left|right` is `high`, other values (`float`, `clear`, `resize`, ...) are
 `low`; `width`, `height`, `top`, `bottom`, the other properties and the
 viewport units (`vh` → `dvh`, not `vb`, in the catalogue) are not reported. `plugin/use-baseline` gives `baseline`, with `available` taken from
-browserslist (`baseline widely|newly|<year>`), else `widely`. /css runs
+the browserslist queries (`baseline widely|newly|<year>`), else `widely`.
+browserslist is resolved as for JS (see above): a `modern` finding whose
+suggestion a target lacks (media range syntax before Safari 16.4, the
+space-separated `rgb()`, a logical property or shorthand) is `needs-newer`
+with `upgrade.pin` `browserslist`; `pins.files.<file>` holds `browserslist`
+and `available`. @eslint/css runs
 with `languageOptions.tolerant`, so modern syntax its parser rejects
 (`@custom-variant`, `@import "tailwindcss" source(none)`, CSS `if()`) does not make a
 file unscanned; stylelint's syntax errors still do.
@@ -512,18 +890,29 @@ a launcher in the repo (.cmd .bat .ps1 .xml .json … including UTF-16 task
 XML) that names the script within 3 lines of `pwsh` or `powershell.exe`
 decides; with no launcher the host is unknown. `ps/run-pssa.ps1` runs through
 `pwsh -NoProfile -NonInteractive -File`, never a command string built from
-paths. Rules: PSAvoidUsingWMICmdlet gives `modern`; PSUseCompatibleSyntax
+paths; a runner that is missing, does not finish or writes no readable
+output fails the stack and leaves every script unscanned. Rules:
+PSAvoidUsingWMICmdlet gives `modern` with `low` confidence (the CIM cmdlets
+return other objects, `CimInstance` without WMI methods, and reach remote
+hosts over WinRM instead of DCOM, so the fix is not behaviour-neutral);
+PSUseCompatibleSyntax
 gives `baseline`, with TargetVersions 7.0, 5.1, or both for an unknown host. A
 5.1 host adds a needs-newer note: PowerShell 7.7 is the newest stable. Only real
 syntax errors (`ParseError` records) make a file unscanned; `using module` of a
 module that is not installed (`ModuleNotFoundDuringParse`) and `TypeNotFound`
 become a note and the file is analysed. `[SuppressMessageAttribute]` does not
-hide findings (`-IncludeSuppressed`).
+hide findings (`-IncludeSuppressed`). `Invoke-ScriptAnalyzer` has no
+`-LiteralPath` and its `-Path` is a wildcard, so the runner passes
+`[WildcardPattern]::Escape(<file>)` (a file named `a[1].ps1` is analysed,
+not skipped); a file that `Test-Path -LiteralPath` does not find, or whose
+escaped path does not resolve to exactly that file, is unscanned, as is a
+changed file whose name the temp copy cannot hold. The runner works the
+same under pwsh 7 and Windows PowerShell 5.1.
 
 **Go** (`.go`). Needs Go 1.26 or newer, whose `go fix` (cmd/fix) has the
 modernizers; with an older Go or none the stack is `skipped`. Pins: the `go`
 line of the nearest `go.mod` (`go 1.26.0`, `go 1.22`; a go.mod without one
-counts as 1.16, as in Go). A module whose `go` line is newer than the
+counts as 1.16, as in Go; a go.mod the scan cannot read fails the stack). A module whose `go` line is newer than the
 installed toolchain fails with that reason. Each module is copied: go.mod,
 go.sum, `vendor/`, and every file in a folder that holds a .go file or below
 such a folder (so `//go:embed` finds its files). Nested modules stay out;
@@ -531,10 +920,17 @@ folders of local `replace` directives come along. When the nearest `go.work`
 at or above the module lists it in `use`, the copy also gets that go.work,
 its go.work.sum and every `use` module in the same layout, and `GOWORK` points
 at the copied go.work; otherwise `GOWORK=off`. Only changed files the go tool
-builds are analysed, by the tool and by the catalogue: changes under
-`vendor/` or `testdata/`, `_` or `.` names and `//go:build ignore` files are
+builds are analysed, by the tool and by the catalogue: what `./...` leaves
+out (a folder below a `vendor` folder at any depth, a `testdata` folder,
+folders and file names starting with `_` or `.`) and files excluded by
+`//go:build ignore` (without a `//go:build` line, by the legacy
+`// +build ignore`; `// +build` lines count as go/build reads them) are
 named in `message` and skipped, and `.go` files with no go.mod above them
-are not analysed at all (no catalogue either). `go list -e -json ./...` for
+are not analysed at all (no catalogue either). A generated file (go/ast's
+rule: a `// Code generated … DO NOT EDIT.` line in a comment before the
+package clause) is analysed with its package, but its findings, from vet
+and from the catalogue, are dropped, because go fix does not edit it;
+`message` says how many were skipped. `go list -e -json ./...` for
 the host GOOS says which changed files that build compiled (GoFiles,
 CgoFiles, TestGoFiles, XTestGoFiles), and only the packages holding them are
 vetted: `go vet -vettool=<GOTOOLDIR>/fix -json -buildtag=false
@@ -542,11 +938,18 @@ vetted: `go vet -vettool=<GOTOOLDIR>/fix -json -buildtag=false
 checks, not modernizers). The folders of the other changed files are listed
 and vetted again with GOOS=linux, then windows, then darwin (GOARCH=amd64,
 `CGO_ENABLED=0`), until each file is covered; `message` names the files no
-GOOS compiled. A package counts as analysed when vet printed its entry, even
-if its test variant failed. A package vet names as failed (a `# pkg` header,
-such as code that type-checks only on Linux) is retried under the next GOOS;
-the module fails only when no GOOS analysed any changed file, with each
-GOOS's error line. A file only a build tag or another GOOS includes
+GOOS compiled. vet analyses each package as two units, named exactly (never
+folded by a `_test` suffix: a folder `e2e_test` is a package of its own):
+`<ImportPath>` (GoFiles and TestGoFiles) and `<ImportPath>_test`
+(XTestGoFiles, which need the first). A unit with a JSON entry counts as
+analysed. A unit fails when a `# <id>` failure header names it and it has no
+entry (code that type-checks only on Linux), when an analyzer reports an
+`error` for it, or when the JSON stream is cut (then every package of that
+run fails); a failure header that names no listed unit (a dependency that
+does not compile) silences its dependents, so when fewer `{}` objects came
+than units without an entry, all of those fail. Failed units are retried
+under the next GOOS; the module fails only when no GOOS analysed any changed
+file, with each GOOS's error line. A file only a build tag or another GOOS includes
 (`//go:build integration`, `//go:build tools`, `x_freebsd.go`, `y_arm64.go`, `linux && arm64`)
 is then compiled by an extra pass for its (GOOS, GOARCH, `-tags`) combination, the fewest
 custom tags that satisfy the constraint (GOARCH is the host's on the host GOOS, else amd64, else the first one the GOOS has (js and wasip1: wasm; the pairs come from `go tool dist list -json`) unless the file names another, no cgo; a constraint that only negates, such as `!amd64 && !arm64` or `!windows && !linux && !darwin`, also tries a GOOS and a GOARCH it does not name: freebsd/netbsd/openbsd, 386, then arm, then the rest, whichever pair is valid);
@@ -556,17 +959,40 @@ no pass meets (`cgo`), is unscanned with the reason. A changed package go cannot
 track) is left out of vet and named in `message` with its error and what to
 do; the stack fails only when no changed package of the host pass loads. A
 finding's rule is `go/<analyzer>`, kind `modern`, confidence `high`, except
-`go/omitzero` and analyzers not in `ANALYZERS` (`low`). An `inline`
+`go/omitzero` and analyzers not in `ANALYZERS` (`low`). The rules listed as
+run are the analyzers `<GOTOOLDIR>/fix -flags` lists (the flags whose usage
+is `enable "<name>" analysis`, `buildtag` and `hostport` left out); an
+analyzer of `ANALYZERS` that this toolchain lacks is named in `message`. An `inline`
 diagnostic without a fix ("cannot inline call to ioutil.ReadFile ... into a
 file using go1.21") is not a finding: the inliner refuses std callees until
 the file's go line reaches the toolchain's, so the catalogue reports those
-calls with their real minimum, and an `inline` finding on a line one of the
-`INLINE_RULES` matched is dropped. A raised-only `inline` finding whose base
+calls with their real minimum, and an `inline` finding of a callee one of the
+`INLINE_RULES` covers (`Call of ioutil.ReadAll …`, `Constant reflect.Ptr …`)
+on a line that rule matched is dropped; another callee on the same line keeps
+its finding. The catalogue must run: a missing `rules/go.yml`, no ast-grep or
+a copy that cannot be made fails the stack, and a file the copy lacks is
+unscanned. A raised-only `inline` finding whose base
 pass refused the same std call as "declared using go1.<toolchain minor>"
-(the callee's import path is in `go list std`, read once per scan; only if
+(the callee's import path is in `go list std`; the inliner names the callee
+by its package's own name, so an aliased import such as `iu "io/ioutil"` or
+a dot import resolves to that path, a blank import never does, and when a
+module package of the same name is imported too, the call on the line
+decides; `go list std` is read once per scan; only if
 that fails, a path with no dot in its first element) is `modern` `high`, its
 message ending in "std replacement exists;
 go fix applies it once the go line reaches 1.<minor>", and is never stepped.
+When the callee is one an `INLINE_RULES` rule covers and the module's go line
+is below that rule's `min` (`ioutil.ReadAll` at `go 1.13`: `io.ReadAll` is Go
+1.16), it is `needs-newer` instead, `upgrade.pin` `go.mod go`, `to` that
+`min`, as the catalogue rule would be (the call the rule's pattern does not
+reach: a parenthesised callee, an aliased or dot import).
+Such a call never vanishes with the raised copy: when that copy cannot be
+made, does not load, reports errors or runs out of time, each refused std
+call it did not show is reported from the base pass's refusal (same rule,
+kind and confidence; a catalogued call, a generated file or a file the passes
+do not analyse excepted), its message adding why, for example "the newer-Go
+check could not run: its copy did not load, so this comes from go fix's
+refusal alone". The raised vet runs' own notes appear in `message`.
 When the `go` line is below the toolchain's minor, a second copy gets
 `go <toolchain version>` (`go 1.27.4`, the go.work too) without its
 `toolchain` line and runs the same passes (with `-mod=mod` unless the module
@@ -597,7 +1023,10 @@ the call sits in a function with parameters the closure may capture),
 `(std::time::)Duration::from_secs(x * 60 | 60 * x | x * 3600 | 3600 * x)` → `from_mins`/`from_hours` (1.91; no other `x * 60`;
 clippy's duration_suboptimal_units only fires on constants) (all high); Python
 `asyncio.gather` → `TaskGroup` (3.11, low); JS/TS axios / node-fetch → global
-`fetch` (low); Go (`metadata.gate: go`, read from go.mod) `ioutil.ReadAll/
+`fetch` (low); Go (`metadata.gate: go`, read from go.mod; a rule on
+`pkg.Name` text holds only in a file that imports the std package under its
+own name, never for a module package of that name, another alias, a dot or a
+blank import) `ioutil.ReadAll/
 ReadFile/WriteFile/NopCloser/TempFile/TempDir` → `io`/`os` and
 `ioutil.Discard` → `io.Discard` (1.16), `reflect.Ptr/PtrTo` →
 `Pointer/PointerTo` (1.18), `importer.For` → `importer.ForCompiler` (1.12),
@@ -621,7 +1050,12 @@ External tools are looked up on `PATH`, then in the usual install folders:
 `~/.local/bin` (ruff, ast-grep), `~/.cargo/bin` (cargo, rustc, ast-grep), and
 on Windows `%ProgramFiles%` (git, dotnet, node, pwsh, go), elsewhere
 `~/.dotnet`, `/usr/share/dotnet`, `/opt/microsoft/powershell/7`, `/usr/bin`,
-`/usr/local/go/bin`, `/usr/lib/go/bin`.
+`/usr/local/go/bin`, `/usr/lib/go/bin`. On Windows that is `<name>.exe`;
+only when neither `PATH` nor those folders have one, the first `PATH` folder
+with `<name>.bat` or `<name>.cmd` (the default PATHEXT order) is taken, so
+npm's `ast-grep.cmd` shim is found and a found `.exe` never changes. std runs
+a batch file through `cmd.exe` with its own quoting and refuses an argument it
+cannot quote.
 
 ## Cache
 
@@ -637,12 +1071,18 @@ then a cold run.
 `tools.toml` lists the exact version of each external tool: ruff, ast-grep,
 PSScriptAnalyzer (`[sha256]` holds the SHA-256 of every download), and the npm set
 (eslint, eslint-plugin-unicorn, eslint-plugin-es-x, typescript-eslint,
-typescript, @eslint/css, stylelint, stylelint-plugin-use-baseline), which must
-equal `js/package.json` (a test checks this). `modern-tara --version` prints a
+typescript, vue-eslint-parser, svelte-eslint-parser, svelte,
+astro-eslint-parser, @eslint/css, stylelint, stylelint-plugin-use-baseline,
+postcss, postcss-scss, postcss-less, postcss-html, browserslist, web-features,
+baseline-browser-mapping), which must equal `js/package.json` (a test checks
+this); `js/package-lock.json` pins every package with its integrity hash from
+registry.npmjs.org, and none has an install script. A js or css scan whose
+package is missing is `skipped` with the package's name. `modern-tara --version` prints a
 `warning:` line for each pinned tool whose installed version differs or is
 missing; the exit code stays 0. Rust, .NET, Node, git, pwsh and Go come from the
 machine (`go fix`'s cmd/fix ships with the Go toolchain, so there is no
-x/tools pin).
+x/tools pin). git must be 2.30 or newer (`rev-parse --end-of-options`): a
+scan in a git repository with an older git stops with exit 2 and says so.
 
 Install or repair the set for the current user (both scripts read
 `tools.toml` and leave a tool alone when it is already at its version):
@@ -662,60 +1102,185 @@ scripts stop and name the missing `[sha256]` entry.
 
 To move a pin: edit `tools.toml` (and, for npm, the exact versions in
 `js/package.json`, then `npm install` in `js/`), check the rule names (the old
-`no-array-for-each` is `no-for-each` in unicorn 80; stylelint-plugin-use-baseline
-1.4.8 does not support stylelint 18), and raise the `NEWEST_*` constants in
+`no-array-for-each` is `no-for-each` in unicorn 80; stylelint 18 needs
+stylelint-plugin-use-baseline 1.5.0 and Node ^22.22.2, ^24.15 or 26+), and raise the `NEWEST_*` constants in
 `src/pins.rs` when a new stable ships.
 
 ## GitHub Action
 
 ```yaml
-- uses: actions/checkout@<sha> # fetch-depth 0 saves the action an unshallow fetch
-  with:
-    fetch-depth: 0
-# Only for the Go stack: Go 1.26 or newer, else that stack is skipped.
-- uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-  with:
-    go-version: "1.27.4"
-    cache: false
-- uses: bingoweb/modern-tara@v0.5.0
-  with:
-    args: --stacks rust,python,go
+permissions:
+  contents: read
+steps:
+  - uses: actions/checkout@<sha> # fetch-depth 0 saves the action an unshallow fetch
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  # Only for the Go stack: Go 1.26 or newer, else that stack is skipped.
+  - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+    with:
+      go-version: "1.27.4"
+      cache: false
+  - uses: bingoweb/modern-tara@v0.7.0
 ```
 
-Inputs: `version` (a release tag, v0.5.0 or newer because the action passes
-`--range a...b` and `--allow-skipped`, which older releases reject, and the
-action refuses an older tag with that reason; default the tag the action is
-used at),
-`range` (`a..b` or `a...b`; default: for a pull request `base...head`, that is
-`merge-base(base, head)..head`, else
-`github.event.before..github.sha`, or `sha~1..sha` for a new branch), `args`
-(more `scan` arguments, split on spaces), `waivers` (a waiver file in the
-checkout, passed as `--waivers`; default: the scanned revision's own
-`modern-tara.toml`, so most repositories leave it empty), `allow-skipped`
-(passed as `--allow-skipped`; default none, so a skipped stack or an
-unscanned file fails the gate). A push whose `before` is gone
-(force push) first fetches that commit; if it is still missing, or `before`
-is all zeros, the range is `sha~1..sha`, and a root commit is scanned with
-`--all-lines`.
+`@v0.7.0` runs release v0.7.0. `@<sha>`, the full 40-character id of a
+release tag's commit, runs the release that commit's `Cargo.toml` names and
+also checks that the release was built from that very commit
+(`--source-digest`, below); a commit that is not a release tag's commit fails
+there with exit 2. Any other ref (`@main`) needs the `version` input.
 
-Merge bases and older revisions need the history, so when the checkout is
-shallow the action runs `git fetch --unshallow origin` (when no `range` is
-given, or the `range` holds `...`) and, for a pull request, fetches the base
-and head commits. If a fetch fails, the step stops and says what could not be
-fetched: use `actions/checkout` with `fetch-depth: 0` (as above), and for a
-private repository a token that can read it. The step ends with the scan's own
-exit code: 1 for findings at the gate, 2 for a failed scan.
+| input | default | meaning |
+|---|---|---|
+| `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.5.0 or newer: the action passes `--range a...b` and `--allow-skipped`, which older releases reject, and it refuses an older tag with that reason |
+| `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
+| `args` | none | more `scan` arguments, split on spaces; with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
+| `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
+| `allow-skipped` | none, so a skipped stack, an unscanned file or a touched stack `--stacks` leaves out fails the gate | passed as `--allow-skipped` |
+| `allow-pull-request-target` | `false` | `true` lets the action run under `pull_request_target`; read [pull_request_target](#pull_request_target) first |
+| `archive`, `test-event` | none | for testing this action only ([below](#testing-the-action)) |
 
-The action stops on runners other than Windows or Linux x64. It sets up
-Node 26 with `actions/setup-node`, which **stays on PATH for the job's later
-steps**. It downloads `modern-tara-<target>.zip` for the runner, checks its
-build provenance with `gh attestation verify <zip> --repo bingoweb/modern-tara`
-and then its SHA-256 against the release's `SHA256SUMS`, runs the install
-script, then `modern-tara scan --repo . --range <range> --gate` and writes the
-stderr summary to the job summary. Output `report` is the JSON report's path.
-Rust, .NET, Go and pwsh come from the runner. The Go stack needs
-`actions/setup-go` with Go 1.26 or newer before this step (as above); a
-runner's preinstalled older Go makes the stack `skipped`.
+Output `report` is the JSON report's path. The scan step ends with the
+scan's own exit code: 0, 1 for findings at the gate, 2 for a failed scan.
+Every stop before it (runner, refused event, fetch, download, attestation,
+checksum, install) ends its step with exit 2, never 1.
+
+### Which commits are scanned
+
+| event | range |
+|---|---|
+| `pull_request` (and the other events with a `pull_request` payload) | `base...head`: what the pull request adds since its merge base |
+| `merge_group` | `base_sha...head_sha` of the merge group |
+| `push` to the default branch | `before..sha` when `before` is an ancestor of `sha`. After a force push (amend, rebase) `before...sha`, from their merge base, so a reworded red commit is never an empty diff. Every file of `sha` when `before` is all zeros (the branch was just created), is gone from GitHub, or shares no history with `sha` |
+| `push` to any other branch, or a tag | `<default branch>...sha`: everything the branch adds to the default branch, however it was pushed (a new branch, a force push, a red push followed by a clean one). Every file of `sha` when it shares no history with the default branch |
+| `workflow_dispatch`, `schedule` and the rest | as a push to the same ref without `before`: a branch against the default branch, the default branch itself every file |
+
+Every file of `sha` is `--range <sha>..<sha> --all-lines`: each file of that
+commit, read from the commit, never the work tree. A long-lived branch that
+left the default branch long ago is scanned for everything it added since;
+give it its own `range` if that is too much. The default branch comes from
+`github.event.repository.default_branch`, else from
+`git ls-remote --symref origin HEAD`. The step prints what it chose and why,
+for example `modern-tara: <tip>...<sha> (push on refs/heads/feature: what it
+adds to origin/main)`.
+
+When the checkout is shallow the action first runs `git fetch --unshallow
+origin` (when no `range` is given, or the `range` holds `...`). Then it
+fetches what it compares with, unless the clone already holds it: the pull
+request or merge group commits, a force-pushed-away `before` (GitHub still
+serves it by its id for a while), or the default branch into
+`refs/remotes/origin/<default>`. A failed fetch stops the step with exit 2
+and names what could not be fetched: use `actions/checkout` with
+`fetch-depth: 0` and, for a private repository, a token that can read it. A
+clone that is still shallow stops with exit 2 as well, since a merge base in
+a cut history can be wrong.
+
+### pull_request_target
+
+Under `pull_request_target` the action stops with exit 2 unless
+`allow-pull-request-target: true`. That event runs the base branch's
+workflow in the base repository, with a token that can write to it and with
+its secrets, also for a pull request from a fork; and the action builds the
+pull request's code there: Rust `build.rs` scripts and procedural macros run
+in `cargo clippy`, MSBuild targets and NuGet in `dotnet restore`. That code
+can read whatever the job can: the token `actions/checkout` keeps in the
+checkout's git config, tokens and secrets in the environment, and on a
+GitHub-hosted runner (passwordless sudo) the runner process's memory, which
+holds the job's token and secrets. It can also write the base repository's
+Actions cache, which later workflows restore. Prefer `pull_request`: it runs
+a fork's code with a read-only token and no secrets, which is all this scan
+needs.
+
+With `allow-pull-request-target: true` the action still stops (exit 2) when
+it sees a credential the build could read: `GITHUB_TOKEN`, `GH_TOKEN` or
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` (`id-token: write`) in its environment, or
+an `http.<url>.extraheader` in the checkout's git config (the token
+`actions/checkout` persists, in `.git/config` or in the file v6 includes from
+it). It cannot see the job's permissions or the secrets in runner memory, so
+the job itself must hold nothing worth stealing:
+
+```yaml
+on: pull_request_target
+permissions:
+  contents: read   # nothing else: no write, no id-token
+jobs:
+  modern-tara:
+    runs-on: ubuntu-24.04
+    # no environment:, and no secrets.* anywhere in this job
+    steps:
+      - uses: actions/checkout@<sha>
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: bingoweb/modern-tara@v0.7.0
+        with:
+          allow-pull-request-target: true
+```
+
+On a private repository `persist-credentials: false` leaves the action no
+credential to fetch with; `fetch-depth: 0` with the pull request head in the
+clone means it needs none. A `workflow_run` job that checks out a pull
+request's head carries the same risk; the action cannot tell that apart
+from a normal run and does not refuse it.
+
+### Download, verification and tools
+
+The action stops on runners other than Windows or Linux x64, and, before
+any download, when the GitHub CLI (`gh`) is not on PATH. It downloads
+`modern-tara-<target>.zip` and `SHA256SUMS` from the release and checks the
+zip's build provenance with
+
+```
+gh attestation verify <zip> --repo bingoweb/modern-tara
+  --signer-workflow bingoweb/modern-tara/.github/workflows/release.yml
+  --source-ref refs/tags/<version> --deny-self-hosted-runners
+  [--source-digest <sha>]        # when the action is used at a commit
+```
+
+so the zip must have been built by this repository's release workflow, for
+that very tag, on a GitHub-hosted runner: an older attested zip cannot pass
+under a newer tag. That check alone decides: a gh too old for it is named
+only in its refusal (`gh may be too old: its help lacks …`, the flags its
+`gh attestation verify --help` does not list), never from the help text
+before it. Then it checks the zip's SHA-256 against `SHA256SUMS`.
+
+It installs only the tools the changed files need: ast-grep always; ruff for
+`.py`, `.pyi` and `.pyw`; PSScriptAnalyzer for `.ps1` and `.psm1`; Node 26
+(`actions/setup-node`) and the npm set for `.js .mjs .cjs .jsx .ts .mts .cts
+.tsx .css .scss .less .vue .svelte .astro` (the extensions the stacks scan;
+a test checks the list against them); and all of them when
+`args` holds `--files`, `--all-lines` or `--staged`, or the changed files
+cannot be listed. So a PowerShell Gallery outage cannot stop a Python-only
+change. (The Linux install script of releases before 0.7.0 ignores this and
+installs everything.) ruff and ast-grep go to `~/.local/bin`, which the
+scan step alone puts first on its PATH, so the pinned ones run even when
+the runner has another ruff on PATH; the action adds nothing to the job's
+PATH. A failed install ends its step with exit 2. Node 26
+from `actions/setup-node` does stay on PATH for the job's later steps (an
+action cannot take a PATH entry back), which is why that step runs only when
+the change has files the npm set lints. Rust, .NET, Go and pwsh come from the
+runner. The Go stack needs `actions/setup-go` with Go 1.26 or newer before
+this step (as above); a runner's preinstalled older Go makes the stack
+`skipped`.
+
+The stderr summary goes to the job summary, in a code fence longer than any
+run of backticks in it (a file name may hold three).
+
+### Testing the action
+
+Two inputs exist for this repository's CI (the `action` job in
+`.github/workflows/ci.yml`) and do not belong in other workflows:
+
+- `archive`: a local `modern-tara-<target>.zip` with `SHA256SUMS` next to
+  it, run instead of the release download. Its SHA-256 is checked, its build
+  provenance is not (a warning says so); it cannot be combined with
+  `version`, and it is refused (exit 2) unless the action itself runs from
+  a folder in the workspace (`uses: ./...`). The CI job builds the zip from the commit under test, so it
+  needs no release of that commit.
+- `test-event`: a JSON file with `event_name`, `sha`, `ref`, `before`,
+  `default_branch`, and for `pull_request*` and `merge_group` `base` and
+  `head`, which replaces the workflow's own event when the range is chosen.
+  The `pull_request_target` check always reads the real event.
 
 ## Timings
 
@@ -743,8 +1308,8 @@ every run. When the cold Tauri compile ran at the same time, the C# scan took
 children:
 
 - rust: 2 clippy runs × 900 s
-- csharp: 300 s restore + 600 s format (the style and analyzer copies run in
-  parallel)
+- csharp: 300 s restore + 300 s `Compile` listing (style copy only) + 600 s
+  format (the style and analyzer copies run in parallel)
 - js: 300 s
 - css: 120 s
 - powershell: 180 s
@@ -757,14 +1322,27 @@ The ast-grep pass adds up to 60 s on every stack.
 
 ## Building and testing
 
-`cargo build --release`; `cargo test` runs unit tests and fixture repositories
-built from `tests/fixtures/` (stacks whose tool is missing are skipped);
-`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are what
-CI runs on Windows and Linux. A release is a `v*` tag matching `Cargo.toml`'s
-version: `.github/workflows/release.yml` builds `x86_64-pc-windows-msvc` and
-`x86_64-unknown-linux-gnu`, uploads `modern-tara-<target>.zip` (executable,
-`js/` without `node_modules`, `rules/`, `ps/`, `scripts/`, `sgconfig.yml`,
-`tools.toml`, `LICENSE`) and `SHA256SUMS`. The build jobs have read-only
-permissions and hand the zips over as a workflow artifact; a separate `attest`
-job checks them against their SHA-256 lines, attests their build provenance
-and publishes the release.
+`cargo build --release`; `cargo test` runs unit tests, fixture repositories
+built from `tests/fixtures/` (stacks whose tool is missing are skipped) and
+`tests/action.rs`, which runs the action's steps under pwsh, the way a
+runner does, on repositories built at test time. CI
+(`.github/workflows/ci.yml`) runs `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings` and `cargo test` on Windows and
+Linux (job `test`), and the action itself on both (job `action`, see
+[Testing the action](#testing-the-action)): with a zip built like a
+release's for a normal push, a force push, a new branch and a branch after a
+red push, then with a published release, for its download and attestation.
+
+A release is a `v*` tag that matches `Cargo.toml`'s version and points at a
+commit on `main`. `.github/workflows/release.yml` checks both first (job
+`verify`), runs ci.yml on the tagged commit (job `ci`), and only then builds
+`x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` and uploads
+`modern-tara-<target>.zip` (executable, `js/` without `node_modules`,
+`rules/`, `ps/`, `scripts/`, `sgconfig.yml`, `tools.toml`, `LICENSE`) and
+`SHA256SUMS`. Each build job unpacks its own zip the way a user does
+(Expand-Archive, unzip) and runs `modern-tara --version` from it, outside the
+checkout: it must print the tag's version and find its home and a readable
+`tools.toml` in the unpacked folder. The build jobs have read-only
+permissions and hand the zips over as a workflow artifact; a separate
+`attest` job checks them against their SHA-256 lines, attests their build
+provenance and publishes the release.

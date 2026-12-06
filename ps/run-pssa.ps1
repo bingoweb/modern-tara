@@ -16,8 +16,21 @@ if (-not $module) {
     $found = [System.Collections.Generic.List[object]]::new()
     foreach ($group in $spec.groups) {
         foreach ($file in $group.files) {
+            # Invoke-ScriptAnalyzer has no -LiteralPath: -Path is a wildcard, so
+            # `a[1].ps1` would match nothing and report nothing. The escaped
+            # pattern must resolve to exactly this file, else it is not analysed.
+            $pattern = [WildcardPattern]::Escape($file)
+            $resolved = @()
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                $resolved = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)
+            }
+            if ($resolved.Count -ne 1 -or $resolved[0].ProviderPath -ne (Resolve-Path -LiteralPath $file).ProviderPath) {
+                $result.errors += "${file}: not found, or its path does not resolve to this one file"
+                $result.failed += $file
+                continue
+            }
             try {
-                $records = Invoke-ScriptAnalyzer -Path $file -Settings $group.settings -IncludeSuppressed -ErrorAction Stop
+                $records = Invoke-ScriptAnalyzer -Path $pattern -Settings $group.settings -IncludeSuppressed -ErrorAction Stop
                 foreach ($r in $records) {
                     $found.Add([ordered]@{
                         RuleName   = $r.RuleName

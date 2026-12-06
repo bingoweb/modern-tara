@@ -1,6 +1,6 @@
 [package]
 name = "modern-tara"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -22,3 +22,15 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+# Job Objects: a run that is killed or cancelled takes its tools with it.
+# std has no Job Object API and `unsafe_code` is forbidden, so the FFI stays
+# in this maintained wrapper.
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1.0"
+
+# SIGINT/SIGTERM reach only modern-tara (each tool leads its own process
+# group, for the timeout kill); the handler passes them on. A signal handler
+# needs unsafe code, which this crate keeps out of the tree.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
