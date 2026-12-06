@@ -340,9 +340,10 @@ fn js_and_ts_fixture() {
     check("js");
 }
 
-/// css/prefer-logical-properties: high only for horizontal physical
-/// properties and `text-align: left|right`; `left`/`right` low; `width`, `top`, `vh` dropped;
-/// other values (`float: left`) low.
+/// css/prefer-logical-properties: kept for horizontal physical properties
+/// and values; `width`, `top`, `vh` dropped. Every finding is low: neither
+/// @eslint/css nor stylelint has a fix, and a logical property is the
+/// physical one only in a left-to-right, horizontal writing mode.
 #[test]
 fn css_fixture() {
     let Some((report, v)) = check_fixture_doc("css", "css") else { return };
@@ -355,12 +356,10 @@ fn css_fixture() {
             .map(|f| (f["rule"].as_str().unwrap().to_string(), f["confidence"].as_str().unwrap().to_string()))
             .collect()
     };
-    let logical = "css/prefer-logical-properties".to_string();
-    assert_eq!(line(12), vec![(logical.clone(), "high".to_string())], "{v}");
-    // `right: 0` (a positioned box's inset) only warns.
-    let (high, low) = ((logical.clone(), "high".to_string()), (logical.clone(), "low".to_string()));
-    assert_eq!(line(13), vec![high.clone(), high, low], "{v}");
-    assert_eq!(line(14), vec![(logical, "low".to_string())], "{v}");
+    let low = ("css/prefer-logical-properties".to_string(), "low".to_string());
+    assert_eq!(line(12), vec![low.clone()], "{v}");
+    assert_eq!(line(13), vec![low.clone(), low.clone(), low.clone()], "{v}");
+    assert_eq!(line(14), vec![low], "{v}");
     let rules: Vec<&str> = report["rules"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for id in ["css/prefer-logical-properties", "color-function-notation", "plugin/use-baseline"] {
         assert!(rules.contains(&id), "{id} in {rules:?}");

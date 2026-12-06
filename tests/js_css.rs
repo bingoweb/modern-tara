@@ -157,15 +157,15 @@ fn component_and_style_dialect_files_are_scanned_on_their_own_lines() {
     assert_eq!(unscanned(&v, "js"), vec![], "{v}");
     assert_eq!(unscanned(&v, "css"), vec![], "{v}");
     assert_eq!(at(&v, "src/App.vue", "no-var"), vec![high(6)], "{v}");
-    assert_eq!(at(&v, "src/Card.svelte", "no-var"), vec![high(2)], "lang=\"ts\" goes to typescript-eslint's parser: {v}");
+    assert_eq!(at(&v, "src/Card.svelte", "no-var"), vec![low(2)], "lang=\"ts\" goes to typescript-eslint's parser: {v}");
     assert_eq!(at(&v, "src/pages/index.astro", "no-var"), vec![high(2), high(6)], "frontmatter and client script: {v}");
     let logical = "css/prefer-logical-properties";
-    assert_eq!(at(&v, "src/App.vue", logical), vec![high(11)], "{v}");
-    assert_eq!(at(&v, "src/Card.svelte", logical), vec![high(9)], "<style lang=\"scss\">: {v}");
-    assert_eq!(at(&v, "src/pages/index.astro", logical), vec![high(10)], "<style lang=\"less\">: {v}");
-    assert_eq!(at(&v, "src/theme.scss", logical), vec![high(4)], "{v}");
+    assert_eq!(at(&v, "src/App.vue", logical), vec![low(11)], "{v}");
+    assert_eq!(at(&v, "src/Card.svelte", logical), vec![low(9)], "<style lang=\"scss\">: {v}");
+    assert_eq!(at(&v, "src/pages/index.astro", logical), vec![low(10)], "<style lang=\"less\">: {v}");
+    assert_eq!(at(&v, "src/theme.scss", logical), vec![low(4)], "{v}");
     assert_eq!(at(&v, "src/theme.scss", "color-function-notation"), vec![high(5)], "{v}");
-    assert_eq!(at(&v, "src/theme.less", logical), vec![high(2)], "{v}");
+    assert_eq!(at(&v, "src/theme.less", logical), vec![low(2)], "{v}");
     for name in ["js", "css"] {
         let files = stack(&v, name)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
         for f in ["src/App.vue", "src/Card.svelte", "src/pages/index.astro"] {
@@ -207,10 +207,29 @@ fn files_under_node_modules_and_upper_case_extensions_are_linted() {
     }
     assert_eq!(unscanned(&v, "js"), vec![], "{v}");
     assert_eq!(unscanned(&v, "css"), vec![], "{v}");
-    assert_eq!(at(&v, "st/MAIN.CSS", "css/prefer-logical-properties"), vec![high(1)], "{v}");
+    assert_eq!(at(&v, "st/MAIN.CSS", "css/prefer-logical-properties"), vec![low(1)], "{v}");
     assert_eq!(at(&v, "vendor/node_modules/pkg/a.css", "color-function-notation"), vec![high(1)], "{v}");
     assert_eq!(at(&v, "vendor/node_modules/pkg/b.js", "no-var"), vec![high(1)], "{v}");
     assert_eq!(code, 1, "{stderr}");
+}
+
+/// stylelint keeps the edit of only the first fix that touches a node: the
+/// second feature of one `@media`, and the `@media` around a fixed
+/// declaration, came back without one and fell to `low` though `--fix`
+/// rewrites them all.
+#[test]
+fn fixes_that_share_a_node_all_count_as_fixes() {
+    let css = "@media (min-width: 600px) and (max-width: 899px) {\n  a { color: rgba(0, 0, 0, 0.5); }\n}\n";
+    let bom = format!("\u{feff}{css}");
+    let r = repo("sharednode", &[("package.json", MODULE_PACKAGE), ("web/style.css", css), ("web/bom.css", &bom)]);
+    let (_, v, _) = scan(&r.0, &["--files", "web/style.css", "web/bom.css", "--all-lines"]);
+    if !ran(&v, "css") {
+        return;
+    }
+    for file in ["web/style.css", "web/bom.css"] {
+        assert_eq!(at(&v, file, "media-feature-range-notation"), vec![high(1), high(1)], "{v}");
+        assert_eq!(at(&v, file, "color-function-notation"), vec![high(2)], "{v}");
+    }
 }
 
 /// Item 3: a vendor prefix is `high` only when the unprefixed form is Baseline
@@ -500,12 +519,12 @@ fn classic_scripts_never_hide_commonjs() {
     let applied = &stack(&v, "js")["pins"]["classic-scripts"];
     assert_eq!(applied["entries"][0]["pattern"], "**/*.js", "{v}");
     assert_eq!(applied["entries"][0]["files"], serde_json::json!(["public/app.js", "server.js"]), "{v}");
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 0, "{stderr}");
     let (code, v, stderr) = scan(&r.0, &["--all-lines", "--stacks", "js", "--gate", "--no-waivers"]);
     assert_eq!(stack(&v, "js")["pins"]["files"]["public/app.js"]["sourceType"], "script", "--no-waivers keeps classic-scripts: {v}");
     assert_eq!(at(&v, "server.js", module), vec![low(1)], "{v}");
     assert_eq!(stack(&v, "js")["pins"]["classic-scripts"]["entries"][0]["files"], serde_json::json!(["public/app.js", "server.js"]), "{v}");
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 0, "{stderr}");
 }
 
 /// A Vue file's `<script>` and `<script setup>` are both linted; `lang="ts"`
@@ -536,9 +555,9 @@ fn svelte_module_scripts_are_linted() {
         return;
     }
     assert_eq!(unscanned(&v, "js"), vec![], "{v}");
-    assert_eq!(at(&v, "Module.svelte", "no-var"), vec![high(2), high(5)], "{v}");
-    assert_eq!(at(&v, "Legacy.svelte", "no-var"), vec![high(2)], "{v}");
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(at(&v, "Module.svelte", "no-var"), vec![low(2), low(5)], "{v}");
+    assert_eq!(at(&v, "Legacy.svelte", "no-var"), vec![low(2)], "{v}");
+    assert_eq!(code, 2, "{stderr}");
 }
 
 const ASTRO_SCRIPTS: &str = "---\nconst t = 1;\n---\n<h1>{t}</h1>\n\
@@ -564,8 +583,8 @@ fn astro_scripts_are_linted_as_what_astro_makes_of_them() {
     }
     assert_eq!(unscanned(&v, "js"), vec![], "the JSON-LD block is not parsed as JavaScript: {v}");
     assert_eq!(at(&v, "src/a.astro", "unicorn/prefer-top-level-await"), vec![low(16), low(19)], "{v}");
-    assert_eq!(at(&v, "src/a.astro", "no-var"), vec![high(10)], "the commented-out script on line 7 is not code: {v}");
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(at(&v, "src/a.astro", "no-var"), vec![low(10)], "the commented-out script on line 7 is not code: {v}");
+    assert_eq!(code, 2, "{stderr}");
 }
 
 /// Astro processes only a `<script>` with no attribute but `src`: any other
@@ -584,9 +603,9 @@ fn astro_script_attributes_and_nested_define_vars_are_read() {
         return;
     }
     assert_eq!(unscanned(&v, "js"), vec![], "{v}");
-    assert_eq!(at(&v, "src/b.astro", "no-var"), vec![high(5), high(12)], "the define:vars block is linted: {v}");
+    assert_eq!(at(&v, "src/b.astro", "no-var"), vec![low(5), low(12)], "the define:vars block is linted: {v}");
     assert_eq!(at(&v, "src/b.astro", "unicorn/prefer-top-level-await"), vec![low(8)], "a `defer` script is a classic one: {v}");
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 2, "{stderr}");
 }
 
 /// A template the Astro compiler cannot read (a `define:vars` brace left
@@ -786,16 +805,16 @@ fn component_findings_sit_on_git_lines_whatever_the_line_ends() {
     assert_eq!(unscanned(&v, "css"), vec![], "{v}");
     let logical = "css/prefer-logical-properties";
     assert_eq!(at(&v, "crlf/App.vue", "no-var"), vec![high(6)], "{v}");
-    assert_eq!(at(&v, "crlf/App.vue", logical), vec![high(11)], "{v}");
-    assert_eq!(at(&v, "crlf/Card.svelte", "no-var"), vec![high(2)], "{v}");
-    assert_eq!(at(&v, "crlf/Card.svelte", logical), vec![high(9)], "{v}");
+    assert_eq!(at(&v, "crlf/App.vue", logical), vec![low(11)], "{v}");
+    assert_eq!(at(&v, "crlf/Card.svelte", "no-var"), vec![low(2)], "{v}");
+    assert_eq!(at(&v, "crlf/Card.svelte", logical), vec![low(9)], "{v}");
     assert_eq!(at(&v, "crlf/index.astro", "no-var"), vec![high(2), high(6)], "{v}");
-    assert_eq!(at(&v, "crlf/index.astro", logical), vec![high(10)], "{v}");
+    assert_eq!(at(&v, "crlf/index.astro", logical), vec![low(10)], "{v}");
     assert_eq!(at(&v, "LoneCr.vue", "no-var"), vec![high(3)], "{v}");
-    assert_eq!(at(&v, "LoneCr.vue", logical), vec![high(7)], "{v}");
+    assert_eq!(at(&v, "LoneCr.vue", logical), vec![low(7)], "{v}");
     assert_eq!(at(&v, "LoneCr.vue", "color-function-notation"), vec![high(7)], "{v}");
-    assert_eq!(at(&v, "FormFeed.vue", logical), vec![high(4)], "{v}");
-    assert_eq!(at(&v, "ff.scss", logical), vec![high(3)], "{v}");
+    assert_eq!(at(&v, "FormFeed.vue", logical), vec![low(4)], "{v}");
+    assert_eq!(at(&v, "ff.scss", logical), vec![low(3)], "{v}");
 }
 
 /// Without `--all-lines` only the changed lines of a component count: the
@@ -813,7 +832,7 @@ fn only_the_changed_lines_of_a_component_count() {
         return;
     }
     assert_eq!(at(&v, "App.vue", "no-var"), vec![high(3)], "{v}");
-    assert_eq!(at(&v, "App.vue", "css/prefer-logical-properties"), vec![high(9)], "{v}");
+    assert_eq!(at(&v, "App.vue", "css/prefer-logical-properties"), vec![low(9)], "{v}");
     assert_eq!(code, 1, "{stderr}");
 }
 
@@ -833,9 +852,9 @@ fn style_attributes_neither_hide_nor_fake_a_style_block() {
     }
     let list = unscanned(&v, "css");
     assert!(list.len() == 1 && list[0].0 == "Disabled.svelte" && list[0].1.contains("not parsed"), "{list:?}");
-    assert_eq!(at(&v, "External.vue", "css/prefer-logical-properties"), vec![high(1)], "{v}");
-    assert_eq!(at(&v, "Dynamic.svelte", "css/prefer-logical-properties"), vec![high(4)], "{v}");
-    assert_eq!(code, 1, "high findings come first: {stderr}");
+    assert_eq!(at(&v, "External.vue", "css/prefer-logical-properties"), vec![low(1)], "{v}");
+    assert_eq!(at(&v, "Dynamic.svelte", "css/prefer-logical-properties"), vec![low(4)], "{v}");
+    assert_eq!(code, 2, "no high finding: the unscanned file decides: {stderr}");
     let (code, v, stderr) = scan(&r.0, &["--files", "Disabled.svelte", "--all-lines", "--stacks", "css", "--gate"]);
     assert_eq!(unscanned(&v, "css").len(), 1, "{v}");
     assert_eq!(code, 2, "{stderr}");

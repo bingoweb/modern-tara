@@ -322,6 +322,15 @@ pub fn plain() -> u32 { *PLAIN.get_or_init(|| 1) }
         assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-captures"), Vec::<u32>::new(), "{found:?}");
     }
 
+    /// The `-captures` message names both things a closure may capture.
+    #[test]
+    fn captures_message_names_parameters_and_locals() {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("rules").join("rust.yml")).unwrap();
+        let doc = text.split("\n---").find(|d| d.contains("id: rust-oncelock-static-lazylock-captures")).unwrap();
+        let message = doc.lines().find_map(|l| l.strip_prefix("message: ")).unwrap();
+        assert!(message.contains("parameter") && message.contains("local"), "{message}");
+    }
+
     /// A `get_or_init` whose argument names a local binding of its function
     /// (`let`, `for`, `if let`, a match arm, a closure parameter) may capture
     /// it, which `LazyLock` cannot: `low` (`-captures`). A local only the

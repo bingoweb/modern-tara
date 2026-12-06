@@ -116,7 +116,7 @@ rule:
 id: rust-oncelock-static-lazylock-captures
 language: rust
 severity: info
-message: "`static X: OnceLock<T>` filled by `get_or_init` in a function with parameters: `std::sync::LazyLock` (Rust 1.80) fits only if the closure captures none of them."
+message: "`static X: OnceLock<T>` filled by a `get_or_init` whose closure may capture a parameter or a local of its function: `std::sync::LazyLock` (Rust 1.80) fits only if it captures neither."
 metadata:
   gate: rust-version
   min: "1.80"

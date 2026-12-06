@@ -606,6 +606,23 @@ function cssTreeLine(withBom, line, column) {
   return (before.match(/\r\n|[\r\n\f]/g)?.length ?? 0) + 1;
 }
 
+/** The offset in `code` of a stylelint line:column (LF lines, UTF-16 columns from 1). */
+function offsetOf(code, line, column) {
+  let start = 0;
+  for (let l = 1; l < line; l++) start = code.indexOf('\n', start) + 1;
+  return start + column - 1;
+}
+
+/** A stylelint edit (`{ range, text }`) cut to the part it changes. */
+function smallestEdit(code, { range: [start, end], text }) {
+  const old = code.slice(start, end);
+  let head = 0;
+  while (head < old.length && head < text.length && old[head] === text[head]) head++;
+  let tail = 0;
+  while (tail < old.length - head && tail < text.length - head && old.at(-1 - tail) === text.at(-1 - tail)) tail++;
+  return { start: start + head, end: end - tail, text: text.slice(head, text.length - tail) };
+}
+
 /** The deepest node of a postcss root (or document) whose source range holds line:column. */
 function nodeAt(root, line, column) {
   let best = null;
@@ -701,6 +718,44 @@ async function runStylelint() {
     return probeCache.get(key);
   }
 
+  // stylelint keeps the edit of only the first fix that touches a node
+  // (`rangesOfComputedEditInfos`): the second feature of one `@media`, or an
+  // at-rule around a fixed declaration, comes back without one. Such a
+  // warning of a fixable core rule is linted again with its rule alone, on the
+  // code with the edits found so far applied (as `--fix` applies them), until
+  // it gets an edit or a round adds none.
+  async function fixAfterOverlap(options, code, pending) {
+    const byRule = Map.groupBy(pending, (out) => out.rule);
+    for (const [rule, outs] of byRule) {
+      if (!(await stylelint.rules[rule])?.meta?.fixable) continue;
+      // Lines, columns and edits all count from after a BOM.
+      let text = code.replace(/^﻿/, '');
+      let open = outs.map((out) => ({ out, at: offsetOf(text, out.line, out.column) }));
+      for (let round = 0; round < 8 && open.length > 0; round++) {
+        const res = await stylelint.lint({ ...options, code: text, config: { ...options.config, rules: { [rule]: options.config.rules[rule] } } });
+        const warnings = (res.results[0]?.warnings ?? []).filter((w) => w.rule === rule);
+        const found = new Map(warnings.map((w) => [offsetOf(text, w.line, w.column), w]));
+        open = open.filter(({ out, at }) => {
+          const w = found.get(at);
+          if (w?.text !== out.message) return false;
+          if (w.fix) out.fixable = true;
+          return !w.fix;
+        });
+        const edits = warnings.filter((w) => w.fix).map((w) => smallestEdit(text, w.fix)).toSorted((a, b) => b.start - a.start);
+        if (edits.length === 0) break;
+        for (const e of edits) text = text.slice(0, e.start) + e.text + text.slice(e.end);
+        open = open.flatMap(({ out, at }) => {
+          let moved = at;
+          for (const e of edits) {
+            if (at >= e.end) moved += e.text.length - (e.end - e.start);
+            else if (at >= e.start) return []; // inside another fix: left as it is
+          }
+          return [{ out, at: moved }];
+        });
+      }
+    }
+  }
+
   for (const f of job.files) {
     const abs = inCopy(f.path);
     const pin = pinOf(f.path);
@@ -748,8 +803,7 @@ async function runStylelint() {
     }
     const fileConfig = config(useBaseline, available, { logical: !isCss, logicalProperties: job.logicalProperties ?? [] });
     for (const id of Object.keys(fileConfig.rules)) rules.add(id);
-    const res = await stylelint.lint({
-      code,
+    const options = {
       codeFilename: abs,
       config: fileConfig,
       customSyntax: syntax,
@@ -759,7 +813,11 @@ async function runStylelint() {
       disableDefaultIgnores: true,
       // A stylelint-disable comment never hides a finding (only modern-tara.toml waives).
       ignoreDisables: true,
-    });
+      // Each warning carries the edit of its rule's own fix (`fix`), when it has one.
+      computeEditInfo: true,
+    };
+    const res = await stylelint.lint({ ...options, code });
+    const noEdit = [];
     if (res.results.length === 0 || res.results.some((r) => r.ignored)) {
       unscanned.push({ file: f.path, reason: res.results.length === 0 ? 'stylelint returned no result for it' : 'stylelint ignored it' });
       continue;
@@ -771,7 +829,9 @@ async function runStylelint() {
           unscanned.push({ file: f.path, reason: `not parsed: ${w.text}` });
           continue;
         }
-        const out = { file: f.path, line: w.line, column: w.column, rule: w.rule, message: w.text };
+        // `fixable`: stylelint has the edit of an autofix for this warning.
+        const out = { file: f.path, line: w.line, column: w.column, rule: w.rule, message: w.text, fixable: Boolean(w.fix) };
+        if (!w.fix) noEdit.push(out);
         if (VENDOR_RULES.includes(w.rule)) {
           const verdict = await vendorVerdict(w, parsed, available);
           out.vendorHigh = verdict.high;
@@ -781,6 +841,7 @@ async function runStylelint() {
       }
       for (const w of r.invalidOptionWarnings ?? []) notes.push(`stylelint option: ${w.text}`);
     }
+    await fixAfterOverlap(options, code, noEdit);
   }
 
   async function vendorVerdict(w, parsed, available) {
@@ -856,7 +917,7 @@ async function runStylelint() {
       for (const m of r.messages) {
         if (m.ruleId === null && !m.fatal && m.message.startsWith('File ignored')) unscanned.push({ file, reason: `@eslint/css did not lint it: ${m.message}` });
         else if (m.fatal) unscanned.push({ file, reason: `@eslint/css did not parse it: ${m.message}` });
-        else if (m.ruleId === LOGICAL_RULE) results.push({ file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, message: m.message });
+        else if (m.ruleId === LOGICAL_RULE) results.push({ file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, message: m.message, fixable: Boolean(m.fix) });
       }
     }
     for (const f of cssFiles) {

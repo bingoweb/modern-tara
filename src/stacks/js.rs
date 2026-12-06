@@ -188,22 +188,32 @@ const ES2023_COPY_RULES: [&str; 2] = ["unicorn/no-array-sort", "unicorn/no-array
 /// only where the driver marks the finding `nullishSafe` (`NULLISH` in `js/modern-tara.eslint.mjs`).
 const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
 
-/// `low` for `no-for-loop`, the ES2023 copy rules, a `substring()` finding
-/// of `prefer-string-slice` (its fix `s.slice(Math.max(0, start))` is longer and
-/// `substring` is not deprecated), any `unicorn/*` finding without an autofix
-/// (the driver's `fixable`: nothing mechanical to apply, a suggestion alone
-/// does not count) and a `NULLISH` finding where `??` may change the result
-/// (no `nullishSafe`), else `high`. `result` is the driver's record of the finding.
+/// Rules whose finding is `high` without an autofix because the rewrite is
+/// provably exact anyway. Empty on purpose: the selected rules that offer no
+/// autofix (`prefer-for-of`, `prefer-module`, `prefer-top-level-await`, the
+/// typescript-eslint rules where they only suggest) leave a choice the
+/// types or the program around them decide, so none qualifies.
+const EXACT_WITHOUT_FIX: [&str; 0] = [];
+
+/// `high` only when the finding carries `ESLint`'s own autofix (the driver's
+/// `fixable`; a suggestion alone does not count), for every rule: `ESLint` and
+/// typescript-eslint attach an autofix only where it keeps the behaviour.
+/// Always `low` despite a fix: `no-for-loop`, the ES2023 copy rules and a
+/// `substring()` finding of `prefer-string-slice` (its fix
+/// `s.slice(Math.max(0, start))` is longer and `substring` is not
+/// deprecated). `NULLISH` has only a suggestion: `high` exactly where the
+/// driver marks it `nullishSafe` (`??` keeps the result). `result` is the
+/// driver's record of the finding.
 fn confidence_for(rule: &str, result: &Value) -> Confidence {
     let flag = |k: &str| result.get(k).and_then(Value::as_bool).unwrap_or(false);
     let message = result.get("message").and_then(Value::as_str).unwrap_or("");
     let substring = rule == "unicorn/prefer-string-slice" && message.contains("`String#substring()`");
-    let nullish = rule == NULLISH && !flag("nullishSafe");
-    if rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || substring || nullish || rule.starts_with("unicorn/") && !flag("fixable") {
-        Confidence::Low
+    let high = if rule == NULLISH {
+        flag("nullishSafe")
     } else {
-        Confidence::High
-    }
+        rule != NO_FOR_LOOP && !ES2023_COPY_RULES.contains(&rule) && !substring && (flag("fixable") || EXACT_WITHOUT_FIX.contains(&rule))
+    };
+    if high { Confidence::High } else { Confidence::Low }
 }
 
 const JS_EXT: [&str; 4] = ["js", "mjs", "cjs", "jsx"];
@@ -902,17 +912,7 @@ pub fn run_css(ctx: &Ctx, files: &[String]) -> StackReport {
         let text = r.get("message").and_then(Value::as_str).unwrap_or("");
         let message = text.trim_suffix(format!(" ({rule})").as_str()).to_string();
         let vendor = VENDOR_RULES.contains(&rule.as_str());
-        let (kind, mut confidence) = match rule.as_str() {
-            "plugin/use-baseline" => (Kind::Baseline, Confidence::High),
-            LONGHAND_RULE if !names_newer_shorthand(&message) => continue,
-            LONGHAND_RULE => (Kind::Modern, Confidence::Low),
-            LOGICAL_RULE => match logical_confidence(&message) {
-                Some(c) => (Kind::Modern, c),
-                None => continue,
-            },
-            _ if vendor => (Kind::Modern, if r.get("vendorHigh") == Some(&Value::Bool(true)) { Confidence::High } else { Confidence::Low }),
-            _ => (Kind::Modern, Confidence::High),
-        };
+        let Some((kind, mut confidence)) = css_verdict(&rule, &message, r) else { continue };
         let mut upgrade = None;
         if kind == Kind::Modern
             && let Some(b) = r.get("browsers")
@@ -952,6 +952,26 @@ pub fn run_css(ctx: &Ctx, files: &[String]) -> StackReport {
     }
     report.pin("files", Value::Object(pins_json));
     report
+}
+
+/// The kind and confidence of a stylelint or @eslint/css finding (`r`, the
+/// driver's record), `None` to drop it. A `modern` finding is `high` only
+/// with the tool's own fix (`fixable`: stylelint's edit info, `ESLint`'s
+/// `fix`), and then only where its rule's own check allows it (a logical
+/// property named in [`LOGICAL_PROPERTIES`], a vendor prefix whose
+/// unprefixed form is Baseline). A `baseline` finding names a feature the
+/// targets may lack: there is no fix to rate, so it stays `high`.
+fn css_verdict(rule: &str, message: &str, r: &Value) -> Option<(Kind, Confidence)> {
+    let flag = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let fix = if flag("fixable") { Confidence::High } else { Confidence::Low };
+    Some(match rule {
+        "plugin/use-baseline" => (Kind::Baseline, Confidence::High),
+        LONGHAND_RULE if !names_newer_shorthand(message) => return None,
+        LONGHAND_RULE => (Kind::Modern, Confidence::Low),
+        LOGICAL_RULE => (Kind::Modern, if logical_confidence(message)? == Confidence::High { fix } else { Confidence::Low }),
+        _ if VENDOR_RULES.contains(&rule) => (Kind::Modern, if flag("vendorHigh") { fix } else { Confidence::Low }),
+        _ => (Kind::Modern, fix),
+    })
 }
 
 /// The logical-properties rule: @eslint/css's for plain `.css`, and the
@@ -1068,6 +1088,16 @@ mod tests {
         assert_eq!(c("unicorn/prefer-string-slice", true, substring), Confidence::Low);
         assert_eq!(c(NULLISH, true, ""), Confidence::Low);
         assert_eq!(confidence_for(NULLISH, &json!({"nullishSafe": true})), Confidence::High);
+        // Every other ESLint rule too: ESLint's own rules offer an autofix
+        // only where it is safe (`no-var` keeps `var` where a binding would
+        // change), typescript-eslint gives a suggestion where it is not.
+        for r in RULES.iter().filter(|r| r.id != NULLISH) {
+            assert_eq!(c(r.id, false, ""), Confidence::Low, "{} without an autofix", r.id);
+        }
+        for rule in ["no-var", "prefer-template", "object-shorthand", "prefer-object-has-own", "@typescript-eslint/prefer-optional-chain"] {
+            assert_eq!(c(rule, true, ""), Confidence::High, "{rule}");
+        }
+        assert!(EXACT_WITHOUT_FIX.is_empty(), "every entry needs its proof next to the list");
         let eslint = include_str!("../../js/modern-tara.eslint.mjs");
         for rule in FIX_GATED.iter().chain(&ES2023_COPY_RULES).chain(&[NO_FOR_LOOP]) {
             let name = rule.trim_start_matches("unicorn/");
@@ -1251,6 +1281,32 @@ mod tests {
         for rule in VENDOR_RULES {
             assert!(stylelint.contains(&format!("'{rule}'")), "{rule}");
         }
+    }
+
+    /// A stylelint or @eslint/css `modern` finding is `high` only with the
+    /// tool's own fix (the driver's `fixable`); logical properties have none
+    /// (`margin-left` and `margin-inline-start` differ in a right-to-left or
+    /// vertical writing mode), so they are `low` whatever the message.
+    #[test]
+    fn css_findings_are_high_only_with_a_fix() {
+        let v = |rule: &str, message: &str, extra: Value| {
+            let mut r = json!({"rule": rule, "message": message});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            css_verdict(rule, message, &r)
+        };
+        let modern = |c| Some((Kind::Modern, c));
+        assert_eq!(v("color-function-notation", "m", json!({"fixable": true})), modern(Confidence::High));
+        assert_eq!(v("color-function-notation", "m", json!({"fixable": false})), modern(Confidence::Low));
+        assert_eq!(v("media-feature-range-notation", "m", json!({})), modern(Confidence::Low));
+        let property = "Expected logical property 'margin-inline-start' instead of 'margin-left'.";
+        assert_eq!(v(LOGICAL_RULE, property, json!({"fixable": false})), modern(Confidence::Low));
+        assert_eq!(v(LOGICAL_RULE, property, json!({"fixable": true})), modern(Confidence::High));
+        assert_eq!(v(LOGICAL_RULE, "Expected logical property 'inline-size' instead of 'width'.", json!({"fixable": true})), None);
+        assert_eq!(v("property-no-vendor-prefix", "m", json!({"fixable": true, "vendorHigh": true})), modern(Confidence::High));
+        assert_eq!(v("property-no-vendor-prefix", "m", json!({"fixable": false, "vendorHigh": true})), modern(Confidence::Low));
+        assert_eq!(v("property-no-vendor-prefix", "m", json!({"fixable": true, "vendorHigh": false})), modern(Confidence::Low));
+        // Support findings are no fix at all: their confidence is not about one.
+        assert_eq!(v("plugin/use-baseline", "m", json!({})), Some((Kind::Baseline, Confidence::High)));
     }
 
     #[test]

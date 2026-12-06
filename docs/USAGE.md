@@ -416,16 +416,22 @@ Confidence:
   behaviour-preserving, so it can be applied without a human judging it:
   ruff with a `safe` fix (any code), clippy with a suggestion that is
   `MachineApplicable` in every part (any lint but `allow_attributes`), an
-  ESLint unicorn rule with an autofix, and the findings of `dotnet format`,
-  stylelint, @eslint/css, PSScriptAnalyzer, `go fix` and the other ESLint
-  rules outside the exceptions below; plus ast-grep catalogue rules whose
-  pattern is the old form itself.
+  ESLint, stylelint or @eslint/css finding that carries the tool's own
+  autofix (any rule; `prefer-nullish-coalescing`, which only suggests, where
+  `??` provably keeps the result), and the findings of `dotnet format`,
+  PSScriptAnalyzer and `go fix` outside the exceptions below; plus ast-grep
+  catalogue rules whose pattern is the old form itself. `baseline` findings
+  name a feature the targets may lack, not a fix, and keep `high`.
 - **low**: everything a human must judge. ruff without a `safe` fix (PTH118's
   `Path` is not a `str`, SIM108's ternary fix is unsafe), clippy without a
   `MachineApplicable` suggestion (`needless_range_loop`, a `manual_let_else`
   clippy cannot write out) and always `allow_attributes` (`#[expect]` breaks
-  `-D warnings` where a `cfg` hides the linted code), an ESLint unicorn rule
-  without an autofix (`prefer-top-level-await`, `prefer-module`, …), and
+  `-D warnings` where a `cfg` hides the linted code), an ESLint, stylelint or
+  @eslint/css finding without an autofix (`prefer-top-level-await`,
+  `prefer-module`, `prefer-for-of`, `no-var` on a global `var` in a classic
+  or Svelte script, where `let` would not create the global, every logical
+  property, which matches the physical one only in a left-to-right,
+  horizontal writing mode), and
   ast-grep catalogue heuristics, where the old form is often right where it
   is. The level is `metadata.confidence` in each `rules/*.yml` rule
   (a rule without it counts as `low`). Low today: `csharp-datetime-now`,
@@ -595,7 +601,7 @@ Rules that turn long code into a shorter construct are kept too, with one
 principle: a finding is `high` only when its tool's own fix is mechanical and
 safe, otherwise `low` (a warning that never stops `--gate`). Every finding is
 `modern`. The same gate holds for the older families too: every ruff code,
-every clippy lint and every unicorn rule (see [JSON](#json)).
+every clippy lint and every ESLint, stylelint and @eslint/css rule (see [JSON](#json)).
 
 | stack | rules | `high` when | `low` otherwise |
 |---|---|---|---|
@@ -603,7 +609,7 @@ every clippy lint and every unicorn rule (see [JSON](#json)).
 | Rust | clippy `SHORTENING` in `src/stacks/rust.rs`: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, unnecessary_fold, iter_nth_zero, len_zero, single_char_pattern, implicit_clone, collapsible_else_if, unnecessary_lazy_evaluations, redundant_closure (and every other lint) | the message has a suggestion and every child span's `suggestion_applicability` is `"MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`), no suggestion at all, and `allow_attributes` always |
 | C# | IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, CA1829 CA1865 CA1847 CA1858 CA1872 | always (Roslyn code fixes are mechanical) | - |
 | C# | CA1866 | never | always: its fix swaps a culture-aware string comparison for an ordinal char one (`"\u00ADabc".StartsWith("a")` is true, `StartsWith('a')` false) |
-| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other unicorn rule | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
+| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
 | JS/TS | unicorn `prefer-string-slice` on `substring()` | never | always: its fix `s.slice(Math.max(0, start))` is longer and `substring` is not deprecated |
 | JS/TS | unicorn `no-for-loop` | never | always: its for-of fix changes behaviour on strings (UTF-16 units against code points) and unicorn cannot tell strings from arrays |
 | JS/TS | unicorn `no-array-sort`, `no-array-reverse` (`toSorted`/`toReversed`, ES2023) | never | always: there is no autofix and the mutation may be intended |
@@ -888,8 +894,8 @@ script makes a Vue component async, needing `<Suspense>`, and is experimental
 in Svelte). A component that does not parse is unscanned. The rules:
 
 - unicorn (`prefer-module` is reduced to one finding per file: its first use on
-  a changed line, with the number of uses; every unicorn finding is `high`
-  only with an ESLint `fix`, else `low`): prefer-at, prefer-structured-clone,
+  a changed line, with the number of uses; every ESLint finding here and
+  below is `high` only with an ESLint `fix`, else `low`): prefer-at, prefer-structured-clone,
   prefer-node-protocol, prefer-string-replace-all, prefer-array-find,
   prefer-array-flat-map, prefer-array-some, prefer-includes,
   prefer-number-properties, prefer-global-this, prefer-module,
@@ -1027,9 +1033,11 @@ blocks, which @eslint/css does not parse (stylelint's own
 rule ids and messages, so they are not used): the options keep only
 `margin-left/right`, `padding-left/right`,
 `border-left/right` (and their `-color`, `-style`, `-width`), `left` and
-`right` (`LOGICAL_PROPERTIES` in `src/stacks/js.rs`), `high` except `left` and `right`, which are `low` (a positioned box is often physical on purpose); `text-align:
-left|right` is `high`, other values (`float`, `clear`, `resize`, ...) are
-`low`; `width`, `height`, `top`, `bottom`, the other properties and the
+`right` (`LOGICAL_PROPERTIES` in `src/stacks/js.rs`) and the values of
+`text-align`, `float`, `clear`, `resize`, ...; all `low`: neither tool has a
+fix, and the logical form is the physical one only in a left-to-right,
+horizontal writing mode (`left` and `right` would stay `low` even with one,
+a positioned box is often physical on purpose); `width`, `height`, `top`, `bottom`, the other properties and the
 viewport units (`vh` → `dvh`, not `vb`, in the catalogue) are not reported. `plugin/use-baseline` gives `baseline`, with `available` taken from
 the browserslist queries (`baseline widely|newly|<year>`), else `widely`.
 browserslist is resolved as for JS (see above): a `modern` finding whose
