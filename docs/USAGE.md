@@ -1204,8 +1204,9 @@ since the build can read them either way; so is every
 (`path: tools`) keeps its token. The stop names the file, never what it
 holds. When git cannot read one of these configs the action stops too
 (exit 2) rather than call it clean. It does not detect a token in a remote's
-URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, nor includes in
-`.git/config.worktree`: keep those out of the job yourself. It cannot see
+URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, includes in
+`.git/config.worktree`, or a credential helper's store (`~/.git-credentials`
+and the like): keep those out of the job yourself. It cannot see
 the job's permissions or the secrets in runner memory, so the job itself
 must hold nothing worth stealing:
 
