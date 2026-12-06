@@ -56,7 +56,8 @@ jobs:
         run: cargo run --quiet --locked -- --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      # Every test binary runs, so one run shows every failure.
+      - run: cargo test --locked --no-fail-fast
 
   # The action itself (`uses: ./mt`), run by the runner on throwaway
   # repositories made here: a bare origin under RUNNER_TEMP, and the workspace
