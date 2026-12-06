@@ -27,18 +27,37 @@ metadata:
   gate: rust-version
   min: "1.80"
   confidence: high
-# Only a private static that the file fills with get_or_init and never .set()s,
-# try_inserts or reads without initialising (get, get_mut, take, into_inner:
-# LazyLock has no such call). The low twins: -captures when a get_or_init may
-# capture something of its function (see may-capture), -pub when the static
-# has a visibility (another file may .set() it).
+# High only for a private static whose every use in the file is the receiver
+# of its one get_or_init (other-use, second-get-or-init), in a file whose
+# module has no code in another file (code-elsewhere), and whose get_or_init
+# may capture nothing (may-capture). A static the file .set()s, try_inserts or
+# reads without initialising (get, get_mut, take, into_inner: LazyLock has no
+# such call) gets no finding at all. The low twins: -captures when the
+# get_or_init may capture, -pub for the rest (a visibility, code elsewhere, a
+# second get_or_init, another use).
 #
 # may-capture is a heuristic. A get_or_init call is taken to capture when its
-# function has parameters (any closure there may use them), or when its
-# argument names, in lower case, a binding of its function: a let, for, if
-# let / while let, match arm, parameter or closure parameter pattern binds the
-# same name anywhere in the function (a name bound inside the closure itself
-# counts too, which only errs towards low).
+# function has parameters (any closure there may use them); when its argument
+# names, in lower case, a binding of its function: a let, for, if let / while
+# let, match arm, parameter or closure parameter pattern binds the same name
+# anywhere in the function (a name bound inside the closure itself counts too,
+# which only errs towards low); or when its argument holds a macro or a string
+# with `{name` (an inline format argument, `format!("v{version}")`, captures a
+# name no identifier shows).
+#
+# code-elsewhere: a private static is visible to the file's child modules, and
+# a body-less `mod x;` (a `#[path]` one too) loads one from another file,
+# `include!` pulls another file's code into this module; either may .set() it.
+# A crate root (main.rs, lib.rs) without them has no module elsewhere.
+#
+# second-get-or-init: two get_or_init sites have a closest common ancestor;
+# the first site, or the node around it that is that ancestor's child,
+# precedes a sibling that is or holds the second. The file node itself is left
+# out of the climb: ast-grep 0.51 lets the root "precede" its own content.
+#
+# ast-grep loses the calling rule's metavariables (`$NAME`, `$LOCAL`) in a
+# global utility rule (sgconfig.yml `utilDirs`) that another utility calls,
+# so each rule carries its own copy of these utils.
 utils:
   called-on-the-static:
     kind: field_expression
@@ -91,6 +110,49 @@ utils:
                   kind: function_item
                   stopBy: end
                   has: { stopBy: end, matches: binds-the-name }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                any:
+                  - kind: macro_invocation
+                  - { kind: string_literal, regex: "\\{[a-z_]" }
+  code-elsewhere:
+    any:
+      - all:
+          - kind: mod_item
+          - not: { has: { field: body, kind: declaration_list } }
+      - all:
+          - kind: macro_invocation
+          - has: { field: macro, regex: "^(::)?((std|core)::)?include$" }
+  second-get-or-init:
+    all:
+      - matches: get-or-init-on-the-static
+      - any:
+          - precedes:
+              stopBy: end
+              any:
+                - matches: get-or-init-on-the-static
+                - has: { stopBy: end, matches: get-or-init-on-the-static }
+          - inside:
+              stopBy: end
+              not: { kind: source_file }
+              precedes:
+                stopBy: end
+                any:
+                  - matches: get-or-init-on-the-static
+                  - has: { stopBy: end, matches: get-or-init-on-the-static }
+  other-use:
+    all:
+      - kind: identifier
+      - pattern: $NAME
+      - not: { inside: { kind: static_item, field: name } }
+      - not: { inside: { kind: field_expression, field: value, matches: get-or-init-on-the-static } }
+      - not:
+          inside:
+            kind: scoped_identifier
+            field: name
+            inside: { kind: field_expression, field: value, matches: get-or-init-on-the-static }
 rule:
   kind: static_item
   all:
@@ -112,6 +174,21 @@ rule:
           kind: source_file
           stopBy: end
           has: { stopBy: end, matches: may-capture }
+    - not:
+        inside:
+          kind: source_file
+          stopBy: end
+          has: { stopBy: end, matches: code-elsewhere }
+    - not:
+        inside:
+          kind: source_file
+          stopBy: end
+          has: { stopBy: end, matches: other-use }
+    - not:
+        inside:
+          kind: source_file
+          stopBy: end
+          has: { stopBy: end, matches: second-get-or-init }
 ---
 id: rust-oncelock-static-lazylock-captures
 language: rust
@@ -174,6 +251,13 @@ utils:
                   kind: function_item
                   stopBy: end
                   has: { stopBy: end, matches: binds-the-name }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                any:
+                  - kind: macro_invocation
+                  - { kind: string_literal, regex: "\\{[a-z_]" }
 rule:
   kind: static_item
   all:
@@ -197,9 +281,12 @@ metadata:
   gate: rust-version
   min: "1.80"
   confidence: low
-# rust-oncelock-static-lazylock for a static with a visibility (pub,
-# pub(crate), pub(super), ...): another file may .set() or .get() it, which
-# this file cannot show. A get_or_init that may capture is -captures instead.
+# rust-oncelock-static-lazylock where this file cannot show every use: the
+# static has a visibility (pub, pub(crate), pub(super), ...) or its module has
+# code in another file (code-elsewhere), either of which may .set() or .get()
+# it; or the file has a second get_or_init on it or uses it otherwise (`&X`
+# handed on, `.wait()`, `X` in a macro). A get_or_init that may capture is
+# -captures instead. The same utils as rust-oncelock-static-lazylock.
 utils:
   called-on-the-static:
     kind: field_expression
@@ -252,12 +339,54 @@ utils:
                   kind: function_item
                   stopBy: end
                   has: { stopBy: end, matches: binds-the-name }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                any:
+                  - kind: macro_invocation
+                  - { kind: string_literal, regex: "\\{[a-z_]" }
+  code-elsewhere:
+    any:
+      - all:
+          - kind: mod_item
+          - not: { has: { field: body, kind: declaration_list } }
+      - all:
+          - kind: macro_invocation
+          - has: { field: macro, regex: "^(::)?((std|core)::)?include$" }
+  second-get-or-init:
+    all:
+      - matches: get-or-init-on-the-static
+      - any:
+          - precedes:
+              stopBy: end
+              any:
+                - matches: get-or-init-on-the-static
+                - has: { stopBy: end, matches: get-or-init-on-the-static }
+          - inside:
+              stopBy: end
+              not: { kind: source_file }
+              precedes:
+                stopBy: end
+                any:
+                  - matches: get-or-init-on-the-static
+                  - has: { stopBy: end, matches: get-or-init-on-the-static }
+  other-use:
+    all:
+      - kind: identifier
+      - pattern: $NAME
+      - not: { inside: { kind: static_item, field: name } }
+      - not: { inside: { kind: field_expression, field: value, matches: get-or-init-on-the-static } }
+      - not:
+          inside:
+            kind: scoped_identifier
+            field: name
+            inside: { kind: field_expression, field: value, matches: get-or-init-on-the-static }
 rule:
   kind: static_item
   all:
     - has: { field: type, regex: "^(std::sync::)?OnceLock<" }
     - has: { field: name, pattern: $NAME }
-    - has: { kind: visibility_modifier }
     - inside:
         kind: source_file
         stopBy: end
@@ -272,6 +401,20 @@ rule:
           kind: source_file
           stopBy: end
           has: { stopBy: end, matches: may-capture }
+    - any:
+        - has: { kind: visibility_modifier }
+        - inside:
+            kind: source_file
+            stopBy: end
+            has: { stopBy: end, matches: code-elsewhere }
+        - inside:
+            kind: source_file
+            stopBy: end
+            has: { stopBy: end, matches: other-use }
+        - inside:
+            kind: source_file
+            stopBy: end
+            has: { stopBy: end, matches: second-get-or-init }
 ---
 id: rust-duration-from-mins-hours
 language: rust

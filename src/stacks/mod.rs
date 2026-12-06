@@ -101,12 +101,13 @@ impl Tools {
 }
 
 /// `(cargo's bin folder, ~/.local/bin)` for this user's home and `CARGO_HOME`
-/// (set, even empty, it replaces `~/.cargo`). A folder that is not absolute,
-/// from an empty or relative HOME or `CARGO_HOME`, is `None`: a tool must
-/// never be looked up, let alone run, from the scanned folder.
+/// (set and not empty, it replaces `~/.cargo`; an empty one counts as unset,
+/// as cargo's own `home` crate takes it). A folder that is not absolute,
+/// from an empty or relative HOME or a relative `CARGO_HOME`, is `None`: a
+/// tool must never be looked up, let alone run, from the scanned folder.
 fn user_bins(home: Option<&Path>, cargo_home: Option<OsString>) -> (Option<PathBuf>, Option<PathBuf>) {
     let absolute = |p: PathBuf| p.is_absolute().then_some(p);
-    let cargo_home = match cargo_home {
+    let cargo_home = match cargo_home.filter(|dir| !dir.is_empty()) {
         Some(dir) => absolute(PathBuf::from(dir)),
         None => home.and_then(|h| absolute(h.join(".cargo"))),
     };
@@ -254,22 +255,31 @@ const PRUNE_EVERY: Duration = Duration::from_hours(24);
 /// [`prune_cache`] on [`cache_base`], at most once a [`PRUNE_EVERY`] (its
 /// stamp's time says when it last ran). Errors are let be.
 pub fn prune_cache_daily() {
-    let base = cache_base();
-    let now = SystemTime::now();
+    prune_cache_if_due(&cache_base(), SystemTime::now());
+}
+
+/// [`prune_cache`] on `base` unless its stamp was touched within
+/// [`PRUNE_EVERY`] of `now` or `base` does not exist; the stamp is touched
+/// first. `None` when it did not run.
+fn prune_cache_if_due(base: &Path, now: SystemTime) -> Option<Vec<PathBuf>> {
     let stamp = base.join(PRUNE_STAMP);
     let recent = fs::metadata(&stamp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or_default() < PRUNE_EVERY);
-    if recent || !fs::exists(&base).unwrap_or(false) {
-        return;
+    if recent || !fs::exists(base).unwrap_or(false) {
+        return None;
     }
-    let _ = fs::write(&stamp, b"");
-    prune_cache(&base, now);
+    // Its time set outright: rewriting an empty file leaves the time as it
+    // was on Windows, which would prune on every run once a day had passed.
+    let _ = fs::File::create(&stamp).and_then(|f| f.set_modified(now));
+    Some(prune_cache(base, now))
 }
 
 /// Removes the cache folders under `base` (16 hex digits) whose repository
 /// (the first line of their [`CACHE_SOURCE`]) is gone, or that were unused
 /// for [`CACHE_UNUSED`] (the time of their [`CACHE_SOURCE`], else of the
-/// folder). One whose lock a running scan holds, or whose repository cannot
-/// be looked at, is left alone. Returns the folders removed.
+/// folder). One whose lock a running scan holds (or that cannot be locked),
+/// or whose repository cannot be looked at, is left alone. The lock is held
+/// until the folder is gone, so a scan that starts on it meanwhile finds it
+/// taken. Returns the folders removed.
 pub fn prune_cache(base: &Path, now: SystemTime) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let Ok(entries) = fs::read_dir(base) else { return removed };
@@ -284,7 +294,13 @@ pub fn prune_cache(base: &Path, now: SystemTime) -> Vec<PathBuf> {
         let gone = repo.is_some_and(|r| matches!(fs::exists(r.trim()), Ok(false)));
         let used = fs::metadata(&source).or_else(|_| entry.metadata()).and_then(|m| m.modified());
         let unused = used.is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= CACHE_UNUSED);
-        if (gone || unused) && !crate::copy::is_locked(&dir.join(CACHE_LOCK)) && fs::remove_dir_all(&dir).is_ok() {
+        if !(gone || unused) {
+            continue;
+        }
+        let Ok(held) = crate::copy::lock_file(&dir.join(CACHE_LOCK)) else { continue };
+        let gone_now = fs::remove_dir_all(&dir).is_ok();
+        drop(held);
+        if gone_now {
             removed.push(dir);
         }
     }
@@ -345,7 +361,8 @@ mod tests {
         assert_eq!(user_bins(Some(empty), Some(OsString::new())), (None, None));
         assert_eq!(user_bins(Some(Path::new("rel")), Some("rel-cargo".into())), (None, None));
         let home = std::env::temp_dir();
-        assert_eq!(user_bins(Some(&home), Some(OsString::new())).0, None, "an empty CARGO_HOME is no reason to look elsewhere");
+        assert_eq!(user_bins(Some(&home), Some(OsString::new())).0, Some(home.join(".cargo").join("bin")), "an empty CARGO_HOME is unset, as cargo takes it");
+        assert_eq!(user_bins(Some(&home), Some("rel-cargo".into())).0, None, "a relative CARGO_HOME is dropped, never resolved against ~");
         let (cargo, local) = user_bins(Some(&home), None);
         assert_eq!((cargo, local), (Some(home.join(".cargo").join("bin")), Some(home.join(".local").join("bin"))));
         assert_eq!(user_bins(Some(empty), Some(home.clone().into_os_string())).0, Some(home.join("bin")), "an absolute CARGO_HOME alone is enough");
@@ -390,6 +407,34 @@ mod tests {
         assert_eq!(removed, [gone, stale]);
         assert_eq!(left, (true, true, true));
         assert_eq!(after, [held], "free once its scan ended");
+    }
+
+    /// The daily pruning runs only when its stamp is a day old (or missing),
+    /// and touches it: a second run the same day does nothing. A cache base
+    /// that does not exist is not made.
+    #[test]
+    fn the_cache_is_pruned_at_most_once_a_day() {
+        let base = std::env::temp_dir().join(format!("mt-prune-daily-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let now = SystemTime::now();
+        assert_eq!(prune_cache_if_due(&base, now), None);
+        assert!(!base.exists(), "no cache base is made");
+        let gone = base.join("00000000000000b1");
+        fs::create_dir_all(&gone).unwrap();
+        fs::write(gone.join(CACHE_SOURCE), format!("{}\n.\n", base.join("no-such-repo").display())).unwrap();
+        let stamp = base.join(PRUNE_STAMP);
+        fs::write(&stamp, b"").unwrap();
+        let fresh = prune_cache_if_due(&base, now);
+        let kept = gone.is_dir();
+        fs::File::options().write(true).open(&stamp).unwrap().set_modified(now - PRUNE_EVERY - Duration::from_hours(1)).unwrap();
+        let due = prune_cache_if_due(&base, now);
+        let touched = fs::metadata(&stamp).and_then(|m| m.modified()).unwrap();
+        let again = prune_cache_if_due(&base, now);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!((fresh, kept), (None, true), "a stamp from today: nothing runs");
+        assert_eq!(due, Some(vec![gone]), "a day-old stamp: it runs");
+        assert!(now.duration_since(touched).unwrap_or_default() < PRUNE_EVERY, "the stamp is touched");
+        assert_eq!(again, None, "and the next run waits a day");
     }
 
     #[test]

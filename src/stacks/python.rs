@@ -269,24 +269,20 @@ fn parse_ruff(copy: &Path, v: &Value) -> (Vec<Hit>, BTreeMap<String, String>) {
             column: num("/location/column"),
             code: code.to_string(),
             message: message.to_string(),
-            confidence: confidence_for(code, safe_fix),
+            confidence: confidence_for(safe_fix),
         });
     }
     (hits, broken)
 }
 
-/// Codes whose finding is `high` without a safe fix because the rewrite is
-/// provably exact anyway. Empty on purpose: every selected code that ruff
-/// leaves without a fix (PTH118 `os.path.join` → `Path /` gives a `Path`, not
-/// a `str`; FURB/SIM/UP rules without one) needs a human to judge the types
-/// or the control flow around it, so none qualifies.
-const EXACT_WITHOUT_FIX: [&str; 0] = [];
-
 /// `high` only when ruff's own fix is `safe` (mechanical and
 /// behaviour-preserving), for every code; `unsafe`, `display-only` or no fix
-/// at all is `low`, except a code in [`EXACT_WITHOUT_FIX`].
-fn confidence_for(code: &str, safe_fix: bool) -> Confidence {
-    if safe_fix || EXACT_WITHOUT_FIX.contains(&code) { Confidence::High } else { Confidence::Low }
+/// at all is `low`. No code is `high` without a safe fix: every selected code
+/// that ruff leaves without one (PTH118 `os.path.join` → `Path /` gives a
+/// `Path`, not a `str`; FURB/SIM/UP rules without one) needs a human to judge
+/// the types or the control flow around it.
+fn confidence_for(safe_fix: bool) -> Confidence {
+    if safe_fix { Confidence::High } else { Confidence::Low }
 }
 
 /// `(file, why)` of each `Failed to lint <file>: <why>` line on ruff's stderr
@@ -388,19 +384,27 @@ fn target_version(change: &Change, path: String, table: &toml::Table, depth: u32
 mod tests {
     use super::*;
 
+    /// Whatever the code (the newer families or the older ones), only ruff's
+    /// `safe` fix makes a finding `high`: PTH118 has no fix (`Path` is not a
+    /// `str`), SIM108's is unsafe, a `display-only` one is no edit at all.
     #[test]
     fn every_code_is_high_only_with_a_safe_fix() {
-        assert_eq!(confidence_for("PLR1736", true), Confidence::High);
-        assert_eq!(confidence_for("PLR1736", false), Confidence::Low);
-        assert_eq!(confidence_for("C408", false), Confidence::Low);
-        assert_eq!(confidence_for("C408", true), Confidence::High);
-        // The older families too: PTH118 has no fix (`Path` is not a `str`),
-        // SIM108's is unsafe; only a safe fix is mechanical.
-        assert_eq!(confidence_for("UP006", true), Confidence::High);
-        assert_eq!(confidence_for("UP006", false), Confidence::Low);
-        assert_eq!(confidence_for("PTH118", false), Confidence::Low);
-        assert_eq!(confidence_for("SIM108", false), Confidence::Low);
-        assert_eq!(confidence_for("FURB105", false), Confidence::Low);
+        let record =
+            |code: &str, fix: &str| format!(r#"{{"filename":"/copy/a.py","code":"{code}","message":"m","location":{{"row":1,"column":1}},"fix":{fix}}}"#);
+        let safe = r#"{"applicability":"safe"}"#;
+        let records = [
+            record("PLR1736", safe),
+            record("C408", r#"{"applicability":"unsafe"}"#),
+            record("UP006", safe),
+            record("PTH118", "null"),
+            record("SIM108", r#"{"applicability":"unsafe"}"#),
+            record("FURB105", r#"{"applicability":"display-only"}"#),
+        ];
+        let (hits, broken) = ruff_json(&records.iter().map(String::as_str).collect::<Vec<_>>());
+        let got: Vec<(&str, Confidence)> = hits.iter().map(|h| (h.code.as_str(), h.confidence)).collect();
+        let (high, low) = (Confidence::High, Confidence::Low);
+        assert_eq!(got, [("PLR1736", high), ("C408", low), ("UP006", high), ("PTH118", low), ("SIM108", low), ("FURB105", low)]);
+        assert!(broken.is_empty(), "{broken:?}");
     }
 
     fn ruff_json(items: &[&str]) -> (Vec<Hit>, BTreeMap<String, String>) {

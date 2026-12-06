@@ -299,7 +299,11 @@ reads only), and the file is the one `git status` named, with no `--files`
 lookup. Config files (`modern-tara.toml`, `pyproject.toml`, `ruff.toml`,
 `package.json`, `tsconfig.json`, ...) are looked for in the folders on the
 file's way up, not in a listing of the repository; the js and css stacks
-still list it (one `git ls-files`) for the configs they copy. On a file
+still list it (one `git ls-files`) for the configs they copy. Being looked
+for on disk, a config file git ignores counts in the hook, where `scan`,
+which takes only the files git lists, never sees it: a git-ignored
+`.python-version` (or `pyproject.toml`, `package.json`, ...) can make the
+hook and `scan` disagree on whether a finding is `needs-newer`. On a file
 system that ignores letter case, only the file's own name is checked for a
 copy it cannot hold: git named it, and no other file can share it on disk.
 TypeScript is linted
@@ -326,10 +330,10 @@ running out and a panic all end without output and with one line in the
 hook log: `MODERN_TARA_HOOK_LOG`, else `modern-tara/hook.log` in the OS
 cache folder (`%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache`
 on Linux), moved to `<log>.1` (replacing the one before) when it grows past
-1 MiB. One hook at a time moves it: the one that makes `<log>.lock` (a lock
-older than a minute is a dead hook's and is removed) moves the log only if
-it is still past the limit, so hooks running side by side never move a fresh
-log over the full one. A stack that was `skipped` or left the file unscanned
+1 MiB. One hook at a time moves it: the one that holds the lock on
+`<log>.lock` (an OS file lock, freed when its hook ends however it ends; the
+file itself stays) moves the log only if it is still past the limit, so
+hooks running side by side never move a fresh log over the full one. A stack that was `skipped` or left the file unscanned
 is logged too; what the other stack of a component file found is still
 printed. A run slower than `MODERN_TARA_HOOK_SLOW` seconds (default 5; 0
 logs every run) is logged with its time and its phases: each stack's time,
@@ -337,7 +341,8 @@ logs every run) is logged with its time and its phases: each stack's time,
 and `other` (the rest of the scan: diff, configs, copies). A quiet skip
 (another tool, another stack, outside git, ignored, unchanged) logs nothing.
 A `git rev-parse --show-toplevel` that fails for another reason than "not a
-git repository" is logged with git's words; for a repository owned by
+git repository" is logged with git's words (every git call runs with
+`LC_ALL=C`, so these are its English messages under any locale); for a repository owned by
 another user the line gives the `git config --global --add safe.directory`
 command that trusts it (the hook takes no `--git-safe`).
 
@@ -417,7 +422,9 @@ Confidence:
   ruff with a `safe` fix (any code), clippy with a suggestion that is
   `MachineApplicable` in every part (any lint but `allow_attributes`), an
   ESLint, stylelint or @eslint/css finding that carries the tool's own
-  autofix (any rule; `prefer-nullish-coalescing`, which only suggests, where
+  autofix (any rule but those whose autofix is known to change behaviour,
+  see [Shortening rules](#shortening-rules), and logical properties;
+  `prefer-nullish-coalescing`, which only suggests, where
   `??` provably keeps the result), and the findings of `dotnet format`,
   PSScriptAnalyzer and `go fix` outside the exceptions below; plus ast-grep
   catalogue rules whose pattern is the old form itself. `baseline` findings
@@ -429,9 +436,11 @@ Confidence:
   `-D warnings` where a `cfg` hides the linted code), an ESLint, stylelint or
   @eslint/css finding without an autofix (`prefer-top-level-await`,
   `prefer-module`, `prefer-for-of`, `no-var` on a global `var` in a classic
-  or Svelte script, where `let` would not create the global, every logical
-  property, which matches the physical one only in a left-to-right,
-  horizontal writing mode), and
+  or Svelte script, where `let` would not create the global), one whose
+  autofix is known to change behaviour (`prefer-includes`,
+  `prefer-array-find`, `prefer-spread`, `prefer-group-by`, `no-for-loop`),
+  every logical property, fix or not (it matches the physical one only in a
+  left-to-right, horizontal writing mode), and
   ast-grep catalogue heuristics, where the old form is often right where it
   is. The level is `metadata.confidence` in each `rules/*.yml` rule
   (a rule without it counts as `low`). Low today: `csharp-datetime-now`,
@@ -609,7 +618,8 @@ every clippy lint and every ESLint, stylelint and @eslint/css rule (see [JSON](#
 | Rust | clippy `SHORTENING` in `src/stacks/rust.rs`: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, unnecessary_fold, iter_nth_zero, len_zero, single_char_pattern, implicit_clone, collapsible_else_if, unnecessary_lazy_evaluations, redundant_closure (and every other lint) | the message has a suggestion and every child span's `suggestion_applicability` is `"MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`), no suggestion at all, and `allow_attributes` always |
 | C# | IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, CA1829 CA1865 CA1847 CA1858 CA1872 | always (Roslyn code fixes are mechanical) | - |
 | C# | CA1866 | never | always: its fix swaps a culture-aware string comparison for an ordinal char one (`"\u00ADabc".StartsWith("a")` is true, `StartsWith('a')` false) |
-| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
+| JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` and the rows below | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
+| JS/TS | unicorn and typescript-eslint `prefer-includes`, unicorn `prefer-array-find`, `prefer-spread`, `prefer-group-by` (`BEHAVIOUR_CHANGING_FIX` in `src/stacks/js.rs`) | never | always: the autofix is known to change behaviour on the values the rule is meant for. `[NaN].indexOf(NaN) !== -1` is false, `[NaN].includes(NaN)` true; `[, 5].filter((x) => x !== 1)[0]` is 5, `.find(...)` `undefined`; `s.slice()` on a string becomes the array `[...s]`; `Object.groupBy()` has no prototype where the `{}` it replaces had one |
 | JS/TS | unicorn `prefer-string-slice` on `substring()` | never | always: its fix `s.slice(Math.max(0, start))` is longer and `substring` is not deprecated |
 | JS/TS | unicorn `no-for-loop` | never | always: its for-of fix changes behaviour on strings (UTF-16 units against code points) and unicorn cannot tell strings from arrays |
 | JS/TS | unicorn `no-array-sort`, `no-array-reverse` (`toSorted`/`toReversed`, ES2023) | never | always: there is no autofix and the mutation may be intended |
@@ -908,9 +918,12 @@ in Svelte). A component that does not parse is unscanned. The rules:
   [shortening rules](#shortening-rules) no-useless-spread,
   prefer-negative-index, prefer-string-slice (`high` with an ESLint `fix`, else
   `low`; `substring()` findings always `low`) and no-for-loop, no-array-sort,
-  no-array-reverse (always `low`).
+  no-array-reverse (always `low`). prefer-includes, prefer-array-find,
+  prefer-spread and prefer-group-by are always `low` too: their autofix is
+  known to change behaviour (see [Shortening rules](#shortening-rules)).
 - typescript-eslint: prefer-for-of. With a tsconfig, `projectService` also
-  enables prefer-optional-chain, prefer-nullish-coalescing, prefer-includes and
+  enables prefer-optional-chain, prefer-nullish-coalescing, prefer-includes
+  (always `low`, as unicorn's: a `number[]` may hold `NaN`) and
   prefer-string-starts-ends-with. TypeScript reads the repository's
   `node_modules` through a read-only `ts.sys` overlay. A prefer-nullish-coalescing
   finding is `high` only where `??` keeps the behaviour: the tested value's
@@ -1034,10 +1047,10 @@ rule ids and messages, so they are not used): the options keep only
 `margin-left/right`, `padding-left/right`,
 `border-left/right` (and their `-color`, `-style`, `-width`), `left` and
 `right` (`LOGICAL_PROPERTIES` in `src/stacks/js.rs`) and the values of
-`text-align`, `float`, `clear`, `resize`, ...; all `low`: neither tool has a
-fix, and the logical form is the physical one only in a left-to-right,
-horizontal writing mode (`left` and `right` would stay `low` even with one,
-a positioned box is often physical on purpose); `width`, `height`, `top`, `bottom`, the other properties and the
+`text-align`, `float`, `clear`, `resize`, ...; all `low`, with a fix or
+without: the logical form is the physical one only in a left-to-right,
+horizontal writing mode (and a positioned box's `left` and `right` are
+often physical on purpose); `width`, `height`, `top`, `bottom`, the other properties and the
 viewport units (`vh` → `dvh`, not `vb`, in the catalogue) are not reported. `plugin/use-baseline` gives `baseline`, with `available` taken from
 the browserslist queries (`baseline widely|newly|<year>`), else `widely`.
 browserslist is resolved as for JS (see above): a `modern` finding whose
@@ -1186,13 +1199,18 @@ in a method, `DateTime.UtcNow/Now` → `TimeProvider`, `new Random()` →
 `trim_prefix` (1.100; low: ast-grep cannot see types, and `Path::strip_prefix`
 matches too), `static X: OnceLock<T>` filled by `get_or_init` and never
 `.set()`, `.try_insert()`, `.get()`, `.get_mut()`, `.take()` or `.into_inner()`
-in the file → `LazyLock` (1.80; high for a private static, but
+in the file → `LazyLock` (1.80; high only for a private static whose every
+use in the file is the receiver of its one `get_or_init`, but
 `rust-oncelock-static-lazylock-captures`, low, when a `get_or_init` may
-capture: it sits in a function with parameters, or its argument names a
+capture: it sits in a function with parameters, its argument names a
 `let`, `for`, `if let`/`while let`, match-arm, parameter or closure-parameter
-binding of its function (lower-case names; a heuristic that errs towards
-low), and `rust-oncelock-static-lazylock-pub`, low, for a static with a
-visibility such as `pub` or `pub(crate)`, which another file may `.set()`),
+binding of its function (lower-case names), or its argument holds a macro or
+a string with `{name` (`format!("v{version}")`); a heuristic that errs
+towards low; and `rust-oncelock-static-lazylock-pub`, low, for a static with
+a visibility such as `pub` or `pub(crate)`, one in a file whose module has
+code in another file (a body-less `mod x;`, `include!`), either of which
+may `.set()` it, one with a second `get_or_init`, and one used otherwise in
+the file, `&X` handed on or `.wait()`),
 `(std::time::)Duration::from_secs(x * 60 | 60 * x | x * 3600 | 3600 * x)` → `from_mins`/`from_hours` (1.91; no other `x * 60`;
 clippy's duration_suboptimal_units only fires on constants; high); Python
 `asyncio.gather` → `TaskGroup` (3.11, low); JS/TS axios / node-fetch → global
@@ -1245,7 +1263,8 @@ and is rewritten on every use. `scan` prunes the cache at most once a day
 out: a folder whose repository no longer exists (a removed
 `.claude/worktrees/<name>` work tree, say) or that went unused for 30 days
 is removed. A folder whose lock (`.modern-tara.lock`) a running scan holds,
-or whose repository cannot be looked at, is left alone.
+or whose repository cannot be looked at, is left alone; pruning holds that
+lock itself until the folder is gone.
 
 ## Pinned tools
 

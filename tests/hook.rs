@@ -544,6 +544,62 @@ fn a_js_construct_on_a_changed_line_is_reported() {
     assert_eq!(s.log(), "");
 }
 
+/// A `.mjs` file is an ES module whatever `package.json` says: one that does
+/// not parse is logged with its own error, not the `CommonJS` parse's
+/// "'import' and 'export' may appear only with 'sourceType: module'".
+/// The same file fixed is scanned.
+#[test]
+fn a_mjs_file_that_does_not_parse_is_logged_with_its_module_error() {
+    let s = Scratch::new("mjs");
+    let package = "{\n  \"name\": \"tool\",\n  \"private\": true,\n  \"engines\": { \"node\": \">=26\" }\n}\n";
+    let old = "import fs from 'node:fs';\n\nexport const a = fs.existsSync('x');\n";
+    committed(&s.repo(), &[("package.json", package), ("bin/run.mjs", old)]);
+    write(&s.repo(), &[("bin/run.mjs", &format!("{old}export const b = (1;\n"))]);
+    let run = s.edit("Edit", "bin/run.mjs");
+    let log = s.log();
+    if log.contains("js skipped: ") {
+        run.assert_silent();
+        not_here(&format!("js stack skipped ({})", log.trim()));
+        return;
+    }
+    run.assert_silent();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("js left bin/run.mjs unscanned: not parsed: ") && !log.contains("sourceType"), "{log}");
+    write(&s.repo(), &[("bin/run.mjs", &format!("{old}var b = a;\nexport {{ b }};\n"))]);
+    assert!(s.edit("Edit", "bin/run.mjs").context().contains("\nbin/run.mjs:4 no-var: "));
+    assert_eq!(s.log(), log, "nothing more logged");
+}
+
+/// The pin is the nearest one on the file's way up: `pkg/pyproject.toml`
+/// says Python 3.9, so `Optional[int]` (`X | None` from 3.10) on a changed
+/// line of `pkg/x.py` is `needs-newer`, where the top level's 3.13 would make
+/// it `modern`.
+#[test]
+fn a_nested_pin_makes_a_finding_needs_newer() {
+    if !have_python() {
+        return;
+    }
+    let s = Scratch::new("nested-pin");
+    let old = "from typing import Optional\n\nprint(1)\n";
+    committed(
+        &s.repo(),
+        &[
+            ("pyproject.toml", "[project]\nname = \"top\"\nversion = \"1\"\nrequires-python = \">=3.13\"\n"),
+            ("pkg/pyproject.toml", "[project]\nname = \"pkg\"\nversion = \"1\"\nrequires-python = \">=3.9\"\n"),
+            ("pkg/x.py", old),
+            ("y.py", old),
+        ],
+    );
+    let new = format!("{old}print(str(\"x\"))\n\n\ndef f(a: Optional[int]) -> None:\n    print(a)\n");
+    write(&s.repo(), &[("pkg/x.py", &new), ("y.py", &new)]);
+    let nested = s.edit("Edit", "pkg/x.py").context();
+    assert!(nested.starts_with("modern-tara: 1 high-confidence modern finding(s) in pkg/x.py"), "{nested}");
+    assert!(nested.contains("\npkg/x.py:4 UP018: ") && nested.ends_with("Also on changed lines, not listed: 1 needs-newer finding(s)."), "{nested}");
+    let top = s.edit("Edit", "y.py").context();
+    assert!(!top.contains("needs-newer"), "the top level's 3.13 has `X | None`: {top}");
+    assert_eq!(s.log(), "");
+}
+
 /// The budget covers the whole run, reading stdin too: a payload that never
 /// ends is given up on after `MODERN_TARA_HOOK_TIMEOUT`, silently, exit 0.
 #[test]

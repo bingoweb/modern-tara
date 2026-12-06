@@ -420,13 +420,21 @@ fn cool_down() -> Vec<&'static str> {
     let running = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let Some((top, stacks)) = running else { return Vec::new() };
     let now = unix_secs();
-    stacks
-        .into_iter()
-        .filter(|stack| {
-            let file = cooldown_file(&top, stack);
-            file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && fs::write(&file, format!("{now}\n{}\n{stack}\n", top.display())).is_ok()
-        })
-        .collect()
+    stacks.into_iter().filter(|stack| write_whole(&cooldown_file(&top, stack), &format!("{now}\n{}\n{stack}\n", top.display()))).collect()
+}
+
+/// `text` as the file at `path` (its folder made), all at once: written to a
+/// file of this process next to it, then renamed over it, so a hook that
+/// reads it at the same time ([`not_cooling`]) sees the old file or the new
+/// one, never half of one. False when it could not be written.
+fn write_whole(path: &Path, text: &str) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let temp = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    let written = fs::create_dir_all(dir).is_ok() && fs::write(&temp, text).is_ok() && fs::rename(&temp, path).is_ok();
+    if !written {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 /// The `stacks` the budget has not stopped in `top` within [`COOLDOWN`].
@@ -490,16 +498,6 @@ fn log(message: &str) {
     append(&path, &line);
 }
 
-/// A lock file older than this is a dead hook's.
-const STALE_LOCK: Duration = Duration::from_secs(60);
-
-/// `path` with `suffix` added to its name.
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 fn over_limit(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT)
 }
@@ -521,28 +519,18 @@ fn append(path: &Path, line: &str) {
 }
 
 /// Moves the log to `<path>.1` (replacing the one before; a log that cannot
-/// be moved is emptied) while holding `<path>.lock`, made with `create_new`
-/// so one hook at a time rotates, and only when the log is still past the
-/// limit once the lock is held: two hooks that both saw it too big move it
-/// once, never the fresh one over the full one. A hook that finds the lock
-/// taken leaves the rotation to its holder; a lock older than [`STALE_LOCK`]
-/// was left by a dead hook and is removed.
+/// be moved is emptied) while holding the lock on `<path>.lock`
+/// ([`copy::lock_file`]), so one hook at a time rotates, and only when the
+/// log is still past the limit once the lock is held: two hooks that both saw
+/// it too big move it once, never the fresh one over the full one. A hook
+/// that finds the lock taken leaves the rotation to its holder. The OS frees
+/// the lock of a hook that dies, and the file stays: removing it could let
+/// a hook that opened it before lock it while another locks a new one.
 fn rotate(path: &Path) {
-    let lock = with_suffix(path, ".lock");
-    match OpenOptions::new().write(true).create_new(true).open(&lock) {
-        Ok(held) => drop(held),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::metadata(&lock).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > STALE_LOCK) {
-                let _ = fs::remove_file(&lock);
-            }
-            return;
-        }
-        Err(_) => return,
-    }
-    if over_limit(path) && fs::rename(path, with_suffix(path, ".1")).is_err() && over_limit(path) {
+    let Ok(_held) = copy::lock_file(&path.with_added_extension("lock")) else { return };
+    if over_limit(path) && fs::rename(path, path.with_added_extension("1")).is_err() && over_limit(path) {
         let _ = fs::write(path, b"");
     }
-    let _ = fs::remove_file(&lock);
 }
 
 /// `secs` since 1970 in UTC, `2026-12-06T09:41:07Z`.
@@ -723,38 +711,71 @@ mod tests {
                 });
             }
         });
-        let old = fs::read(with_suffix(&path, ".1")).unwrap();
+        let old = fs::read(path.with_added_extension("1")).unwrap();
         let new = fs::read_to_string(&path).unwrap();
-        let lock_left = with_suffix(&path, ".lock").exists();
+        let lock_free = copy::lock_file(&path.with_added_extension("lock")).is_ok();
         let _ = fs::remove_dir_all(&dir);
         assert!(old.starts_with(&full), ".1 is the full log: {} bytes", old.len());
         let lines = String::from_utf8_lossy(&old[full.len()..]).lines().count() + new.lines().count();
         assert_eq!(lines, 8, "{new}");
-        assert!(!lock_left);
+        assert!(lock_free, "every hook let go of the lock");
     }
 
-    /// A fresh lock means another hook is moving the log: this one only
-    /// appends. A stale one (a dead hook's) is removed, and the next line moves the log.
+    /// A held lock means another hook is moving the log: this one only
+    /// appends. Once it is let go (a dead hook's is let go by the OS), the
+    /// next line moves the log.
     #[test]
     fn a_held_log_lock_leaves_the_move_to_its_holder() {
         let dir = std::env::temp_dir().join(format!("mt-hook-lock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hook.log");
-        let lock = with_suffix(&path, ".lock");
         fs::write(&path, vec![b'x'; usize::try_from(LOG_LIMIT).unwrap() + 1]).unwrap();
-        fs::write(&lock, b"").unwrap();
+        let held = copy::lock_file(&path.with_added_extension("lock")).unwrap();
         append(&path, "one\n");
-        let kept = (with_suffix(&path, ".1").exists(), fs::read(&path).unwrap().ends_with(b"one\n"));
-        fs::File::options().write(true).open(&lock).unwrap().set_modified(SystemTime::now() - STALE_LOCK - STALE_LOCK).unwrap();
+        let kept = (path.with_added_extension("1").exists(), fs::read(&path).unwrap().ends_with(b"one\n"));
+        drop(held);
         append(&path, "two\n");
-        let stale_gone = !lock.exists();
-        append(&path, "three\n");
-        let moved = (fs::read_to_string(&path).unwrap(), with_suffix(&path, ".1").exists());
+        let moved = (fs::read_to_string(&path).unwrap(), path.with_added_extension("1").exists());
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(kept, (false, true));
-        assert!(stale_gone);
-        assert_eq!(moved, ("three\n".to_string(), true));
+        assert_eq!(moved, ("two\n".to_string(), true));
+    }
+
+    /// A cooldown file is replaced whole: a hook reading it while another
+    /// writes it sees the old text or the new one, never part of one, and no
+    /// file of the write is left next to it.
+    #[test]
+    fn a_cooldown_file_is_never_read_half_written() {
+        let dir = std::env::temp_dir().join(format!("mt-hook-whole-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("deep").join("0123456789abcdef");
+        let texts = ["a\n".repeat(200_000), "b\n".repeat(300_000)];
+        assert!(write_whole(&path, &texts[0]), "the folder is made");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut reads, mut torn, mut written) = (0, 0, 0);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut ok = 0;
+                for i in 0..60 {
+                    ok += usize::from(write_whole(&path, &texts[i % 2]));
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                ok
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    reads += 1;
+                    torn += usize::from(!texts.contains(&text));
+                }
+            }
+            written = writer.join().unwrap();
+        });
+        let left: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(written > 0 && reads > 0, "{written} writes, {reads} reads");
+        assert_eq!(torn, 0, "{torn} of {reads} reads saw part of a file");
+        assert_eq!(left, [path.file_name().unwrap()]);
     }
 
     #[test]

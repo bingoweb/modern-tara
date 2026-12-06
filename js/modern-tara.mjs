@@ -499,9 +499,11 @@ async function runEslint() {
           // Said to be a classic script but it is not one: lint it as the ES module it is.
           retry.push({ ...entry, sourceType: 'module', fromScript: true });
         } else if (attempt === 0 && entry) {
-          // Retry once: the other module kind for JS, no type info for TS.
+          // Retry once: the other module kind for JS whose kind comes from
+          // package.json (`.mjs` is always a module and `.cjs` always
+          // CommonJS, so their own error stands), no type info for TS.
           if (entry.ts && entry.typeAware) retry.push({ ...entry, typeAware: false });
-          else if (!entry.ts) retry.push({ ...entry, sourceType: entry.sourceType === 'module' ? 'commonjs' : 'module' });
+          else if (!entry.ts && !['mjs', 'cjs'].includes(ext(entry.path))) retry.push({ ...entry, sourceType: entry.sourceType === 'module' ? 'commonjs' : 'module' });
           else unparsed(`not parsed: ${fatal.message}`);
         } else if (entry?.fromScript) {
           unparsed(`not parsed as a classic script or as an ES module: ${fatal.message}`);
@@ -729,7 +731,7 @@ async function runStylelint() {
     for (const [rule, outs] of byRule) {
       if (!(await stylelint.rules[rule])?.meta?.fixable) continue;
       // Lines, columns and edits all count from after a BOM.
-      let text = code.replace(/^﻿/, '');
+      let text = code.replace(/^\uFEFF/, '');
       let open = outs.map((out) => ({ out, at: offsetOf(text, out.line, out.column) }));
       for (let round = 0; round < 8 && open.length > 0; round++) {
         const res = await stylelint.lint({ ...options, code: text, config: { ...options.config, rules: { [rule]: options.config.rules[rule] } } });

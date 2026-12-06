@@ -1,5 +1,6 @@
 //! Read-only git: diffs, file lists and blob contents. Every call passes
-//! `--no-optional-locks` (no opportunistic index refresh), turns fsmonitor off
+//! `--no-optional-locks` (no opportunistic index refresh), turns fsmonitor off,
+//! runs with `LC_ALL=C` (git's messages in English, for the ones matched here)
 //! and never runs in a mode that writes to the repository. The user's diff
 //! settings never shape a diff: `GIT_DIFF_OPTS` and `GIT_EXTERNAL_DIFF` are
 //! removed, prefixes, colour, context, relative paths, external diffs and
@@ -119,6 +120,10 @@ impl Git {
             .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // git's messages in English, whatever the user's locale: its
+            // stderr is matched ("not a git repository", "dubious ownership").
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
             // `GIT_DIFF_OPTS=--unified=3` wins over `-U0`; the external diff is off anyway.
             .env_remove("GIT_DIFF_OPTS")
             .env_remove("GIT_EXTERNAL_DIFF")
@@ -268,11 +273,24 @@ impl Git {
     }
 
     /// [`Git::path_state`], and from the same `git status` (its `-b` header,
-    /// `## No commits yet on <branch>`) whether HEAD has a commit.
+    /// `## No commits yet on <branch>`) whether HEAD has a commit. The header
+    /// leaves out the ahead/behind count (`--no-ahead-behind`, git 2.17), which
+    /// would walk the history between the branch and its upstream.
     pub fn path_status(&self, path: &str) -> Result<PathStatus, String> {
         let spec = format!(":({}){path}", if CASE_BLIND_PATHS { "literal,icase" } else { "literal" });
-        let args =
-            ["status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--ignored=matching", "--no-renames", "--ignore-submodules=all", "--", &spec];
+        let args = [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-b",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--",
+            &spec,
+        ];
         let out = self.run(&args)?;
         Ok(PathStatus { state: path_state_of(&out.stdout, path), has_head: has_head_of(&out.stdout) })
     }
@@ -900,6 +918,55 @@ mod tests {
         ];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen, expected, "{paths:?}: `[id]` is no class");
+    }
+
+    /// One `ls-files -t` splits into tracked and untracked (`? `) paths, as
+    /// `ls_index` and `ls_untracked` list them: an untracked file in build
+    /// output (`bin/` next to a .NET project) is in the untracked list,
+    /// where the listing drops it, and a tracked one there stays tracked.
+    #[test]
+    fn tracked_and_untracked_come_apart_from_one_listing() {
+        let dir = std::env::temp_dir().join(format!("mt-git-ls-t-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        for f in ["App.csproj", "bin/kept.py", "src/a.py", ".gitignore"] {
+            std::fs::write(dir.join(f), if f == ".gitignore" { "*.log\n" } else { "x = 1\n" }).unwrap();
+        }
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-verify", "-m", "one"]);
+        for f in ["bin/out.py", "src/new.py", "src/run.log"] {
+            std::fs::write(dir.join(f), "x = 2\n").unwrap();
+        }
+        let repo = Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
+        let (tracked, untracked) = repo.ls_tracked_and_untracked().unwrap();
+        let (index, others) = (repo.ls_index().unwrap(), repo.ls_untracked().unwrap());
+        let kept: Vec<&String> = untracked.iter().filter(|p| !crate::change::is_build_output(&dir, p)).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tracked, [".gitignore", "App.csproj", "bin/kept.py", "src/a.py"]);
+        assert_eq!(untracked, ["bin/out.py", "src/new.py"], "the ignored log is in neither");
+        assert_eq!((tracked.clone(), untracked.clone()), (index, others));
+        assert_eq!(kept, ["src/new.py"], "build output dropped");
+    }
+
+    /// git runs with `LC_ALL=C` and no `LANGUAGE`, so its messages are the
+    /// English ones matched here; an alias's shell shows the environment it gets.
+    #[test]
+    fn git_runs_in_the_c_locale() {
+        let repo = Git { exe: PathBuf::from("git"), repo: std::env::temp_dir(), safe: false };
+        let out = repo.cmd().args(["-c", "alias.locale=!echo \"$LC_ALL/${LANGUAGE-unset}\"", "locale"]).run().unwrap();
+        assert!(out.ok(), "{}", out.stderr_text());
+        assert_eq!(out.stdout_text().trim(), "C/unset");
     }
 
     /// A rename on disk that changes only the letter case (`Mod.py` to

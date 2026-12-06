@@ -215,6 +215,11 @@ mod tests {
     /// ast-grep ([`crate::stacks::Tools::find`]); `None` (with a note) without
     /// one, which fails in CI: there a skip would leave every assertion unchecked.
     fn rust_scan(code: &str) -> Option<Vec<Match>> {
+        rust_scan_as("a.rs", code)
+    }
+
+    /// [`rust_scan`] with the file named `name` (`src/main.rs`, say).
+    fn rust_scan_as(name: &str, code: &str) -> Option<Vec<Match>> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let Some(exe) = crate::stacks::Tools::find().ast_grep else {
             assert!(!in_ci(), "ast-grep not found in CI, where it is installed: the catalogue test would check nothing");
@@ -223,14 +228,15 @@ mod tests {
         };
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("mt-sg-rust-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.rs"), code).unwrap();
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, code).unwrap();
         let home = Path::new(env!("CARGO_MANIFEST_DIR"));
         let out = Cmd::new(exe)
             .arg("scan")
             .arg("--config")
             .arg(home.join("sgconfig.yml"))
-            .args(["--json=stream", "--include-metadata", "a.rs"])
+            .args(["--json=stream", "--include-metadata", name])
             .cwd(&dir)
             .run()
             .unwrap();
@@ -384,6 +390,108 @@ impl S {
         let Some(found) = rust_matches(code) else { return };
         assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock"), vec![2], "{found:?}");
         assert_eq!(lines_of(&found, "rust-oncelock-static-lazylock-captures"), vec![3, 4], "{found:?}");
+    }
+
+    /// `(rule, line)` of the three `OnceLock` rules on `code` in a file named
+    /// `name`, by line: every static is in one rule at most.
+    fn oncelock_matches(name: &str, code: &str) -> Option<Vec<(String, u32)>> {
+        let mut found: Vec<(String, u32)> =
+            rust_scan_as(name, code)?.into_iter().filter(|m| m.rule.starts_with("rust-oncelock-")).map(|m| (m.rule, m.line)).collect();
+        found.sort_by_key(|(_, line)| *line);
+        Some(found)
+    }
+
+    /// A captured name can hide inside a string: `format!("v{version}")`
+    /// captures `version`, which `LazyLock` cannot. Any macro in the
+    /// argument, or a string with `{name`, may capture: `low` (`-captures`).
+    #[test]
+    fn oncelock_rule_is_low_when_a_macro_or_a_format_string_may_capture() {
+        let code = "use std::sync::OnceLock;
+static FMT: OnceLock<String> = OnceLock::new();
+static MACRO: OnceLock<Vec<u32>> = OnceLock::new();
+static BRACED: OnceLock<String> = OnceLock::new();
+static PLAIN: OnceLock<String> = OnceLock::new();
+pub fn fmt() -> &'static str { let version = 3; FMT.get_or_init(|| format!(\"v{version}\")) }
+pub fn mac() -> &'static [u32] { MACRO.get_or_init(|| vec![1, 2]) }
+pub fn braced() -> &'static str { BRACED.get_or_init(|| String::from(\"{x}\")) }
+pub fn plain() -> &'static str { PLAIN.get_or_init(|| String::from(\"x\")) }
+";
+        let Some(found) = oncelock_matches("a.rs", code) else { return };
+        assert_eq!(found, [(CAPTURES, 2), (CAPTURES, 3), (CAPTURES, 4), (HIGH, 5)].map(|(r, l)| (r.to_string(), l)), "{found:?}");
+    }
+
+    const HIGH: &str = "rust-oncelock-static-lazylock";
+    const CAPTURES: &str = "rust-oncelock-static-lazylock-captures";
+    const PUB: &str = "rust-oncelock-static-lazylock-pub";
+
+    /// A private static is visible to the file's child modules: one that
+    /// `mod child;` loads from another file (or code `include!` pulls in)
+    /// may `.set()` it, which this file cannot show, so it is only `low`
+    /// (`-pub`). Inline modules are in the file. A crate root without a
+    /// `mod x;` has no module in another file, so its name changes nothing.
+    #[test]
+    fn oncelock_rule_is_low_where_another_file_may_set_a_private_static() {
+        let body = "use std::sync::OnceLock;
+static ROOT: OnceLock<u32> = OnceLock::new();
+pub fn root() -> u32 { *ROOT.get_or_init(|| 1) }
+";
+        let with = |item: &str| format!("{body}{item}\n");
+        let Some(child) = oncelock_matches("a.rs", &with("mod child;")) else { return };
+        assert_eq!(child, [(PUB.to_string(), 2)], "mod child;");
+        let pathed = oncelock_matches("src/lib.rs", &with("#[path = \"other.rs\"]\nmod other;")).unwrap();
+        assert_eq!(pathed, [(PUB.to_string(), 2)], "#[path] mod other;");
+        let included = oncelock_matches("a.rs", &with("include!(\"more.rs\");")).unwrap();
+        assert_eq!(included, [(PUB.to_string(), 2)], "include!");
+        let inline = oncelock_matches("a.rs", &with("mod inner { pub fn f() -> u32 { 1 } }")).unwrap();
+        assert_eq!(inline, [(HIGH.to_string(), 2)], "an inline module");
+        for root in ["src/main.rs", "src/lib.rs"] {
+            assert_eq!(oncelock_matches(root, body).unwrap(), [(HIGH.to_string(), 2)], "{root} without a mod x;");
+        }
+    }
+
+    /// `high` only where every use of the static in the file is the receiver
+    /// of its one `.get_or_init`: a second `get_or_init` (two initialisers
+    /// `LazyLock` cannot hold), `&X` handed on (a `&OnceLock` parameter), or a
+    /// call `LazyLock` lacks (`.wait()`) make it `low` (`-pub`).
+    #[test]
+    fn oncelock_rule_is_high_only_when_one_get_or_init_is_its_only_use() {
+        let code = "use std::sync::OnceLock;
+static TWICE: OnceLock<u32> = OnceLock::new();
+static PASSED: OnceLock<u32> = OnceLock::new();
+static WAITED: OnceLock<u32> = OnceLock::new();
+static NESTED: OnceLock<u32> = OnceLock::new();
+static ONCE: OnceLock<u32> = OnceLock::new();
+static PATHED: OnceLock<u32> = OnceLock::new();
+fn takes(_: &OnceLock<u32>) {}
+pub fn a() -> u32 { *TWICE.get_or_init(|| 1) }
+pub fn b() -> u32 { *TWICE.get_or_init(|| 2) }
+pub fn passed() -> u32 { takes(&PASSED); *PASSED.get_or_init(|| 3) }
+pub fn waited() -> u32 { WAITED.get_or_init(|| 4); *WAITED.wait() }
+pub fn nested() -> u32 { *NESTED.get_or_init(|| *NESTED.get_or_init(|| 5)) }
+pub fn once() -> u32 { *ONCE.get_or_init(|| 6) }
+pub fn pathed() -> u32 { *crate::PATHED.get_or_init(|| 7) }
+";
+        let Some(found) = oncelock_matches("a.rs", code) else { return };
+        let want = [(PUB, 2), (PUB, 3), (PUB, 4), (PUB, 5), (HIGH, 6), (HIGH, 7)];
+        assert_eq!(found, want.map(|(r, l)| (r.to_string(), l)), "{found:?}");
+    }
+
+    /// The three rules' copies of their utils stay the same: a fix to one
+    /// copy must reach the others. ast-grep loses a rule's metavariables in a
+    /// global utility rule that another utility calls, so they cannot share one.
+    #[test]
+    fn oncelock_rules_share_their_utils() {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("rules").join("rust.yml")).unwrap();
+        let utils_of = |id: &str| {
+            let doc = text.split("\n---").find(|d| d.contains(&format!("id: {id}\n"))).unwrap();
+            let start = doc.find("\nutils:\n").unwrap();
+            let end = doc.find("\nrule:\n").unwrap();
+            doc[start..end].to_string()
+        };
+        let (high, low_pub, captures) = (utils_of(HIGH), utils_of(PUB), utils_of(CAPTURES));
+        assert_eq!(high, low_pub);
+        assert!(high.starts_with(&captures), "-captures carries the first utils of the other two:\n{captures}");
+        assert!(captures.contains("may-capture:") && high.contains("other-use:"));
     }
 
     #[test]

@@ -184,35 +184,45 @@ const NO_FOR_LOOP: &str = "unicorn/no-for-loop";
 /// ES2023 copy methods: no autofix (the mutation may be intended), so always `low`.
 const ES2023_COPY_RULES: [&str; 2] = ["unicorn/no-array-sort", "unicorn/no-array-reverse"];
 
+/// Rules whose autofix is known to change behaviour on the values they are
+/// meant for, which the rule cannot tell apart: always `low`.
+/// - `prefer-includes` (unicorn's and typescript-eslint's): `indexOf(x) !== -1`
+///   never finds `NaN`, `includes(x)` does (unicorn skips only a `NaN` it can
+///   see, typescript-eslint none), and `includes` finds `undefined` in an
+///   array hole where `indexOf` skips it.
+/// - `prefer-array-find`: `filter(f)[0]` skips array holes, `find(f)` calls
+///   `f` on them (`[, 5].filter((x) => x !== 1)[0]` is 5, `find` gives `undefined`).
+/// - `prefer-spread`: `s.slice()` becomes `[...s]`, an array where `s` is a
+///   string; on an array, `slice()` keeps holes and the subclass, spread does not.
+/// - `prefer-group-by`: a `{}` accumulator becomes `Object.groupBy()`, whose
+///   result has no prototype (`hasOwnProperty`, `toString` are gone) and
+///   keeps a `__proto__` key as its own.
+const BEHAVIOUR_CHANGING_FIX: [&str; 5] =
+    ["unicorn/prefer-includes", "@typescript-eslint/prefer-includes", "unicorn/prefer-array-find", "unicorn/prefer-spread", "unicorn/prefer-group-by"];
+
 /// `??` keeps `''`, `0`, `0n`, `false` and `NaN` where `||` replaces them: `high`
 /// only where the driver marks the finding `nullishSafe` (`NULLISH` in `js/modern-tara.eslint.mjs`).
 const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
 
-/// Rules whose finding is `high` without an autofix because the rewrite is
-/// provably exact anyway. Empty on purpose: the selected rules that offer no
-/// autofix (`prefer-for-of`, `prefer-module`, `prefer-top-level-await`, the
-/// typescript-eslint rules where they only suggest) leave a choice the
-/// types or the program around them decide, so none qualifies.
-const EXACT_WITHOUT_FIX: [&str; 0] = [];
-
 /// `high` only when the finding carries `ESLint`'s own autofix (the driver's
-/// `fixable`; a suggestion alone does not count), for every rule: `ESLint` and
-/// typescript-eslint attach an autofix only where it keeps the behaviour.
-/// Always `low` despite a fix: `no-for-loop`, the ES2023 copy rules and a
-/// `substring()` finding of `prefer-string-slice` (its fix
-/// `s.slice(Math.max(0, start))` is longer and `substring` is not
-/// deprecated). `NULLISH` has only a suggestion: `high` exactly where the
-/// driver marks it `nullishSafe` (`??` keeps the result). `result` is the
-/// driver's record of the finding.
+/// `fixable`; a suggestion alone does not count): `ESLint`, typescript-eslint
+/// and unicorn attach an autofix where they take it to keep the behaviour and
+/// leave the rest to a suggestion. No rule is `high` without one: those that
+/// only suggest (`prefer-for-of`, `prefer-module`, `prefer-top-level-await`,
+/// the typescript-eslint rules where they suggest) leave a choice the types
+/// or the program around them decide. A rule whose autofix is known to
+/// change behaviour anyway is listed `low`: `no-for-loop`,
+/// [`BEHAVIOUR_CHANGING_FIX`], the ES2023 copy rules and a `substring()`
+/// finding of `prefer-string-slice` (its fix `s.slice(Math.max(0, start))` is
+/// longer and `substring` is not deprecated). `NULLISH` has only a
+/// suggestion: `high` exactly where the driver marks it `nullishSafe` (`??`
+/// keeps the result). `result` is the driver's record of the finding.
 fn confidence_for(rule: &str, result: &Value) -> Confidence {
     let flag = |k: &str| result.get(k).and_then(Value::as_bool).unwrap_or(false);
     let message = result.get("message").and_then(Value::as_str).unwrap_or("");
     let substring = rule == "unicorn/prefer-string-slice" && message.contains("`String#substring()`");
-    let high = if rule == NULLISH {
-        flag("nullishSafe")
-    } else {
-        rule != NO_FOR_LOOP && !ES2023_COPY_RULES.contains(&rule) && !substring && (flag("fixable") || EXACT_WITHOUT_FIX.contains(&rule))
-    };
+    let always_low = rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || BEHAVIOUR_CHANGING_FIX.contains(&rule) || substring;
+    let high = if rule == NULLISH { flag("nullishSafe") } else { !always_low && flag("fixable") };
     if high { Confidence::High } else { Confidence::Low }
 }
 
@@ -957,18 +967,19 @@ pub fn run_css(ctx: &Ctx, files: &[String]) -> StackReport {
 /// The kind and confidence of a stylelint or @eslint/css finding (`r`, the
 /// driver's record), `None` to drop it. A `modern` finding is `high` only
 /// with the tool's own fix (`fixable`: stylelint's edit info, `ESLint`'s
-/// `fix`), and then only where its rule's own check allows it (a logical
-/// property named in [`LOGICAL_PROPERTIES`], a vendor prefix whose
-/// unprefixed form is Baseline). A `baseline` finding names a feature the
-/// targets may lack: there is no fix to rate, so it stays `high`.
+/// `fix`), and then only where its rule's own check allows it (a vendor
+/// prefix whose unprefixed form is Baseline). A logical property is always
+/// `low`, fix or not: the logical form is the physical one only in a
+/// left-to-right, horizontal writing mode. A `baseline` finding names a
+/// feature the targets may lack: there is no fix to rate, so it stays `high`.
 fn css_verdict(rule: &str, message: &str, r: &Value) -> Option<(Kind, Confidence)> {
     let flag = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
     let fix = if flag("fixable") { Confidence::High } else { Confidence::Low };
     Some(match rule {
         "plugin/use-baseline" => (Kind::Baseline, Confidence::High),
         LONGHAND_RULE if !names_newer_shorthand(message) => return None,
-        LONGHAND_RULE => (Kind::Modern, Confidence::Low),
-        LOGICAL_RULE => (Kind::Modern, if logical_confidence(message)? == Confidence::High { fix } else { Confidence::Low }),
+        LOGICAL_RULE if !logical_kept(message) => return None,
+        LONGHAND_RULE | LOGICAL_RULE => (Kind::Modern, Confidence::Low),
         _ if VENDOR_RULES.contains(&rule) => (Kind::Modern, if flag("vendorHigh") { fix } else { Confidence::Low }),
         _ => (Kind::Modern, fix),
     })
@@ -977,13 +988,12 @@ fn css_verdict(rule: &str, message: &str, r: &Value) -> Option<(Kind, Confidence
 /// The logical-properties rule: @eslint/css's for plain `.css`, and the
 /// stylelint rule of the same name and messages (`js/modern-tara.stylelint.mjs`)
 /// for scss, less and `<style>` blocks. Its options (from the driver)
-/// keep only `LOGICAL_PROPERTIES` and no units; see [`logical_confidence`].
+/// keep only `LOGICAL_PROPERTIES` and no units; see [`logical_kept`].
 const LOGICAL_RULE: &str = "css/prefer-logical-properties";
 
 /// The physical properties of the horizontal direction the CSS catalogue
 /// names; every other property (`width`, `top`, ...) and every unit (`vh`)
-/// is left out. All but `left`/`right` are high confidence: a positioned
-/// box's inset is often physical on purpose, so those two only warn.
+/// is left out. Their findings are all `low` ([`css_verdict`]).
 pub const LOGICAL_PROPERTIES: [&str; 14] = [
     "margin-left",
     "margin-right",
@@ -1001,18 +1011,14 @@ pub const LOGICAL_PROPERTIES: [&str; 14] = [
     "right",
 ];
 
-/// Confidence of a logical-properties message, `None` to drop it: a
-/// `LOGICAL_PROPERTIES` property is high (`left`/`right` low); a value is high for `text-align:
-/// left|right` (logical `start`/`end`), else low (`float`, `clear`,
-/// `resize`, ...); any other property or a unit is dropped.
-fn logical_confidence(message: &str) -> Option<Confidence> {
-    let quoted: Vec<&str> = message.split('\'').skip(1).step_by(2).collect();
+/// Whether a logical-properties message is kept: a `LOGICAL_PROPERTIES`
+/// property and every value (`text-align`, `float`, `clear`, `resize`, ...);
+/// any other property or a unit is dropped.
+fn logical_kept(message: &str) -> bool {
     if message.starts_with("Expected logical property") {
-        quoted.get(1).filter(|p| LOGICAL_PROPERTIES.contains(p)).map(|&p| if matches!(p, "left" | "right") { Confidence::Low } else { Confidence::High })
-    } else if message.starts_with("Expected logical value") {
-        Some(if matches!(quoted.first(), Some(&("start" | "end"))) { Confidence::High } else { Confidence::Low })
+        message.split('\'').nth(3).is_some_and(|p| LOGICAL_PROPERTIES.contains(&p))
     } else {
-        None
+        message.starts_with("Expected logical value")
     }
 }
 
@@ -1097,13 +1103,37 @@ mod tests {
         for rule in ["no-var", "prefer-template", "object-shorthand", "prefer-object-has-own", "@typescript-eslint/prefer-optional-chain"] {
             assert_eq!(c(rule, true, ""), Confidence::High, "{rule}");
         }
-        assert!(EXACT_WITHOUT_FIX.is_empty(), "every entry needs its proof next to the list");
         let eslint = include_str!("../../js/modern-tara.eslint.mjs");
         for rule in FIX_GATED.iter().chain(&ES2023_COPY_RULES).chain(&[NO_FOR_LOOP]) {
             let name = rule.trim_start_matches("unicorn/");
             assert!(eslint.contains(&format!("'{name}'")), "{name}");
             assert!(RULES.iter().any(|r| r.id == *rule), "{rule}");
         }
+    }
+
+    /// An autofix known to change behaviour is no `high` finding: each rule
+    /// is `low` with its fix, and is a rule the driver runs.
+    #[test]
+    fn autofixes_that_change_behaviour_are_low() {
+        let fixed = |rule: &str| confidence_for(rule, &json!({"fixable": true, "message": "m"}));
+        // `[NaN].indexOf(NaN) !== -1` is false, `[NaN].includes(NaN)` true.
+        assert_eq!(fixed("unicorn/prefer-includes"), Confidence::Low);
+        // The same rewrite with types: a `number[]` may hold `NaN`.
+        assert_eq!(fixed("@typescript-eslint/prefer-includes"), Confidence::Low);
+        // `[, 5].filter((x) => x !== 1)[0]` is 5, `[, 5].find((x) => x !== 1)` undefined.
+        assert_eq!(fixed("unicorn/prefer-array-find"), Confidence::Low);
+        // `'ab'.slice()` is `'ab'`, `[...'ab']` is `['a', 'b']`.
+        assert_eq!(fixed("unicorn/prefer-spread"), Confidence::Low);
+        // `Object.groupBy()` has no prototype: `groups.hasOwnProperty` is gone.
+        assert_eq!(fixed("unicorn/prefer-group-by"), Confidence::Low);
+        let eslint = include_str!("../../js/modern-tara.eslint.mjs");
+        for rule in BEHAVIOUR_CHANGING_FIX {
+            assert!(RULES.iter().any(|r| r.id == rule), "{rule}");
+            let name = rule.rsplit('/').next().unwrap();
+            assert!(eslint.contains(&format!("'{name}'")), "{name}");
+        }
+        // A rule whose autofix keeps the behaviour stays `high` with it.
+        assert_eq!(fixed("unicorn/prefer-at"), Confidence::High);
     }
 
     #[test]
@@ -1300,7 +1330,7 @@ mod tests {
         assert_eq!(v("media-feature-range-notation", "m", json!({})), modern(Confidence::Low));
         let property = "Expected logical property 'margin-inline-start' instead of 'margin-left'.";
         assert_eq!(v(LOGICAL_RULE, property, json!({"fixable": false})), modern(Confidence::Low));
-        assert_eq!(v(LOGICAL_RULE, property, json!({"fixable": true})), modern(Confidence::High));
+        assert_eq!(v(LOGICAL_RULE, property, json!({"fixable": true})), modern(Confidence::Low), "a fix does not make it high");
         assert_eq!(v(LOGICAL_RULE, "Expected logical property 'inline-size' instead of 'width'.", json!({"fixable": true})), None);
         assert_eq!(v("property-no-vendor-prefix", "m", json!({"fixable": true, "vendorHigh": true})), modern(Confidence::High));
         assert_eq!(v("property-no-vendor-prefix", "m", json!({"fixable": false, "vendorHigh": true})), modern(Confidence::Low));
@@ -1309,19 +1339,33 @@ mod tests {
         assert_eq!(v("plugin/use-baseline", "m", json!({})), Some((Kind::Baseline, Confidence::High)));
     }
 
+    /// Every logical-properties finding the catalogue names is kept as `low`,
+    /// with or without a fix: `margin-left` and `margin-inline-start` differ
+    /// in a right-to-left or vertical writing mode, and a positioned box's
+    /// `left`/`right` is often physical on purpose. Other properties and the
+    /// units are dropped.
     #[test]
-    fn logical_properties_are_high_only_when_unambiguous() {
-        let c = |m: &str| logical_confidence(m);
-        assert_eq!(c("Expected logical property 'margin-inline-start' instead of 'margin-left'."), Some(Confidence::High));
-        // A positioned box's `left`/`right` is often physical on purpose: a warning, never a gate stop.
-        assert_eq!(c("Expected logical property 'inset-inline-end' instead of 'right'."), Some(Confidence::Low));
-        assert_eq!(c("Expected logical property 'inset-inline-start' instead of 'left'."), Some(Confidence::Low));
-        assert_eq!(c("Expected logical property 'border-inline-start-width' instead of 'border-left-width'."), Some(Confidence::High));
-        assert_eq!(c("Expected logical property 'inline-size' instead of 'width'."), None);
-        assert_eq!(c("Expected logical property 'inset-block-start' instead of 'top'."), None);
-        assert_eq!(c("Expected logical unit 'vb' instead of 'vh'."), None);
-        assert_eq!(c("Expected logical value 'end' instead of 'right'."), Some(Confidence::High));
-        assert_eq!(c("Expected logical value 'inline-start' instead of 'left'."), Some(Confidence::Low));
+    fn logical_properties_are_always_low() {
+        let v = |message: &str, fixable: bool| css_verdict(LOGICAL_RULE, message, &json!({"rule": LOGICAL_RULE, "message": message, "fixable": fixable}));
+        let low = Some((Kind::Modern, Confidence::Low));
+        for message in [
+            "Expected logical property 'margin-inline-start' instead of 'margin-left'.",
+            "Expected logical property 'inset-inline-end' instead of 'right'.",
+            "Expected logical property 'inset-inline-start' instead of 'left'.",
+            "Expected logical property 'border-inline-start-width' instead of 'border-left-width'.",
+            "Expected logical value 'end' instead of 'right'.",
+            "Expected logical value 'inline-start' instead of 'left'.",
+        ] {
+            assert_eq!(v(message, true), low, "{message} with a fix");
+            assert_eq!(v(message, false), low, "{message}");
+        }
+        for message in [
+            "Expected logical property 'inline-size' instead of 'width'.",
+            "Expected logical property 'inset-block-start' instead of 'top'.",
+            "Expected logical unit 'vb' instead of 'vh'.",
+        ] {
+            assert_eq!(v(message, true), None, "{message}");
+        }
     }
 
     #[test]
