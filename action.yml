@@ -64,30 +64,55 @@ runs:
           }
           # Opted in: still no credential that the pull request's build could read.
           $found = @(@('GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN') | Where-Object { [Environment]::GetEnvironmentVariable($_) } | ForEach-Object { "the $_ environment variable" })
-          # actions/checkout keeps its token as an http extraheader, in .git/config or (v6) in a file .git/config includes.
-          $header = '^http\..*\.extraheader$'
-          $held = @(git config --get-regexp $header 2>$null).Count -gt 0
+          # actions/checkout keeps its token as an http extraheader: in .git/config, or (v6 and later) in
+          # $RUNNER_TEMP/git-credentials-<id>.config, which .git/config includes. A plain [http] extraheader counts too.
+          $header = '^http\.(.+\.)?extraheader$'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          # git exits 1 when nothing matches; more is an error, never "no credential".
+          function Assert-GitRead([string]$What) {
+            if ($LASTEXITCODE -gt 1) { throw "modern-tara: git $What exited $LASTEXITCODE, so the check for a credential the build could read did not run" }
+          }
+          # Where git finds an http extraheader in the config $Where names ("file:<path>", "command line:"); never its value.
+          # -z: a path or a key may hold spaces; each entry is "origin`0key`nvalue`0".
+          function Get-HeaderOrigin([string[]]$Where = @()) {
+            $parts = (@(git config @Where -z --show-origin --get-regexp $header 2>$null) -join "`n") -split "`0"
+            Assert-GitRead "config $($Where -join ' ') --get-regexp"
+            for ($i = 0; $i + 1 -lt $parts.Count; $i += 2) { $parts[$i] }
+          }
+          $origins = @(Get-HeaderOrigin)
           # The build reads an included file whether or not git's condition holds here (an 8.3 path such as
           # RUNNER~1 never matches git's long one, a container's path never matches the host's): read every one.
-          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $files = @()
           $gitDir = git rev-parse --path-format=absolute --git-common-dir 2>$null
-          if (-not $held -and $gitDir) {
-            # -z: a key or a path may hold spaces; each entry is "key`npath`0".
+          if ($LASTEXITCODE -ne 0) {
+            # No checkout here holds no git config; one git cannot open (dubious ownership) may still hold a token.
+            if (Test-Path -LiteralPath .git) { throw "modern-tara: git rev-parse exited $LASTEXITCODE in $PWD, so the check for a credential the build could read did not run" }
+          } else {
             $named = (@(git config --local -z --type=path --get-regexp '^include(if\..*)?\.path$' 2>$null) -join "`n") -split "`0"
+            Assert-GitRead 'config --local --get-regexp include'
             foreach ($entry in $named) {
               $file = ($entry -split "`n", 2)[1]
               if (-not $file) { continue }
               # A relative include is relative to the folder of the config that names it.
               if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $gitDir $file }
-              # A file that is gone (v6 also names the container's path) holds nothing to read.
-              if ((Test-Path -LiteralPath $file -PathType Leaf) -and @(git config --file $file --includes --get-regexp $header 2>$null).Count -gt 0) {
-                $held = $true
-                break
+              if (Test-Path -LiteralPath $file -PathType Leaf) {
+                $files += $file
+              } else {
+                # v6 and later also name the container's path, which a job on the host does not have.
+                Write-Output "::debug::modern-tara: $file, included by the checkout's git config, is not there: nothing to read"
               }
             }
           }
-          if ($held) {
-            $found += 'the git credential actions/checkout left in the checkout (set persist-credentials: false)'
+          # Another checkout in this job (path: tools) leaves its token there too, under this name.
+          if ($env:RUNNER_TEMP -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+            $files += @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'git-credentials-*.config' -File -Force | ForEach-Object FullName)
+          }
+          foreach ($file in $files) { $origins += @(Get-HeaderOrigin '--file', $file, '--includes') }
+          $held = @($origins | ForEach-Object {
+              if ($_ -like 'file:*') { [IO.Path]::GetFullPath($_.Substring(5), $PWD.ProviderPath) } else { 'git config from the environment (GIT_CONFIG_*)' }
+            } | Sort-Object -Unique)
+          if ($held.Count -gt 0) {
+            $found += "an http extraheader in $($held -join ', ') (for actions/checkout, set persist-credentials: false)"
           }
           if ($found.Count -gt 0) {
             throw "modern-tara: pull_request_target with allow-pull-request-target, but the pull request's build could read $($found -join ' and '); remove it from this job (see 'pull_request_target' in docs/USAGE.md)"

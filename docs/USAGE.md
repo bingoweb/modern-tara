@@ -1194,12 +1194,20 @@ needs.
 With `allow-pull-request-target: true` the action still stops (exit 2) when
 it sees a credential the build could read: `GITHUB_TOKEN`, `GH_TOKEN` or
 `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (`id-token: write`) in its environment, or
-an `http.<url>.extraheader` in the checkout's git config (the token
-`actions/checkout` persists, in `.git/config` or in the file v6 includes from
-it). Every file the checkout's config includes is read, whether or not git's
-`includeIf` condition matches on this runner, since the build can read it
-either way. It cannot see the job's permissions or the secrets in runner memory, so
-the job itself must hold nothing worth stealing:
+an `http.<url>.extraheader` or a plain `http.extraheader` in git's config
+(the token `actions/checkout` persists, in `.git/config` or in the file v6
+and later include from it), also one set through `GIT_CONFIG_*` variables.
+Every file the checkout's config includes is read, and the files those
+include, whether or not git's `includeIf` condition matches on this runner,
+since the build can read them either way; so is every
+`$RUNNER_TEMP/git-credentials-*.config`, where another checkout of the job
+(`path: tools`) keeps its token. The stop names the file, never what it
+holds. When git cannot read one of these configs the action stops too
+(exit 2) rather than call it clean. It does not detect a token in a remote's
+URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, nor includes in
+`.git/config.worktree`: keep those out of the job yourself. It cannot see
+the job's permissions or the secrets in runner memory, so the job itself
+must hold nothing worth stealing:
 
 ```yaml
 on: pull_request_target
