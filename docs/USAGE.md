@@ -1196,7 +1196,9 @@ it sees a credential the build could read: `GITHUB_TOKEN`, `GH_TOKEN` or
 `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (`id-token: write`) in its environment, or
 an `http.<url>.extraheader` in the checkout's git config (the token
 `actions/checkout` persists, in `.git/config` or in the file v6 includes from
-it). It cannot see the job's permissions or the secrets in runner memory, so
+it). Every file the checkout's config includes is read, whether or not git's
+`includeIf` condition matches on this runner, since the build can read it
+either way. It cannot see the job's permissions or the secrets in runner memory, so
 the job itself must hold nothing worth stealing:
 
 ```yaml

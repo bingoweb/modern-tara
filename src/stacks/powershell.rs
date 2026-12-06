@@ -159,7 +159,7 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         }
         let mut abs = Vec::new();
         for m in members {
-            // A name the copy cannot hold (`x:y.ps1` on Linux) was never written there.
+            // A name the copy cannot hold (`x:y.ps1` on Windows) was never written there.
             match change::safe_join(&dir, m) {
                 Some(p) => abs.push(p.to_string_lossy().into_owned()),
                 None => report.unscanned(m.clone(), "its path cannot be copied to the temp folder: PSScriptAnalyzer did not run on it"),

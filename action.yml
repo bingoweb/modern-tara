@@ -65,7 +65,28 @@ runs:
           # Opted in: still no credential that the pull request's build could read.
           $found = @(@('GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN') | Where-Object { [Environment]::GetEnvironmentVariable($_) } | ForEach-Object { "the $_ environment variable" })
           # actions/checkout keeps its token as an http extraheader, in .git/config or (v6) in a file .git/config includes.
-          if (@(git config --get-regexp '^http\..*\.extraheader$' 2>$null).Count -gt 0) {
+          $header = '^http\..*\.extraheader$'
+          $held = @(git config --get-regexp $header 2>$null).Count -gt 0
+          # The build reads an included file whether or not git's condition holds here (an 8.3 path such as
+          # RUNNER~1 never matches git's long one, a container's path never matches the host's): read every one.
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $gitDir = git rev-parse --path-format=absolute --git-common-dir 2>$null
+          if (-not $held -and $gitDir) {
+            # -z: a key or a path may hold spaces; each entry is "key`npath`0".
+            $named = (@(git config --local -z --type=path --get-regexp '^include(if\..*)?\.path$' 2>$null) -join "`n") -split "`0"
+            foreach ($entry in $named) {
+              $file = ($entry -split "`n", 2)[1]
+              if (-not $file) { continue }
+              # A relative include is relative to the folder of the config that names it.
+              if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $gitDir $file }
+              # A file that is gone (v6 also names the container's path) holds nothing to read.
+              if ((Test-Path -LiteralPath $file -PathType Leaf) -and @(git config --file $file --includes --get-regexp $header 2>$null).Count -gt 0) {
+                $held = $true
+                break
+              }
+            }
+          }
+          if ($held) {
             $found += 'the git credential actions/checkout left in the checkout (set persist-credentials: false)'
           }
           if ($found.Count -gt 0) {

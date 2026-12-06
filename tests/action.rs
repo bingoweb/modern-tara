@@ -925,6 +925,37 @@ fn pull_request_target_opt_in_refuses_a_credential_the_build_could_read() {
     assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
 
+    // The build reads an included file whether or not git's condition holds
+    // here: an 8.3 path (`RUNNER~1`) against git's long one, a container's path.
+    let elsewhere = work.path("elsewhere");
+    init(&elsewhere);
+    commit(&elsewhere, "a");
+    git(&elsewhere, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", &creds.display().to_string().replace('\\', "/")]);
+    let run = run_step(&work, CHECK, &elsewhere, &base);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("persist-credentials: false"), "{}", run.out);
+    assert!(!run.out.contains("eC1hY2Nlc3MtdG9rZW46c2VjcmV0"), "the credential must not be printed: {}", run.out);
+
+    // A relative include is read from the folder of the config that names it.
+    let relative = work.path("relative");
+    init(&relative);
+    commit(&relative, "a");
+    fs::copy(&creds, relative.join(".git").join("creds.config")).unwrap();
+    git(&relative, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", "creds.config"]);
+    let run = run_step(&work, CHECK, &relative, &base);
+    assert_eq!(run.code, 2, "{}", run.out);
+
+    // An include whose file is gone, or that holds no credential, is no credential.
+    let gone = work.path("gone");
+    init(&gone);
+    commit(&gone, "a");
+    let plain = work.path("plain.config");
+    fs::write(&plain, "[core]\n\tautocrlf = false\n").unwrap();
+    git(&gone, &["config", "includeIf.gitdir:/no/such/checkout/.git.path", &work.path("missing.config").display().to_string().replace('\\', "/")]);
+    git(&gone, &["config", "--add", "includeIf.gitdir:/no/such/checkout/.git.path", &plain.display().to_string().replace('\\', "/")]);
+    let run = run_step(&work, CHECK, &gone, &base);
+    assert_eq!(run.code, 0, "{}", run.out);
+
     // A token in the environment reaches the build as well.
     for name in ["GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
         let mut env = base.to_vec();

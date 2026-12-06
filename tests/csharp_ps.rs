@@ -673,19 +673,51 @@ fn pssa_runner_fails_closed_on_paths_it_cannot_resolve() {
     }
 }
 
-/// A changed file the temp copy cannot hold (a `:` in its name, legal on
-/// Linux) is unscanned, never left out silently.
-#[cfg(unix)]
+/// A changed file the temp copy cannot hold (`x:y.ps1` on Windows, from a
+/// tree another OS made) is unscanned, never left out silently. Where the
+/// name is legal (Linux) it is copied and scanned like any other file.
 #[test]
 fn powershell_file_the_copy_cannot_hold_is_unscanned() {
     if !have("pwsh") {
         return;
     }
-    let r = repo("ps-colon", &[("x:y.ps1", "Get-WmiObject Win32_OperatingSystem\n")]);
-    let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "powershell", "--gate", "--quiet"]);
-    if usable(&v, "powershell").is_none() {
-        return;
+    let r = repo("ps-colon", &[("README", "x\n")]);
+    let script = git_stdin(&r.0, &["hash-object", "-w", "--stdin"], b"Get-WmiObject Win32_OperatingSystem\n");
+    let readme = git_stdin(&r.0, &["rev-parse", "HEAD:README"], b"");
+    // git refuses the name in a Windows index; a tree from another OS can hold it.
+    let tree = git_stdin(&r.0, &["mktree"], format!("100644 blob {readme}\tREADME\n100644 blob {script}\tx:y.ps1\n").as_bytes());
+    let commit = git_stdin(&r.0, &["commit-tree", "-p", "HEAD", "-m", "two", &tree], b"");
+    git(&r.0, &["update-ref", "refs/heads/main", &commit]);
+    let (code, v) = scan(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "powershell", "--gate", "--quiet"]);
+    let Some(report) = usable(&v, "powershell") else { return };
+    assert_eq!(report["files"], serde_json::json!(["x:y.ps1"]), "{v}");
+    let reason = reason_for(&v, "powershell", "x:y.ps1");
+    if cfg!(windows) {
+        assert!(reason.is_some(), "{v}");
+        assert!(findings_in(&v, "x:y.ps1").is_empty(), "no finding on a file that was not copied: {v}");
+        assert_eq!(code, 2, "{v}");
+    } else {
+        assert_eq!(reason, None, "{v}");
+        assert!(findings_in(&v, "x:y.ps1").contains(&("PSAvoidUsingWMICmdlet".to_string(), 1)), "{v}");
+        let high = v["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "modern" && f["confidence"] == "high");
+        assert_eq!(code, i32::from(high), "{v}");
     }
-    assert!(reason_for(&v, "powershell", "x:y.ps1").is_some(), "{v}");
-    assert_eq!(code, 2, "{v}");
+}
+
+/// Runs git in `dir` with `input` on stdin; its trimmed stdout.
+fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .args(["-c", "user.name=modern-tara-test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
