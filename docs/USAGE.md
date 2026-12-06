@@ -762,7 +762,9 @@ in Svelte). A component that does not parse is unscanned. The rules:
   parameter counts by its constraint, an unconstrained one as anything; `any`,
   `unknown`, `{}` and `Object` allow `''` and `0`), or the test is an explicit
   null/undefined check. Elsewhere it is `low`, since `??` keeps `''`, `0`,
-  `0n`, `false` and `NaN` where `||` replaces them.
+  `0n`, `false` and `NaN` where `||` replaces them. Any string, number,
+  bigint or boolean type makes it `low`, literal unions such as
+  `'light' | 'dark'` included.
 - core: prefer-object-has-own, no-var, prefer-template, object-shorthand.
 
 `RULES` in `src/stacks/js.rs` gives each rule the first Node version that
