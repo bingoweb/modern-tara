@@ -65,6 +65,9 @@ impl Scratch {
             .env("MODERN_TARA_CACHE", self.0.join("cache"))
             .env("MODERN_TARA_HOOK_LOG", self.0.join("hook.log"))
             .env("MODERN_TARA_HOOK_TIMEOUT", "600")
+            // A loaded machine must not add a "slow" line to a log a test
+            // expects empty; the test of that line sets its own threshold.
+            .env("MODERN_TARA_HOOK_SLOW", "3600")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -557,27 +560,27 @@ fn the_budget_ends_a_run_that_waits_forever() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let took = started.elapsed();
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     Run { code: out.status.code(), stdout: String::from_utf8(out.stdout).unwrap(), stderr: String::from_utf8_lossy(&out.stderr).into_owned() }.assert_silent();
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    // The input never ends, so only the budget can have ended the run.
     assert!(s.log().contains("stopped: the scan took longer than the 1s budget (MODERN_TARA_HOOK_TIMEOUT)"), "{}", s.log());
 }
 
-/// A run slower than 5 s is logged with its time and its stacks' times; the
-/// file's clean filter makes git take 6 s.
+/// A run slower than `MODERN_TARA_HOOK_SLOW` (here 1 s) is logged with its
+/// time and its phases' times; the file's clean filter makes git take 2 s,
+/// whatever the machine's load.
 #[test]
 fn a_slow_run_is_logged_with_its_stacks() {
     let s = Scratch::new("slow");
     committed(&s.repo(), &[("app.py", OLD_PY)]);
     write(&s.repo(), &[(".gitattributes", "*.py filter=slow\n"), ("app.py", &format!("{OLD_PY}print(1)\n"))]);
-    git(&s.repo(), &["config", "filter.slow.clean", "sleep 6; cat"]);
-    s.edit("Edit", "app.py").assert_clean();
+    git(&s.repo(), &["config", "filter.slow.clean", "sleep 2; cat"]);
+    s.run(&[], &payload("Edit", &s.file("app.py").to_string_lossy(), &s.repo()), &[("MODERN_TARA_HOOK_SLOW", OsStr::new("1"))]).assert_clean();
     let log = s.log();
     let slow: Vec<&str> = log.lines().filter(|l| l.contains("app.py: slow: the run took ")).collect();
     assert_eq!(slow.len(), 1, "{log}");
-    assert!(slow[0].contains("s (python ") && slow[0].ends_with("s)"), "{log}");
+    assert!(slow[0].contains("s (python ") && slow[0].contains("s, locate ") && slow[0].contains("s, other ") && slow[0].ends_with("s)"), "{log}");
 }
 
 /// A scan the budget cuts short prints nothing, exits 0 and takes its tools
@@ -591,11 +594,149 @@ fn the_budget_ends_a_slow_scan_and_its_tools() {
     git(&s.repo(), &["config", "filter.slow.clean", "sleep 6 && echo ran > ../filter-ran; cat"]);
     let started = Instant::now();
     let run = s.run(&[], &payload("Edit", &s.file("app.py").to_string_lossy(), &s.repo()), &[("MODERN_TARA_HOOK_TIMEOUT", OsStr::new("1"))]);
-    let took = started.elapsed();
+    // No mark yet: the run ended before the filter could finish, at the budget.
+    let ended_first = !s.0.join("filter-ran").exists();
     run.assert_silent();
-    assert!(took < Duration::from_secs(5), "the run ended at the budget, not with the filter: {took:?}");
+    assert!(ended_first, "the run waited for the filter");
     let log = s.log();
     assert!(log.contains("app.py: stopped: the scan took longer than the 1s budget (MODERN_TARA_HOOK_TIMEOUT)"), "{log}");
-    std::thread::sleep(Duration::from_secs(9).saturating_sub(started.elapsed()));
+    std::thread::sleep(Duration::from_secs(12).saturating_sub(started.elapsed()));
     assert!(!s.0.join("filter-ran").exists(), "the filter outlived the hook");
+}
+
+/// After the budget stops a stack in a repository, edits there leave it out
+/// for ten minutes, logging that once; then it runs again. The clean filter
+/// (git takes 6 s) is gone after the first edit, so only the cooldown keeps
+/// the second and third edits quiet.
+#[test]
+fn a_stack_the_budget_stopped_is_left_out_for_a_while() {
+    let s = Scratch::new("cooldown");
+    committed(&s.repo(), &[("app.py", OLD_PY)]);
+    write(&s.repo(), &[(".gitattributes", "*.py filter=slow\n"), ("app.py", &format!("{OLD_PY}print(str(\"y\"))\n"))]);
+    git(&s.repo(), &["config", "filter.slow.clean", "sleep 6; cat"]);
+    s.run(&[], &payload("Edit", &s.file("app.py").to_string_lossy(), &s.repo()), &[("MODERN_TARA_HOOK_TIMEOUT", OsStr::new("1"))]).assert_silent();
+    let log = s.log();
+    assert!(
+        log.contains("stopped: the scan took longer than the 1s budget (MODERN_TARA_HOOK_TIMEOUT); python left out in this repository for 10 minutes"),
+        "{log}"
+    );
+    fs::remove_file(s.file(".gitattributes")).unwrap();
+    git(&s.repo(), &["config", "--unset", "filter.slow.clean"]);
+    let cooldown = s.0.join("cache").join("hook-cooldown");
+    let marks: Vec<PathBuf> = fs::read_dir(&cooldown).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    for _ in 0..2 {
+        s.edit("Edit", "app.py").assert_silent();
+    }
+    let log = s.log();
+    assert_eq!(log.lines().count(), 2, "one line for the stop, one for the first edit left out: {log}");
+    assert!(log.lines().nth(1).is_some_and(|l| l.contains("python left out until ") && l.contains("budget stopped it in ")), "{log}");
+    if !have_python() {
+        return;
+    }
+    // Eleven minutes later.
+    let text = fs::read_to_string(&marks[0]).unwrap();
+    let (since, rest) = text.split_once('\n').unwrap();
+    fs::write(&marks[0], format!("{}\n{rest}", since.parse::<u64>().unwrap() - 660)).unwrap();
+    assert!(s.edit("Edit", "app.py").context().contains("\napp.py:5 UP018: "));
+    assert!(!marks[0].exists(), "a cooldown that is over is removed");
+}
+
+/// `git mv old.py new.py` and a new line 5: the file is new in the index,
+/// so the whole work tree is diffed and the rename pairs it with `old.py`.
+/// Only line 5 is the edit's; line 4 came with the file.
+#[test]
+fn a_moved_file_reports_only_its_changed_line() {
+    if !have_python() {
+        return;
+    }
+    let s = Scratch::new("git-mv");
+    committed(&s.repo(), &[("old.py", OLD_PY)]);
+    git(&s.repo(), &["mv", "old.py", "new.py"]);
+    write(&s.repo(), &[("new.py", &format!("{OLD_PY}print(str(\"y\"))\n"))]);
+    let context = s.edit("Edit", "new.py").context();
+    assert!(context.contains("\nnew.py:5 UP018: "), "{context}");
+    assert!(!context.contains("new.py:4 "), "{context}");
+    assert_eq!(s.log(), "");
+}
+
+/// `a && a.b` under a tsconfig is `prefer-optional-chain`, a type-aware
+/// rule: `scan` reports it, the hook (no type information) does not.
+#[test]
+fn the_hook_leaves_type_aware_rules_to_scan() {
+    let s = Scratch::new("typed");
+    let package = "{\n  \"name\": \"site\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"engines\": { \"node\": \">=26\" }\n}\n";
+    let tsconfig = "{\n  \"compilerOptions\": { \"strict\": true, \"target\": \"ES2022\", \"module\": \"ESNext\", \"moduleResolution\": \"Bundler\", \"noEmit\": true },\n  \"include\": [\"src\"]\n}\n";
+    let old = "export interface Box { inner?: { value: number } }\n\nexport function f(box: Box | undefined): number | undefined {\n  return undefined;\n}\n";
+    committed(&s.repo(), &[("package.json", package), ("tsconfig.json", tsconfig), ("src/a.ts", old)]);
+    write(&s.repo(), &[("src/a.ts", &old.replace("return undefined;", "return box && box.inner && box.inner.value;"))]);
+    let run = s.edit("Edit", "src/a.ts");
+    if s.log().contains("js skipped: ") {
+        run.assert_silent();
+        not_here(&format!("js stack skipped ({})", s.log().trim()));
+        return;
+    }
+    run.assert_clean();
+    assert!(!run.stdout.contains("prefer-optional-chain"), "{}", run.stdout);
+    assert_eq!(s.log(), "");
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .args(["scan", "--quiet", "--repo"])
+        .arg(s.repo())
+        .env("MODERN_TARA_HOME", env!("CARGO_MANIFEST_DIR"))
+        .env("MODERN_TARA_CACHE", s.0.join("cache"))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let rules: Vec<&str> = report["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
+    assert!(rules.contains(&"@typescript-eslint/prefer-optional-chain"), "{report}");
+}
+
+/// A path with Turkish letters, in the folder and the name, end to end.
+#[test]
+fn a_turkish_path_is_scanned() {
+    if !have_python() {
+        return;
+    }
+    let s = Scratch::new("turkish");
+    let rel = "öğrenci/İşlem_ı.py";
+    committed(&s.repo(), &[(rel, OLD_PY)]);
+    write(&s.repo(), &[(rel, &format!("{OLD_PY}print(str(\"y\"))\n"))]);
+    let context = s.edit("Edit", rel).context();
+    assert!(context.contains(&format!(" in {rel} on changed lines")) && context.contains(&format!("\n{rel}:5 UP018: ")), "{context}");
+    assert!(!context.contains(&format!("{rel}:4 ")), "{context}");
+    assert_eq!(s.log(), "");
+}
+
+/// A linked work tree (`git worktree add`) inside the main one, as
+/// `.claude/worktrees/x`: its file is that tree's, against that tree's HEAD.
+#[test]
+fn a_file_in_a_nested_linked_work_tree_is_that_tree_s() {
+    if !have_python() {
+        return;
+    }
+    let s = Scratch::new("worktree");
+    committed(&s.repo(), &[(".gitignore", ".claude/\n"), ("app.py", OLD_PY)]);
+    git(&s.repo(), &["worktree", "add", "-q", "-b", "side", ".claude/worktrees/x"]);
+    let rel = ".claude/worktrees/x/app.py";
+    write(&s.repo(), &[(rel, &format!("{OLD_PY}print(str(\"y\"))\n"))]);
+    let context = s.edit("Edit", rel).context();
+    assert!(context.contains(" in app.py on changed lines") && context.contains("\napp.py:5 UP018: "), "{context}");
+    assert!(!context.contains("app.py:4 "), "{context}");
+    assert_eq!(s.log(), "");
+}
+
+/// A repository without a commit: a staged new file is diffed against the
+/// empty tree, so every line is new.
+#[test]
+fn a_staged_file_in_a_repository_without_commits_is_scanned_whole() {
+    if !have_python() {
+        return;
+    }
+    let s = Scratch::new("no-commits");
+    write(&s.repo(), &[("app.py", OLD_PY)]);
+    git(&s.repo(), &["init", "-q", "-b", "main"]);
+    git(&s.repo(), &["add", "app.py"]);
+    let context = s.edit("Write", "app.py").context();
+    assert!(context.contains("\napp.py:4 UP018: "), "{context}");
+    assert_eq!(s.log(), "");
 }

@@ -632,7 +632,7 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
         let info = package_for(change, f);
         let is_ts = TS_EXT.contains(&ext.as_str());
         let component = COMPONENT_EXT.contains(&ext.as_str());
-        let tsconfig = super::nearest(change, change::parent(f), "tsconfig.json");
+        let tsconfig = change.nearest(change::parent(f), "tsconfig.json");
         if is_ts && tsconfig.is_none() {
             untyped += 1;
         }

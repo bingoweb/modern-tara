@@ -129,6 +129,8 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     if !o.quiet {
         note(&report::summary(&scanned.reports, &scanned.findings, &extras, total_ms, o.gate.then_some(code)));
     }
+    // After the report is out: at most once a day, cache folders of gone or long unused repositories go.
+    stacks::prune_cache_daily();
     Ok(code)
 }
 
@@ -175,8 +177,11 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     let config = load_config(o, &change)?;
     let mut waivers = config.waivers;
     let temp = copy::TempRoot::create()?;
-    // Before any stack copies a file: what the copy cannot hold is never written.
-    change.unholdable = change.unholdable(temp.folds_case())?;
+    // Before any stack copies a file: what the copy cannot hold is never
+    // written. `hook` scans one file on disk under git's own name for it,
+    // which no other file of the repository can share on a file system that
+    // folds case, so only its name is checked (no listing).
+    change.unholdable = change.unholdable(o.hook.is_none() && temp.folds_case())?;
     let change = change;
     let ctx = stacks::Ctx {
         change: &change,
@@ -375,8 +380,14 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         return Ok(change);
     };
     let exe = git.ok_or("git not found")?;
-    git::check_version(&exe)?;
+    // The oldest git guards `--end-of-options`, which only a range or the
+    // index reaches; `hook` reads the work tree.
+    if o.hook.is_none() {
+        git::check_version(&exe)?;
+    }
     let g = Git { exe, repo: top.clone(), safe: o.git_safe };
+    // `hook` read HEAD's state from its `git status` a moment ago.
+    let has_head = || o.hook.as_ref().map_or_else(|| g.has_head(), |h| h.has_head);
     // `--files` paths are relative to --repo, which may be below the top level.
     let prefix = change::strip_dir(&dir.to_string_lossy(), &top.to_string_lossy()).unwrap_or_default();
 
@@ -388,14 +399,18 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         let from = if o.merge_base { g.merge_base(a, b)? } else { from };
         (Source::Rev(g.clone(), to.clone()), from, Some(to), "range")
     } else if o.staged {
-        let from = if g.has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
+        let from = if has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
         (Source::Index(g.clone()), from, Some(String::new()), "staged")
     } else {
-        let from = if g.has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
+        let from = if has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
         (Source::WorkTree(g.clone()), from, None, "worktree")
     };
     let mut change = Change::new(top.clone(), source, BTreeMap::new(), json!({}));
-    let (wanted, unmatched): (Option<Vec<String>>, Vec<String>) = if o.files.is_empty() {
+    change.on_disk = o.hook.is_some();
+    let (wanted, unmatched): (Option<Vec<String>>, Vec<String>) = if o.hook.is_some() {
+        // git's own name for the file, from its `git status`: nothing to resolve.
+        (Some(o.files.clone()), Vec::new())
+    } else if o.files.is_empty() {
         (None, Vec::new())
     } else {
         let (files, unmatched) = select(&change, &o.files, &prefix, dir)?;
@@ -445,7 +460,8 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
 /// alone; a file new in the index may be a rename's new side, which only the
 /// whole diff pairs with its old one.
 fn changed_lines(o: &cli::Opts, g: &Git, (base, target): (&str, Option<&str>), worktree: bool) -> Result<BTreeMap<String, Lines>, String> {
-    let diff = match &o.hook {
+    let hook = o.hook.as_ref().map(|h| &h.state);
+    let diff = match hook {
         Some(PathState::Untracked(_)) => git::Diff::default(),
         Some(PathState::Changed { name, added: false }) => g.diff(base, target, Some(name))?,
         _ => g.diff(base, target, None)?,
@@ -464,7 +480,7 @@ fn changed_lines(o: &cli::Opts, g: &Git, (base, target): (&str, Option<&str>), w
         }
     }
     if worktree {
-        let untracked = match &o.hook {
+        let untracked = match hook {
             Some(PathState::Untracked(name)) => vec![name.clone()],
             Some(_) => Vec::new(),
             None => g.ls_untracked()?,

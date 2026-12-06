@@ -313,7 +313,10 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
     let sources = copy_set(ctx.change, &ws.root);
     let target_dir = super::cache_dir(&ctx.change.root, &format!("rust|{}", ws.root));
     let _ = fs::create_dir_all(&target_dir);
-    let _ = fs::write(target_dir.join("source.txt"), format!("{}\n{}\n", ctx.change.root.display(), label));
+    // Held while the folder is in use, so the cache pruning leaves it alone
+    // (a second scan of the same workspace goes on without it: cargo locks too).
+    let _in_use = crate::copy::lock_file(&target_dir.join(super::CACHE_LOCK)).ok();
+    let _ = fs::write(target_dir.join(super::CACHE_SOURCE), format!("{}\n{}\n", ctx.change.root.display(), label));
     let started = SystemTime::now();
 
     let base_copy = match ctx.temp.sub(&format!("rust-{index}")) {

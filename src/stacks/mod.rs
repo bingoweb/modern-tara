@@ -13,8 +13,9 @@ use crate::change::{Change, LineBreaks};
 use crate::copy::TempRoot;
 use crate::proc::{self, Cmd};
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const ALL: [&str; 7] = ["csharp", "rust", "python", "js", "css", "powershell", "go"];
 
@@ -212,31 +213,82 @@ pub fn os_cache_dir() -> Option<PathBuf> {
     }
 }
 
-/// `<OS cache folder>/modern-tara/cache/<hash>` for this repo and key;
-/// `MODERN_TARA_CACHE` replaces `<OS cache folder>/modern-tara/cache`.
-pub fn cache_dir(repo: &Path, key: &str) -> PathBuf {
-    let base = std::env::var_os("MODERN_TARA_CACHE")
+/// `MODERN_TARA_CACHE`, else `<OS cache folder>/modern-tara/cache`.
+pub fn cache_base() -> PathBuf {
+    std::env::var_os("MODERN_TARA_CACHE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| os_cache_dir().map(|d| d.join("modern-tara").join("cache")))
-        .unwrap_or_else(|| std::env::temp_dir().join("modern-tara-cache"));
-    let path = repo.to_string_lossy();
-    // Windows paths ignore case and take either slash; elsewhere they are exact.
-    let path = if cfg!(windows) { path.to_lowercase().replace('/', "\\") } else { path.into_owned() };
-    base.join(format!("{:016x}", fnv64(&format!("{path}|{key}"))))
+        .unwrap_or_else(|| std::env::temp_dir().join("modern-tara-cache"))
 }
 
-/// Nearest file named `name` (case-insensitive) in `dir` or above, from the listing.
-pub fn nearest(change: &Change, dir: &str, name: &str) -> Option<String> {
-    let listing = change.listing().ok()?;
-    crate::change::ancestors(dir).into_iter().find_map(|d| {
-        let candidate = crate::change::join(&d, name);
-        if let Ok(i) = listing.binary_search(&candidate) {
-            return Some(listing[i].clone());
+/// `<cache base>/<hash>` for this repo and key ([`cache_base`]).
+pub fn cache_dir(repo: &Path, key: &str) -> PathBuf {
+    cache_base().join(cache_key(&repo.to_string_lossy(), key))
+}
+
+/// The 16 hex digits that name a cache folder: the FNV-1a of the path (on
+/// Windows, where paths ignore case and take either slash, lower-cased with
+/// `\`) and the key.
+pub fn cache_key(path: &str, key: &str) -> String {
+    let path = if cfg!(windows) { path.to_lowercase().replace('/', "\\") } else { path.to_string() };
+    format!("{:016x}", fnv64(&format!("{path}|{key}")))
+}
+
+/// The file in a cache folder that names the repository it belongs to (its
+/// first line) and whose time is the folder's last use.
+pub const CACHE_SOURCE: &str = "source.txt";
+
+/// The lock a running scan holds on the cache folder it uses.
+pub const CACHE_LOCK: &str = ".modern-tara.lock";
+
+/// The stamp whose time is the last [`prune_cache`].
+const PRUNE_STAMP: &str = ".pruned";
+
+/// A cache folder unused this long is removed.
+pub const CACHE_UNUSED: Duration = Duration::from_hours(30 * 24);
+
+/// [`prune_cache`] runs at most this often.
+const PRUNE_EVERY: Duration = Duration::from_hours(24);
+
+/// [`prune_cache`] on [`cache_base`], at most once a [`PRUNE_EVERY`] (its
+/// stamp's time says when it last ran). Errors are let be.
+pub fn prune_cache_daily() {
+    let base = cache_base();
+    let now = SystemTime::now();
+    let stamp = base.join(PRUNE_STAMP);
+    let recent = fs::metadata(&stamp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or_default() < PRUNE_EVERY);
+    if recent || !fs::exists(&base).unwrap_or(false) {
+        return;
+    }
+    let _ = fs::write(&stamp, b"");
+    prune_cache(&base, now);
+}
+
+/// Removes the cache folders under `base` (16 hex digits) whose repository
+/// (the first line of their [`CACHE_SOURCE`]) is gone, or that were unused
+/// for [`CACHE_UNUSED`] (the time of their [`CACHE_SOURCE`], else of the
+/// folder). One whose lock a running scan holds, or whose repository cannot
+/// be looked at, is left alone. Returns the folders removed.
+pub fn prune_cache(base: &Path, now: SystemTime) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(base) else { return removed };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
         }
-        let prefix = if d.is_empty() { String::new() } else { format!("{d}/") };
-        listing.iter().find(|p| p.len() == candidate.len() && p.starts_with(&prefix) && p.eq_ignore_ascii_case(&candidate)).cloned()
-    })
+        let dir = entry.path();
+        let source = dir.join(CACHE_SOURCE);
+        let repo = fs::read_to_string(&source).ok().and_then(|t| t.lines().next().map(str::to_string)).filter(|l| !l.trim().is_empty());
+        let gone = repo.is_some_and(|r| matches!(fs::exists(r.trim()), Ok(false)));
+        let used = fs::metadata(&source).or_else(|_| entry.metadata()).and_then(|m| m.modified());
+        let unused = used.is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= CACHE_UNUSED);
+        if (gone || unused) && !crate::copy::is_locked(&dir.join(CACHE_LOCK)) && fs::remove_dir_all(&dir).is_ok() {
+            removed.push(dir);
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -302,6 +354,42 @@ mod tests {
                 assert!(found.iter().all(|p| p.is_absolute()), "{name}: {found:?}");
             }
         }
+    }
+
+    /// Cache folders whose repository is gone or that went unused for 30
+    /// days are removed; one in use (its lock held), one whose repository
+    /// is there and was used lately, and folders that are no cache entry stay.
+    #[test]
+    fn the_cache_loses_folders_of_gone_or_unused_repositories() {
+        let base = std::env::temp_dir().join(format!("mt-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let entry = |name: &str, repo: &Path| {
+            let dir = base.join(name);
+            fs::create_dir_all(dir.join("debug")).unwrap();
+            fs::write(dir.join(CACHE_SOURCE), format!("{}\n.\n", repo.display())).unwrap();
+            dir
+        };
+        let live = entry("00000000000000a1", &repo);
+        let gone = entry("00000000000000a2", &base.join("no-such-repo"));
+        let held = entry("00000000000000a3", &base.join("no-such-repo"));
+        let stale = entry("00000000000000a4", &repo);
+        let other = base.join("hook-cooldown");
+        fs::create_dir_all(&other).unwrap();
+        let lock = crate::copy::lock_file(&held.join(CACHE_LOCK)).unwrap();
+        // 31 days from now, `stale`'s source.txt is old; `live`'s is touched then.
+        let later = SystemTime::now() + CACHE_UNUSED + Duration::from_hours(24);
+        fs::File::options().write(true).open(live.join(CACHE_SOURCE)).unwrap().set_modified(later).unwrap();
+        let mut removed = prune_cache(&base, later);
+        removed.sort();
+        let left = (live.is_dir(), held.is_dir(), other.is_dir());
+        drop(lock);
+        let after = prune_cache(&base, SystemTime::now());
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(removed, [gone, stale]);
+        assert_eq!(left, (true, true, true));
+        assert_eq!(after, [held], "free once its scan ended");
     }
 
     #[test]

@@ -95,7 +95,7 @@ pub fn remove_with_retry(path: &Path) {
 
 /// An advisory exclusive lock (`File::try_lock`), held for the run's life;
 /// the OS drops it when the process dies, however it dies.
-fn lock_file(path: &Path) -> std::io::Result<File> {
+pub fn lock_file(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -118,12 +118,21 @@ fn sweep(base: &Path, min_age: Duration) {
         if !old {
             continue;
         }
-        let lock = entry.path().join(LOCK);
-        if lock.exists() {
-            let Ok(probe) = lock_file(&lock) else { continue };
-            drop(probe);
+        if is_locked(&entry.path().join(LOCK)) {
+            continue;
         }
         let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Whether a live run holds the lock file at `path`. A lock that is there
+/// but cannot be opened, or that cannot be looked for (an I/O error is no
+/// "absent"), counts as held: the folder is left alone.
+pub fn is_locked(path: &Path) -> bool {
+    match fs::exists(path) {
+        Ok(false) => false,
+        Ok(true) => lock_file(path).is_err(),
+        Err(_) => true,
     }
 }
 

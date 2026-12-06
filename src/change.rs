@@ -66,11 +66,27 @@ pub struct Change {
     /// Changed files a [`Change::materialize`] could not write, with the error.
     copy_failures: Mutex<BTreeMap<String, String>>,
     listing: OnceLock<Result<Vec<String>, String>>,
+    /// `hook`: for files on disk, [`Change::exists`] and [`Change::nearest`]
+    /// look at the folders on the way instead of listing the repository,
+    /// and a listing that is still needed comes from one `git ls-files`.
+    pub on_disk: bool,
+    /// The folders [`Change::exists`] and [`Change::nearest`] read, by repo-relative path.
+    disk_names: Mutex<HashMap<String, Vec<(String, bool)>>>,
 }
 
 impl Change {
     pub fn new(root: PathBuf, source: Source, files: BTreeMap<String, Lines>, describe: serde_json::Value) -> Change {
-        Change { root, source, files, describe, unholdable: BTreeMap::new(), copy_failures: Mutex::default(), listing: OnceLock::new() }
+        Change {
+            root,
+            source,
+            files,
+            describe,
+            unholdable: BTreeMap::new(),
+            copy_failures: Mutex::default(),
+            listing: OnceLock::new(),
+            on_disk: false,
+            disk_names: Mutex::default(),
+        }
     }
 
     /// A change whose listing is `listing` (tests: a source no OS can hold on disk).
@@ -88,8 +104,8 @@ impl Change {
                 Source::Rev(g, rev) => g.ls_tree(rev)?,
                 Source::Index(g) => g.ls_index()?,
                 Source::WorkTree(g) => {
-                    let mut v = g.ls_index()?;
-                    v.extend(g.ls_untracked()?.into_iter().filter(|p| !is_build_output(&self.root, p)));
+                    let (mut v, untracked) = if self.on_disk { g.ls_tracked_and_untracked()? } else { (g.ls_index()?, g.ls_untracked()?) };
+                    v.extend(untracked.into_iter().filter(|p| !is_build_output(&self.root, p)));
                     v.retain(|p| self.root.join(p).is_file());
                     v
                 }
@@ -150,7 +166,61 @@ impl Change {
     }
 
     pub fn exists(&self, path: &str) -> bool {
+        if self.reads_folders() {
+            return !in_skip_dir(path) && self.names_in(parent(path)).iter().any(|(n, file)| *file && n == file_name(path));
+        }
         self.listing().is_ok_and(|l| l.binary_search_by(|p| p.as_str().cmp(path)).is_ok())
+    }
+
+    /// The nearest file named `name` in `dir` or above: the exact name first,
+    /// then one in another letter case (ASCII).
+    pub fn nearest(&self, dir: &str, name: &str) -> Option<String> {
+        if self.reads_folders() {
+            return ancestors(dir).into_iter().find_map(|d| {
+                if in_skip_dir(&join(&d, name)) {
+                    return None;
+                }
+                let names = self.names_in(&d);
+                let files = || names.iter().filter(|(_, file)| *file).map(|(n, _)| n);
+                files().find(|n| *n == name).or_else(|| files().find(|n| n.eq_ignore_ascii_case(name))).map(|n| join(&d, n))
+            });
+        }
+        let listing = self.listing().ok()?;
+        ancestors(dir).into_iter().find_map(|d| {
+            let candidate = join(&d, name);
+            if let Ok(i) = listing.binary_search(&candidate) {
+                return Some(listing[i].clone());
+            }
+            let prefix = if d.is_empty() { String::new() } else { format!("{d}/") };
+            listing.iter().find(|p| p.len() == candidate.len() && p.starts_with(&prefix) && p.eq_ignore_ascii_case(&candidate)).cloned()
+        })
+    }
+
+    /// Whether [`Change::exists`] and [`Change::nearest`] read the folders on disk ([`Change::on_disk`]).
+    fn reads_folders(&self) -> bool {
+        self.on_disk && matches!(self.source, Source::WorkTree(_) | Source::Dir)
+    }
+
+    /// The entries of the folder `dir` (repo-relative, "" the root), each
+    /// with whether it is a file (a link followed); read once. A folder that
+    /// cannot be read has none.
+    fn names_in(&self, dir: &str) -> Vec<(String, bool)> {
+        let mut seen = self.disk_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.entry(dir.to_string())
+            .or_insert_with(|| {
+                let full = if dir.is_empty() { Some(self.root.clone()) } else { safe_join(&self.root, dir) };
+                let entries = full.and_then(|f| fs::read_dir(f).ok());
+                entries
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| {
+                        let file = e.file_type().is_ok_and(|t| if t.is_symlink() { fs::metadata(e.path()).is_ok_and(|m| m.is_file()) } else { t.is_file() });
+                        (e.file_name().to_string_lossy().into_owned(), file)
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     /// Writes `paths` under `dest` keeping their relative layout. Returns how

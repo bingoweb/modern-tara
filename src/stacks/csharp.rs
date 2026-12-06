@@ -416,7 +416,7 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
 /// with a note. Kept when an installed SDK satisfies its
 /// `rollForward` (by default `latestPatch`), else left out of the copy.
 fn global_pin<'a>(change: &Change, projects: impl Iterator<Item = &'a String>, installed: &[String], report: &mut StackReport) -> Option<GlobalPin> {
-    let found: BTreeSet<String> = projects.filter_map(|p| super::nearest(change, change::parent(p), "global.json")).collect();
+    let found: BTreeSet<String> = projects.filter_map(|p| change.nearest(change::parent(p), "global.json")).collect();
     // Shallowest first: a repository-wide pin before a nested one.
     let mut all: Vec<String> = found.into_iter().collect();
     all.sort_by_key(|p| (p.matches('/').count(), p.clone()));
@@ -470,7 +470,7 @@ fn owning_projects(change: &Change, files: &[String]) -> (BTreeMap<String, Vec<S
 fn effective_props(change: &Change, project: &str) -> BTreeMap<String, String> {
     let mut layers = Vec::new();
     let mut dir = change::parent(project).to_string();
-    while let Some(props) = super::nearest(change, &dir, "Directory.Build.props") {
+    while let Some(props) = change.nearest(&dir, "Directory.Build.props") {
         let text = change.read_text(&props).unwrap_or_default();
         layers.push(pins::msbuild_props(&text));
         let props_dir = change::parent(&props).to_string();

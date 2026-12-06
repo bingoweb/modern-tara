@@ -3,11 +3,12 @@
 //! or python file in a git work tree, scans that file's changed
 //! lines against HEAD (an untracked file whole) with the repository's
 //! waivers, the way `scan` with no range does, but with git's status and
-//! diff asked about that one path (the repository's file listing is still
-//! read, for the stacks' config files) and TypeScript linted without type
-//! information. High-confidence
+//! diff asked about that one path, config files looked for in the folders
+//! on its way (the js and css stacks still list the repository, for theirs)
+//! and TypeScript linted without type information. High-confidence
 //! `modern` findings come out as one JSON object on stdout whose
-//! `additionalContext` names them.
+//! `additionalContext` names them. A stack the budget stopped in a
+//! repository is left out there for [`COOLDOWN`].
 //!
 //! It always exits 0 (exit 2 would block Claude Code) and never writes to
 //! stderr. Whatever goes wrong (unreadable input, a git or `modern-tara.toml`
@@ -17,7 +18,7 @@
 use crate::change;
 use crate::cli;
 use crate::copy;
-use crate::git::{Git, PathState};
+use crate::git::{self, Git, PathState, PathStatus, Top};
 use crate::report::{Confidence, Finding, Kind, Status};
 use crate::stacks;
 use serde_json::{Value, json};
@@ -25,8 +26,8 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The tools whose `tool_input.file_path` names the file they changed.
@@ -38,17 +39,32 @@ const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "MultiEdit"];
 const FAST: [&str; 3] = ["js", "css", "python"];
 
 /// The whole run's budget in seconds, unless `MODERN_TARA_HOOK_TIMEOUT` says otherwise.
-const DEFAULT_BUDGET_SECS: u64 = 45;
+const DEFAULT_BUDGET_SECS: u64 = 15;
 const BUDGET_ENV: &str = "MODERN_TARA_HOOK_TIMEOUT";
 const LOG_ENV: &str = "MODERN_TARA_HOOK_LOG";
+/// Seconds after which a run is logged as slow ([`DEFAULT_SLOW_SECS`]).
+const SLOW_ENV: &str = "MODERN_TARA_HOOK_SLOW";
+
+/// After the budget stopped a stack in a repository, edits there leave that
+/// stack out this long (the first one it leaves out logs it).
+const COOLDOWN: Duration = Duration::from_secs(600);
+
+/// The folder under the cache base ([`stacks::cache_base`]) that holds one
+/// file per stack the budget stopped, per repository.
+const COOLDOWN_DIR: &str = "hook-cooldown";
+
+/// The repository top level and the stacks of the scan under way, for the
+/// cooldown the budget starts.
+static RUNNING: Mutex<Option<(PathBuf, Vec<&'static str>)>> = Mutex::new(None);
 
 /// How much longer than what is left of the budget a stack tool may run: the
 /// budget always runs out first, so its log line names the cause (a tool's
 /// own timeout would say "raise --timeout", which the hook has not).
 const TOOL_GRACE: Duration = Duration::from_secs(2);
 
-/// A run slower than this is logged with its time and its stacks' times.
-const SLOW_RUN: Duration = Duration::from_secs(5);
+/// A run slower than this many seconds is logged with its time and its
+/// phases' times, unless `MODERN_TARA_HOOK_SLOW` says otherwise.
+const DEFAULT_SLOW_SECS: u64 = 5;
 
 /// A log past this size is moved to `<log>.1`, replacing the one before.
 const LOG_LIMIT: u64 = 1 << 20;
@@ -109,8 +125,14 @@ fn guarded(extra: &[String], started: Instant) {
         // Nothing to say, or the scan thread panicked (the panic hook logged it).
         Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
         Err(RecvTimeoutError::Timeout) => {
-            log(&format!("stopped: the scan took longer than the {}s budget ({BUDGET_ENV})", budget.as_secs()));
             crate::proc::stop_children();
+            let cooled = cool_down();
+            let also = if cooled.is_empty() {
+                String::new()
+            } else {
+                format!("; {} left out in this repository for {} minutes", cooled.join(", "), COOLDOWN.as_secs() / 60)
+            };
+            log(&format!("stopped: the scan took longer than the {}s budget ({BUDGET_ENV}){also}", budget.as_secs()));
         }
     }
 }
@@ -120,7 +142,9 @@ fn work(deadline: Option<Instant>, started: Instant) -> Option<String> {
     let outcome = read_stdin().and_then(|raw| edited_file(&raw, &std::env::current_dir().unwrap_or_default())).and_then(|file| match file {
         Some(file) => {
             let _ = FILE.set(file.to_string_lossy().into_owned());
-            locate(&file)?.map_or(Ok(None), |edited| scan(&edited, deadline, started))
+            let located = locate(&file)?;
+            let locate_took = started.elapsed();
+            located.map_or(Ok(None), |edited| scan(&edited, deadline, started, locate_took))
         }
         None => Ok(None),
     });
@@ -181,14 +205,16 @@ struct Edited {
     /// Its path there as git names it, with `/`.
     rel: String,
     stacks: Vec<&'static str>,
-    state: PathState,
+    status: PathStatus,
 }
 
 /// Where `file` sits in git, or `None` when the hook leaves it alone: a
 /// stack that is not fast (or none), no such file, a link on the way that
 /// leads out of the work tree, outside a git work tree, ignored by git, as
 /// HEAD has it (no changed line, so no scan to start), or untracked where no
-/// scan lists it ([`left_alone`]).
+/// scan lists it ([`left_alone`]). A `git rev-parse --show-toplevel` that
+/// fails for another reason than "no work tree" is logged; one that refuses
+/// another user's repository is an error that says how to trust it.
 fn locate(file: &Path) -> Result<Option<Edited>, String> {
     let name = file.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
     let stacks = stacks::stacks_of(&name);
@@ -202,14 +228,37 @@ fn locate(file: &Path) -> Result<Option<Edited>, String> {
         return Ok(None);
     }
     let exe = crate::git_exe().ok_or("git not found")?;
-    let Some(top) = Git::toplevel(&exe, &copy::real_path(dir), false)? else { return Ok(None) };
+    let real_dir = copy::real_path(dir);
+    let top = match Git::find_toplevel(&exe, &real_dir, false)? {
+        Top::Found(top) => top,
+        Top::Outside => return Ok(None),
+        Top::NotOwned => return Err(not_owned(&real_dir)),
+        Top::Failed(why) => {
+            log(&format!("git rev-parse --show-toplevel failed in {}: {why}", real_dir.display()));
+            return Ok(None);
+        }
+    };
     let Some(rel) = change::strip_dir(&long_file, &copy::real_path(&top).to_string_lossy()).filter(|r| !r.is_empty()) else { return Ok(None) };
-    let state = Git { exe, repo: top.clone(), safe: false }.path_state(&rel)?;
-    if left_alone(&top, &state) {
+    // A stack the budget stopped here lately is left out before git is asked
+    // anything more: a slow git (a clean filter) stops the run as well.
+    let stacks = not_cooling(&top, &stacks);
+    if stacks.is_empty() {
         return Ok(None);
     }
-    let (PathState::Untracked(rel) | PathState::Changed { name: rel, .. }) = &state else { return Ok(None) };
-    Ok(Some(Edited { top, rel: rel.clone(), stacks, state }))
+    *RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((top.clone(), stacks.clone()));
+    let status = Git { exe, repo: top.clone(), safe: false }.path_status(&rel)?;
+    if left_alone(&top, &status.state) {
+        return Ok(None);
+    }
+    let (PathState::Untracked(rel) | PathState::Changed { name: rel, .. }) = &status.state else { return Ok(None) };
+    Ok(Some(Edited { top, rel: rel.clone(), stacks, status }))
+}
+
+/// The hook takes no `--git-safe`: the message says how to trust the
+/// repository in git's own configuration instead.
+fn not_owned(dir: &Path) -> String {
+    let trusted = git::trusted_top(dir).to_string_lossy().replace('\\', "/");
+    format!("{}: git refuses this repository (owned by another user); to trust it run: git config --global --add safe.directory \"{trusted}\"", dir.display())
 }
 
 /// Whether a link on the way leads `file` (its real path `real`) out of the
@@ -220,7 +269,8 @@ fn leads_out(file: &Path, real: &str) -> bool {
     written
         .ancestors()
         .skip(1)
-        .find(|d| d.join(".git").exists())
+        // A `.git` that cannot be looked at is taken as there, never as absent.
+        .find(|d| fs::exists(d.join(".git")).unwrap_or(true))
         .is_some_and(|tree| change::strip_dir(real, &copy::real_path(tree).to_string_lossy()).is_none())
 }
 
@@ -252,29 +302,39 @@ fn left_alone(top: &Path, state: &PathState) -> bool {
     }
 }
 
-/// `scan` with no range on this one file and its stacks, each tool limited
-/// to what is left of the budget (and [`TOOL_GRACE`]). A stack error is an
-/// error (no output); a stack that was skipped or left the file unscanned is
-/// logged, and so is a run slower than [`SLOW_RUN`].
-fn scan(edited: &Edited, deadline: Option<Instant>, started: Instant) -> Result<Option<String>, String> {
+/// `scan` with no range on this one file and its stacks (those not cooling
+/// down, [`not_cooling`], in [`locate`]), each tool limited to what is left of the budget
+/// (and [`TOOL_GRACE`]). A stack error is an error (no output); a stack that
+/// was skipped or left the file unscanned is logged, and so is a run slower
+/// than [`slow_after`], with its phases: each stack, finding the file in git
+/// (`locate`), and the rest of the scan (`other`: git diff, config, copies).
+fn scan(edited: &Edited, deadline: Option<Instant>, started: Instant, locate_took: Duration) -> Result<Option<String>, String> {
+    let stacks = &edited.stacks;
     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)).saturating_add(TOOL_GRACE));
     let opts = cli::Opts {
         repo: edited.top.clone(),
         files: vec![edited.rel.clone()],
-        stacks: Some(edited.stacks.iter().map(ToString::to_string).collect()),
+        stacks: Some(stacks.iter().map(ToString::to_string).collect()),
         timeout: left,
         quiet: true,
-        hook: Some(edited.state.clone()),
+        hook: Some(edited.status.clone()),
         ..cli::Opts::default()
     };
     let scanned = crate::run_scan(&opts);
     let took = started.elapsed();
-    if took > SLOW_RUN {
+    if took > slow_after(std::env::var_os(SLOW_ENV).as_deref()) {
+        let secs = |d: Duration| format!("{:.1}s", d.as_secs_f64());
         let times = match &scanned {
-            Ok(s) => s.reports.iter().map(|r| format!("{} {:.1}s", r.stack, Duration::from_millis(r.duration_ms).as_secs_f64())).collect::<Vec<_>>().join(", "),
-            Err(_) => edited.stacks.join(", "),
+            Ok(s) => {
+                let longest = s.reports.iter().map(|r| Duration::from_millis(r.duration_ms)).max().unwrap_or_default();
+                let mut parts: Vec<String> = s.reports.iter().map(|r| format!("{} {}", r.stack, secs(Duration::from_millis(r.duration_ms)))).collect();
+                parts.push(format!("locate {}", secs(locate_took)));
+                parts.push(format!("other {}", secs(took.saturating_sub(locate_took).saturating_sub(longest))));
+                parts.join(", ")
+            }
+            Err(_) => format!("{}, locate {}", stacks.join(", "), secs(locate_took)),
         };
-        log(&format!("slow: the run took {:.1}s ({times})", took.as_secs_f64()));
+        log(&format!("slow: the run took {} ({times})", secs(took)));
     }
     let scanned = scanned?;
     for r in &scanned.reports {
@@ -335,6 +395,71 @@ fn emit(text: &str) {
     let _ = out.flush();
 }
 
+/// The time after which a run is logged as slow: `MODERN_TARA_HOOK_SLOW`
+/// whole seconds (0 logs every run), else [`DEFAULT_SLOW_SECS`].
+fn slow_after(value: Option<&std::ffi::OsStr>) -> Duration {
+    let secs = value.and_then(|v| v.to_str()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_SLOW_SECS);
+    if secs == 0 { Duration::ZERO } else { Duration::from_secs(secs) }
+}
+
+/// Now, in whole seconds since 1970.
+fn unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The file that says the budget stopped `stack` in the repository `top`:
+/// `<seconds since 1970>`, the top level and the stack, one per line, then
+/// `logged` once an edit it left out logged that.
+fn cooldown_file(top: &Path, stack: &str) -> PathBuf {
+    stacks::cache_base().join(COOLDOWN_DIR).join(stacks::cache_key(&top.to_string_lossy(), stack))
+}
+
+/// After the budget ran out: a cooldown file for each stack of the scan
+/// under way ([`RUNNING`]). Returns the stacks it was written for.
+fn cool_down() -> Vec<&'static str> {
+    let running = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let Some((top, stacks)) = running else { return Vec::new() };
+    let now = unix_secs();
+    stacks
+        .into_iter()
+        .filter(|stack| {
+            let file = cooldown_file(&top, stack);
+            file.parent().is_some_and(|d| fs::create_dir_all(d).is_ok()) && fs::write(&file, format!("{now}\n{}\n{stack}\n", top.display())).is_ok()
+        })
+        .collect()
+}
+
+/// The `stacks` the budget has not stopped in `top` within [`COOLDOWN`].
+/// The first edit a cooldown leaves a stack out of logs it; a cooldown that
+/// is over (or a file that cannot be read as one) is removed.
+fn not_cooling(top: &Path, stacks: &[&'static str]) -> Vec<&'static str> {
+    let now = unix_secs();
+    stacks
+        .iter()
+        .copied()
+        .filter(|stack| {
+            let file = cooldown_file(top, stack);
+            let Ok(text) = fs::read_to_string(&file) else { return true };
+            let since = text.lines().next().and_then(|l| l.trim().parse::<u64>().ok());
+            // A time ahead of the clock by more than the cooldown is no cooldown.
+            let Some(since) = since.filter(|t| now.saturating_sub(*t) < COOLDOWN.as_secs() && t.saturating_sub(now) < COOLDOWN.as_secs()) else {
+                let _ = fs::remove_file(&file);
+                return true;
+            };
+            if !text.lines().any(|l| l == "logged") {
+                let _ = OpenOptions::new().append(true).open(&file).and_then(|mut f| f.write_all(b"logged\n"));
+                log(&format!(
+                    "{stack} left out until {}: the {BUDGET_ENV} budget stopped it in {} at {}",
+                    timestamp(since.saturating_add(COOLDOWN.as_secs())),
+                    top.display(),
+                    timestamp(since)
+                ));
+            }
+            false
+        })
+        .collect()
+}
+
 /// The budget `MODERN_TARA_HOOK_TIMEOUT` sets (whole seconds, at least 1),
 /// and a note for the log when its value is not a number of seconds.
 fn budget(value: Option<&std::ffi::OsStr>) -> (Duration, Option<String>) {
@@ -355,35 +480,73 @@ fn log_path() -> Option<PathBuf> {
 fn log(message: &str) {
     let Some(path) = log_path() else { return };
     let about = FILE.get().map_or_else(String::new, |f| format!("{f}: "));
-    let line =
-        format!("{} modern-tara {} hook (pid {}): {about}{}\n", timestamp(), crate::VERSION, std::process::id(), clip(&one_line(message), LOG_LINE_CHARS));
+    let line = format!(
+        "{} modern-tara {} hook (pid {}): {about}{}\n",
+        timestamp(unix_secs()),
+        crate::VERSION,
+        std::process::id(),
+        clip(&one_line(message), LOG_LINE_CHARS)
+    );
     append(&path, &line);
 }
 
+/// A lock file older than this is a dead hook's.
+const STALE_LOCK: Duration = Duration::from_secs(60);
+
+/// `path` with `suffix` added to its name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn over_limit(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT)
+}
+
 /// `line` at the end of the file at `path` (its folder made). A file past
-/// [`LOG_LIMIT`] is moved to `<path>.1` first (one that cannot be moved is
-/// emptied). One write per line, in append mode, so hooks running side by
-/// side do not cut into each other's lines.
+/// [`LOG_LIMIT`] is moved to `<path>.1` first ([`rotate`]). One write per
+/// line, in append mode, so hooks running side by side do not cut into
+/// each other's lines.
 fn append(path: &Path, line: &str) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".1");
-        // Another hook may have moved it a moment ago: then it is small again.
-        if fs::rename(path, &old).is_err() && fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
-            let _ = fs::write(path, b"");
-        }
+    if over_limit(path) {
+        rotate(path);
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
 
-/// Now in UTC, `2026-12-06T09:41:07Z`.
-fn timestamp() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+/// Moves the log to `<path>.1` (replacing the one before; a log that cannot
+/// be moved is emptied) while holding `<path>.lock`, made with `create_new`
+/// so one hook at a time rotates, and only when the log is still past the
+/// limit once the lock is held: two hooks that both saw it too big move it
+/// once, never the fresh one over the full one. A hook that finds the lock
+/// taken leaves the rotation to its holder; a lock older than [`STALE_LOCK`]
+/// was left by a dead hook and is removed.
+fn rotate(path: &Path) {
+    let lock = with_suffix(path, ".lock");
+    match OpenOptions::new().write(true).create_new(true).open(&lock) {
+        Ok(held) => drop(held),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::metadata(&lock).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > STALE_LOCK) {
+                let _ = fs::remove_file(&lock);
+            }
+            return;
+        }
+        Err(_) => return,
+    }
+    if over_limit(path) && fs::rename(path, with_suffix(path, ".1")).is_err() && over_limit(path) {
+        let _ = fs::write(path, b"");
+    }
+    let _ = fs::remove_file(&lock);
+}
+
+/// `secs` since 1970 in UTC, `2026-12-06T09:41:07Z`.
+fn timestamp(secs: u64) -> String {
     let (y, m, d) = crate::waiver::civil_from_days(i64::try_from(secs / 86_400).unwrap_or_default());
     let t = secs % 86_400;
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", t / 3600, t / 60 % 60, t % 60)
@@ -521,14 +684,77 @@ mod tests {
     #[test]
     fn the_budget_is_whole_seconds_and_a_bad_value_is_noted() {
         let os = |v: &str| Some(std::ffi::OsString::from(v));
-        assert_eq!(budget(None), (Duration::from_secs(45), None));
-        assert_eq!(budget(os("").as_deref()), (Duration::from_secs(45), None));
+        assert_eq!(budget(None), (Duration::from_secs(15), None));
+        assert_eq!(budget(os("").as_deref()), (Duration::from_secs(15), None));
         assert_eq!(budget(os(" 90 ").as_deref()), (Duration::from_secs(90), None));
         assert_eq!(budget(os("0").as_deref()).0, Duration::from_secs(1));
-        assert_eq!(budget(os("99999999999999999999").as_deref()).0, Duration::from_secs(45), "over u64: not seconds");
+        assert_eq!(budget(os("99999999999999999999").as_deref()).0, Duration::from_secs(15), "over u64: not seconds");
         assert_eq!(budget(os("18446744073709551615").as_deref()).0, Duration::from_secs(cli::MAX_TIMEOUT_SECS));
         let (d, note) = budget(os("1m").as_deref());
-        assert_eq!((d, note.as_deref()), (Duration::from_secs(45), Some("MODERN_TARA_HOOK_TIMEOUT=1m is not a number of seconds: 45s used")));
+        assert_eq!((d, note.as_deref()), (Duration::from_secs(15), Some("MODERN_TARA_HOOK_TIMEOUT=1m is not a number of seconds: 15s used")));
+    }
+
+    #[test]
+    fn the_slow_line_has_its_own_threshold() {
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(slow_after(None), Duration::from_secs(5));
+        assert_eq!(slow_after(os("x").as_deref()), Duration::from_secs(5));
+        assert_eq!(slow_after(os(" 600 ").as_deref()), Duration::from_secs(600));
+        assert_eq!(slow_after(os("0").as_deref()), Duration::ZERO, "every run");
+    }
+
+    /// Hooks that all see the log past its limit move it once: `.1` keeps
+    /// the full log, never a nearly empty one moved over it, and no line is lost.
+    #[test]
+    fn hooks_side_by_side_move_the_log_once() {
+        let dir = std::env::temp_dir().join(format!("mt-hook-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hook.log");
+        let full = vec![b'x'; usize::try_from(LOG_LIMIT).unwrap() + 1];
+        fs::write(&path, &full).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    start.wait();
+                    append(path, &format!("line {i}\n"));
+                });
+            }
+        });
+        let old = fs::read(with_suffix(&path, ".1")).unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        let lock_left = with_suffix(&path, ".lock").exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(old.starts_with(&full), ".1 is the full log: {} bytes", old.len());
+        let lines = String::from_utf8_lossy(&old[full.len()..]).lines().count() + new.lines().count();
+        assert_eq!(lines, 8, "{new}");
+        assert!(!lock_left);
+    }
+
+    /// A fresh lock means another hook is moving the log: this one only
+    /// appends. A stale one (a dead hook's) is removed, and the next line moves the log.
+    #[test]
+    fn a_held_log_lock_leaves_the_move_to_its_holder() {
+        let dir = std::env::temp_dir().join(format!("mt-hook-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hook.log");
+        let lock = with_suffix(&path, ".lock");
+        fs::write(&path, vec![b'x'; usize::try_from(LOG_LIMIT).unwrap() + 1]).unwrap();
+        fs::write(&lock, b"").unwrap();
+        append(&path, "one\n");
+        let kept = (with_suffix(&path, ".1").exists(), fs::read(&path).unwrap().ends_with(b"one\n"));
+        fs::File::options().write(true).open(&lock).unwrap().set_modified(SystemTime::now() - STALE_LOCK - STALE_LOCK).unwrap();
+        append(&path, "two\n");
+        let stale_gone = !lock.exists();
+        append(&path, "three\n");
+        let moved = (fs::read_to_string(&path).unwrap(), with_suffix(&path, ".1").exists());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(kept, (false, true));
+        assert!(stale_gone);
+        assert_eq!(moved, ("three\n".to_string(), true));
     }
 
     #[test]
@@ -555,7 +781,8 @@ mod tests {
 
     #[test]
     fn timestamps_are_utc_seconds() {
-        let t = timestamp();
+        assert_eq!(timestamp(1_796_550_067), "2026-12-06T09:41:07Z");
+        let t = timestamp(unix_secs());
         let b = t.as_bytes();
         assert_eq!(t.len(), 20, "{t}");
         assert!(b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z', "{t}");

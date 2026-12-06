@@ -436,7 +436,10 @@ impl Cmd {
             }
             match rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(msg) => take(&mut output, &mut open, msg),
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Both pipes have ended, so the wait returns at once: the
+                // child is polled every 15 ms instead of in a busy loop.
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(15)),
             }
         };
         let drain_until = Instant::now() + DRAIN_GRACE;

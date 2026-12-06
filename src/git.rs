@@ -80,6 +80,27 @@ pub enum PathState {
     Changed { name: String, added: bool },
 }
 
+/// A file's [`PathState`] and whether the repository has a commit yet, both
+/// from one `git status` ([`Git::path_status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStatus {
+    pub state: PathState,
+    pub has_head: bool,
+}
+
+/// What `git rev-parse --show-toplevel` says about a folder ([`Git::find_toplevel`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Top {
+    /// The top level of its work tree.
+    Found(PathBuf),
+    /// Not in a work tree: no repository, or inside `.git`.
+    Outside,
+    /// git refuses a repository another user owns (`safe.directory`).
+    NotOwned,
+    /// Any other failure, with git's last lines.
+    Failed(String),
+}
+
 /// Options every diff gets, whatever the user's configuration says.
 const DIFF_FIXED: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "--ignore-submodules"];
 
@@ -125,16 +146,30 @@ impl Git {
     /// nearest one holding `.git`): git compares it with the top level, so a
     /// subfolder would never be trusted.
     pub fn toplevel(exe: &Path, dir: &Path, safe: bool) -> Result<Option<PathBuf>, String> {
+        match Git::find_toplevel(exe, dir, safe)? {
+            Top::Found(top) => Ok(Some(top)),
+            Top::NotOwned => Err(format!("{}: owned by another user: pass --git-safe", dir.display())),
+            Top::Outside | Top::Failed(_) => Ok(None),
+        }
+    }
+
+    /// [`Git::toplevel`] with the cause of a failure kept apart: no work
+    /// tree, another user's repository, or another error with git's words.
+    /// `Err` only when git cannot be run.
+    pub fn find_toplevel(exe: &Path, dir: &Path, safe: bool) -> Result<Top, String> {
         let probe = Git { exe: exe.to_path_buf(), repo: dir.to_path_buf(), safe };
         let out = probe.cmd_trusting(trusted_top(dir)).args(["rev-parse", "--show-toplevel"]).run()?;
         if out.ok() {
-            return Ok(top_path(&out.stdout_text()));
+            return Ok(top_path(&out.stdout_text()).map_or(Top::Outside, Top::Found));
         }
         let tail = out.tail(3);
-        if tail.contains("safe.directory") || tail.contains("dubious ownership") {
-            return Err(format!("{}: owned by another user: pass --git-safe", dir.display()));
-        }
-        Ok(None)
+        Ok(if tail.contains("safe.directory") || tail.contains("dubious ownership") {
+            Top::NotOwned
+        } else if tail.contains("not a git repository") || tail.contains("must be run in a work tree") {
+            Top::Outside
+        } else {
+            Top::Failed(tail)
+        })
     }
 
     pub fn has_head(&self) -> bool {
@@ -158,8 +193,10 @@ impl Git {
 
     /// `git diff -U0` between `from` and `to` (`None` = work tree, `Some("")`
     /// = index); a second `--numstat -z` pass names the binary files and the
-    /// renames. `only` limits both to that one path, taken literally (no
-    /// rename is found then: its other side is outside the path).
+    /// renames. `only` limits the diff to that one path, taken literally: no
+    /// rename is found then (its other side is outside the path), so the
+    /// patch alone tells whether the path is binary (`Binary files … differ`)
+    /// and there is no second pass.
     pub fn diff(&self, from: &str, to: Option<&str>, only: Option<&str>) -> Result<Diff, String> {
         let spec = only.map(|p| format!(":(literal){p}"));
         let run = |mode: &[&str]| -> Result<Output, String> {
@@ -176,6 +213,11 @@ impl Git {
             self.run(&args)
         };
         let patch = run(&["-U0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/"])?;
+        if let Some(path) = only {
+            let text = String::from_utf8_lossy(&patch.stdout);
+            let binary = if binary_in_patch(&text) { vec![path.to_string()] } else { Vec::new() };
+            return Ok(Diff { lines: parse_diff(&text), binary, renames: Vec::new() });
+        }
         let stat = run(&["--numstat", "-z", "--diff-filter=d"])?;
         let (binary, renames) = parse_numstat(&stat.stdout);
         Ok(Diff { lines: parse_diff(&String::from_utf8_lossy(&patch.stdout)), binary, renames })
@@ -196,6 +238,20 @@ impl Git {
     pub fn ls_untracked(&self) -> Result<Vec<String>, String> {
         self.list(&["ls-files", "-z", "--others", "--exclude-standard"])
     }
+    /// [`Git::ls_index`] and [`Git::ls_untracked`] from one `ls-files -t`:
+    /// `(tracked, untracked)`.
+    pub fn ls_tracked_and_untracked(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut tracked = Vec::new();
+        let mut untracked = Vec::new();
+        for entry in self.list(&["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])? {
+            match entry.split_at_checked(2) {
+                Some(("? ", path)) if !path.is_empty() => untracked.push(path.to_string()),
+                Some((_, path)) if !path.is_empty() => tracked.push(path.to_string()),
+                _ => {}
+            }
+        }
+        Ok((tracked, untracked))
+    }
 
     /// Where the work-tree file `path` (repo-relative) stands, from one
     /// `git status` on that path alone (`--no-optional-locks`: the index is
@@ -206,11 +262,19 @@ impl Git {
     /// is ignored too ([`CASE_BLIND_PATHS`]): after a rename on disk that
     /// changed only the case (`App.py` to `app.py`), git still tracks the
     /// file under the index's name, which the state then carries.
+    #[cfg(test)]
     pub fn path_state(&self, path: &str) -> Result<PathState, String> {
+        Ok(self.path_status(path)?.state)
+    }
+
+    /// [`Git::path_state`], and from the same `git status` (its `-b` header,
+    /// `## No commits yet on <branch>`) whether HEAD has a commit.
+    pub fn path_status(&self, path: &str) -> Result<PathStatus, String> {
         let spec = format!(":({}){path}", if CASE_BLIND_PATHS { "literal,icase" } else { "literal" });
-        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames", "--ignore-submodules=all", "--", &spec];
+        let args =
+            ["status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--ignored=matching", "--no-renames", "--ignore-submodules=all", "--", &spec];
         let out = self.run(&args)?;
-        Ok(path_state_of(&out.stdout, path))
+        Ok(PathStatus { state: path_state_of(&out.stdout, path), has_head: has_head_of(&out.stdout) })
     }
 
     /// The `paths` that are blobs of at most `max` bytes under `prefix`
@@ -324,8 +388,25 @@ impl Git {
 
 /// The nearest folder at or above `dir` that holds `.git` (a folder, or the
 /// file of a linked work tree or submodule): the top level git will find.
-fn trusted_top(dir: &Path) -> &Path {
-    dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir)
+/// A `.git` that cannot be looked at stops the search there, as if it were found.
+pub fn trusted_top(dir: &Path) -> &Path {
+    dir.ancestors().find(|d| std::fs::exists(d.join(".git")).unwrap_or(true)).unwrap_or(dir)
+}
+
+/// Whether the `## <branch>` header of `git status --porcelain=v1 -z -b`
+/// names a branch with a commit: porcelain output is never translated, and
+/// git before 2.15 wrote `Initial commit on`. No header: assumed.
+fn has_head_of(stdout: &[u8]) -> bool {
+    let first = stdout.split(|b| *b == 0).next().unwrap_or_default();
+    let Some(branch) = first.strip_prefix(b"## ") else { return true };
+    !(branch.starts_with(b"No commits yet on ") || branch.starts_with(b"Initial commit on "))
+}
+
+/// Whether a `-U0` patch says a file is binary (`Binary files a/x and b/x
+/// differ`); a deleted file's (`and /dev/null differ`) is left out, as
+/// `--numstat --diff-filter=d` leaves it out.
+fn binary_in_patch(text: &str) -> bool {
+    text.lines().map(|l| l.trim_end_matches('\r')).any(|l| l.starts_with("Binary files ") && l.ends_with(" differ") && !l.ends_with(" and /dev/null differ"))
 }
 
 /// The state `git status --porcelain=v1 -z` gives for `path` (`XY <name>`
@@ -336,8 +417,11 @@ fn trusted_top(dir: &Path) -> &Path {
 /// and the file on disk is the untracked one); no entry means the file is
 /// as HEAD has it.
 fn path_state_of(stdout: &[u8], path: &str) -> PathState {
-    let entries: Vec<(&[u8], String)> =
-        stdout.split(|b| *b == 0).filter_map(|e| Some((e.get(..2)?, String::from_utf8_lossy(e.get(3..).filter(|n| !n.is_empty())?).into_owned()))).collect();
+    let entries: Vec<(&[u8], String)> = stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.starts_with(b"## "))
+        .filter_map(|e| Some((e.get(..2)?, String::from_utf8_lossy(e.get(3..).filter(|n| !n.is_empty())?).into_owned())))
+        .collect();
     let Some((xy, name)) = entries.iter().rfind(|(_, n)| n == path).or(entries.first()) else { return PathState::Unchanged };
     match *xy {
         b"!!" => PathState::Ignored,
@@ -847,6 +931,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let expected = if cfg!(windows) { PathState::Changed { name: "Mod.py".into(), added: false } } else { PathState::Untracked("mod.py".into()) };
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_status_header_tells_whether_head_has_a_commit() {
+        assert!(has_head_of(b"## main...origin/main\0 M a.py\0"));
+        assert!(has_head_of(b"## HEAD (no branch)\0"));
+        assert!(!has_head_of(b"## No commits yet on main\0A  a.py\0"));
+        assert!(!has_head_of(b"## Initial commit on master\0"));
+        assert!(has_head_of(b""), "no header: assumed");
+        assert_eq!(path_state_of(b"## No commits yet on main\0", "a.py"), PathState::Unchanged, "the header is no entry");
+        assert_eq!(path_state_of(b"## main\0A  a.py\0", "a.py"), PathState::Changed { name: "a.py".into(), added: true });
+    }
+
+    #[test]
+    fn a_patch_says_which_file_is_binary() {
+        assert!(binary_in_patch("diff --git a/x.py b/x.py\nindex 1..2 100644\nBinary files a/x.py and b/x.py differ\n"));
+        assert!(binary_in_patch("diff --git a/x.py b/x.py\nnew file mode 100644\nBinary files /dev/null and b/x.py differ\r\n"));
+        assert!(!binary_in_patch("diff --git a/x.py b/x.py\ndeleted file mode 100644\nBinary files a/x.py and /dev/null differ\n"));
+        assert!(!binary_in_patch("diff --git a/x.py b/x.py\n@@ -1 +1 @@\n-Binary files a and b differ\n+x\n"));
     }
 
     #[test]

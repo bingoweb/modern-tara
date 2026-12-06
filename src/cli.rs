@@ -146,9 +146,11 @@ pub struct Opts {
     /// `--allow-skipped`: stacks that may be skipped or leave files unscanned under `--gate`.
     pub allow_skipped: Vec<String>,
     /// Set by `modern-tara hook`, never by a flag: what git said about the one
-    /// file in `files` (`--repo` is its top level). The scan then diffs that
-    /// path alone and lints TypeScript without type information.
-    pub hook: Option<crate::git::PathState>,
+    /// file in `files` (`--repo` is its top level, the file its name as git
+    /// gives it) and about HEAD. The scan then diffs that path alone, looks
+    /// for config files in the folders on its way, and lints TypeScript
+    /// without type information.
+    pub hook: Option<crate::git::PathStatus>,
 }
 
 impl From<ScanArgs> for Opts {

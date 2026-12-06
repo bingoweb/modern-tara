@@ -289,10 +289,20 @@ ends quietly:
 
 The scan is `scan --repo <top level> --files <file> --stacks <its stacks>`:
 the work tree against HEAD (an untracked file whole), the top level's
-`modern-tara.toml` waivers applied, the same read-only git calls, with two
-differences that keep an edit's scan short. git diffs that one path (a file
-new in the index is diffed with the whole work tree, so a `git mv` is still
-a rename), and an untracked file needs no diff at all. TypeScript is linted
+`modern-tara.toml` waivers applied, the same read-only git calls, with a few
+differences that keep an edit's scan short. git diffs that one path in one
+pass (a file new in the index is diffed with the whole work tree, so a
+`git mv` is still a rename), and an untracked file needs no diff at all.
+Whether HEAD has a commit comes from the hook's one `git status` (its `-b`
+header), the git version is not checked (its minimum guards range and index
+reads only), and the file is the one `git status` named, with no `--files`
+lookup. Config files (`modern-tara.toml`, `pyproject.toml`, `ruff.toml`,
+`package.json`, `tsconfig.json`, ...) are looked for in the folders on the
+file's way up, not in a listing of the repository; the js and css stacks
+still list it (one `git ls-files`) for the configs they copy. On a file
+system that ignores letter case, only the file's own name is checked for a
+copy it cannot hold: git named it, and no other file can share it on disk.
+TypeScript is linted
 without type information: the type-aware typescript-eslint rules
 (`prefer-optional-chain`, `prefer-nullish-coalescing`, `prefer-includes`,
 `prefer-string-starts-ends-with`) run in `scan`, not in the hook. With at
@@ -316,18 +326,38 @@ running out and a panic all end without output and with one line in the
 hook log: `MODERN_TARA_HOOK_LOG`, else `modern-tara/hook.log` in the OS
 cache folder (`%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache`
 on Linux), moved to `<log>.1` (replacing the one before) when it grows past
-1 MiB. A stack that was `skipped` or left the file unscanned is logged too;
-what the other stack of a component file found is still printed. A run
-slower than 5 s is logged with its time and each stack's time. A quiet skip
+1 MiB. One hook at a time moves it: the one that makes `<log>.lock` (a lock
+older than a minute is a dead hook's and is removed) moves the log only if
+it is still past the limit, so hooks running side by side never move a fresh
+log over the full one. A stack that was `skipped` or left the file unscanned
+is logged too; what the other stack of a component file found is still
+printed. A run slower than `MODERN_TARA_HOOK_SLOW` seconds (default 5; 0
+logs every run) is logged with its time and its phases: each stack's time,
+`locate` (reading the payload, `rev-parse --show-toplevel` and `git status`)
+and `other` (the rest of the scan: diff, configs, copies). A quiet skip
 (another tool, another stack, outside git, ignored, unchanged) logs nothing.
+A `git rev-parse --show-toplevel` that fails for another reason than "not a
+git repository" is logged with git's words; for a repository owned by
+another user the line gives the `git config --global --add safe.directory`
+command that trusts it (the hook takes no `--git-safe`).
 
 `MODERN_TARA_HOOK_TIMEOUT` is the budget of the whole run in seconds
-(default 45, at least 1); keep Claude Code's `timeout` above it. Each stack
+(default 15, at least 1); keep Claude Code's `timeout` above it. Each stack
 tool gets what is left of the budget plus 2 s as its timeout, so the budget
 always runs out first and the log names it. When the
 budget runs out the hook logs it and exits; the tools still running end with
 it (the Job Object on Windows; on Linux and macOS their process groups are
 killed), and the run's temp folder is left for a later run's sweep.
+
+A budget stop also starts a cooldown: for the next 10 minutes, edits in the
+same repository (top level) leave out the stacks that run was scanning with,
+before any further git call, so a repository whose scan (or whose git, a
+slow clean filter say) cannot finish in time does not cost every edit the
+whole budget. The stop's log line names the stacks left out; the first edit
+a cooldown leaves out logs `<stack> left out until <time>`, later ones log
+nothing. The cooldown is one file per repository and stack in
+`<cache base>/hook-cooldown` (see [Cache](#cache)); deleting it ends the
+cooldown at once.
 
 ## JSON
 
@@ -1200,6 +1230,14 @@ The Rust stack's target folder is `<base>/<fnv64 hash>`. `<base>` is
 `~/Library/Caches` on macOS. It reaches about 820 MB for a Tauri app. To
 evict it, delete the folder (or the whole `cache` folder); the next run is
 then a cold run.
+
+Each folder's `source.txt` names the repository it belongs to (first line)
+and is rewritten on every use. `scan` prunes the cache at most once a day
+(the time of `<base>/.pruned` says when it last did), after its report is
+out: a folder whose repository no longer exists (a removed
+`.claude/worktrees/<name>` work tree, say) or that went unused for 30 days
+is removed. A folder whose lock (`.modern-tara.lock`) a running scan holds,
+or whose repository cannot be looked at, is left alone.
 
 ## Pinned tools
 
