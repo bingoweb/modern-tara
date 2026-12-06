@@ -520,11 +520,16 @@ fn go_std_inline_without_a_rule_is_modern_with_its_note() {
 }
 
 /// `--timeout` is one budget for all go calls: one second is not enough for
-/// the fixture's passes, so the stack fails and says it timed out.
+/// the fixture's passes, so the stack fails and says it timed out. An empty
+/// build cache makes go compile the standard library first: with the cache
+/// the earlier go tests left, a fast runner finished in 0.95s.
 #[test]
 fn go_timeout_is_one_budget_and_fails_the_stack() {
     let r = repo("go");
-    let (code, v) = scan(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "go", "--timeout", "1"]);
+    let cache = r.0.join(".git").join("empty-gocache");
+    fs::create_dir_all(&cache).unwrap();
+    let cache = cache.display().to_string();
+    let (code, v, _) = scan_env(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "go", "--timeout", "1"], &[("GOCACHE", cache.as_str())]);
     let Some(report) = go_report(&v) else { return };
     assert_eq!(report["status"], "error", "{v}");
     assert!(report["message"].as_str().unwrap().contains("timed out after 1s"), "{v}");
@@ -2303,7 +2308,12 @@ fn git_safe_from_a_subfolder_trusts_the_top_level() {
     let r = files_repo("git-safe", &[("sub/a.py", "x = 1\n")], &[("sub/a.py", OLD_JOIN)]);
     let sub = r.0.join("sub");
     // git's own switch for "owned by someone else" (its test suite uses it).
-    let env = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")];
+    // The machine's git config stays out: GitHub's Ubuntu image trusts every
+    // folder (`safe.directory = *` in /etc/gitconfig).
+    let global = r.0.join(".git").join("empty-global.gitconfig");
+    fs::write(&global, "").unwrap();
+    let global = global.display().to_string();
+    let env = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", global.as_str())];
     let (code, _, stderr) = scan_raw_env(&sub, &["--range", "HEAD~1..HEAD", "--stacks", "python"], &env);
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--git-safe"), "{stderr}");

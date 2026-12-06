@@ -899,6 +899,16 @@ fn slashed(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// An existing `path` as the action names it: .NET's `GetFullPath` writes an
+/// 8.3 name in its long form (GitHub's Windows runners set TEMP to `RUNNER~1`).
+fn named(path: &Path) -> String {
+    if !cfg!(windows) {
+        return path.display().to_string();
+    }
+    let real = fs::canonicalize(path).unwrap().display().to_string();
+    real.strip_prefix(r"\\?\").map_or_else(|| real.clone(), str::to_string)
+}
+
 /// A repository with one commit at `name` in `work`.
 fn checkout(work: &Work, name: &str) -> PathBuf {
     let repo = work.path(name);
@@ -1002,7 +1012,7 @@ fn pull_request_target_opt_in_reads_every_file_a_token_could_be_in() {
     // once, in full (`.git`, the separator, `config`), however git named it.
     let plain = checkout(&work, "plain");
     git(&plain, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    let full = plain.join(".git").join("config").display().to_string();
+    let full = named(&plain.join(".git").join("config"));
     refused(&work, &config, &plain, &[], &format!("an http extraheader in {full} (for actions/checkout"));
 
     // `~` in an include is the step's HOME.
@@ -1085,7 +1095,7 @@ fn remove_link(link: &Path) {
 fn token_checkout(dir: &Path) -> String {
     init(dir);
     git(dir, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    dir.join(".git").join("config").display().to_string()
+    named(&dir.join(".git").join("config"))
 }
 
 /// Another checkout of the job (`path: tools`) made before v6 keeps the token
@@ -1145,7 +1155,7 @@ fn pull_request_target_opt_in_reads_every_checkout_in_the_workspace() {
     git(&clean, &["--git-dir", &slashed(&modules), "config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
     fs::create_dir_all(clean.join("sub")).unwrap();
     fs::write(clean.join("sub").join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
-    refused(&work, &config, &clean, &[], &modules.join("config").display().to_string());
+    refused(&work, &config, &clean, &[], &named(&modules.join("config")));
 
     // A .git file or a commondir that says nothing stops the check.
     fs::write(clean.join("sub").join(".git"), "not a pointer\n").unwrap();
