@@ -36,6 +36,8 @@ modern-tara scan --repo . --files src/app.py --all-lines
 
 `--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` ve düşük güvenli bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
 
+Kısa yazılışlar: `-q` (`--quiet`), `-V` ve `version` (`--version`), `-h` ve `help` (`--help`). Değer alan bir seçenek iki kez verilirse komut 2 ile çıkar; `--seçenek=değer` biçimi de kabul edilir.
+
 Bazen eski biçim bilerek kalır: bir modül dizisi bitene kadar CommonJS, açılışı bekletmemesi gereken bir `.catch()` zinciri gibi. Bunları deponun kökündeki `modern-tara.toml` dosyasına kural, yol ve gerekçeyle yazıyorum (`# noqa`, `eslint-disable`, `#[allow]` gibi satır içi susturmalar bulguyu gizlemez); istenirse bir bitiş tarihi de veriliyor. Bu bulgular raporda `waived` olarak görünür ve kapıyı durdurmaz; süresi dolan istisnanın bulguları ise kendiliğinden yeniden sayılır.
 
 ```toml
@@ -60,16 +62,26 @@ Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına
 }
 ```
 
-Kanca her durumda 0 ile çıkar ve stderr'e bir şey yazmaz. Girdi okunamazsa, git ya da bir dilin aracı hata verirse ya da süre dolarsa sessiz kalır ve nedenini `%LOCALAPPDATA%\modern-tara\hook.log` dosyasına yazar (Linux'ta `$XDG_CACHE_HOME/modern-tara/hook.log`, `XDG_CACHE_HOME` tanımlı değilse `~/.cache/modern-tara/hook.log`; dosya 1 MB'ı geçince `hook.log.1` adıyla kenara alınır, yeri `MODERN_TARA_HOOK_LOG` ile değişir). Bir çalışma en çok 45 saniye sürer; bu süre `MODERN_TARA_HOOK_TIMEOUT` ile saniye olarak değiştirilir, Claude Code'daki `timeout` ondan büyük kalmalı. 5 saniyeden uzun süren her çalışma, kendi süresi ve dillerin süreleriyle günlüğe yazılır. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#claude-code-hook).
+Kanca her durumda 0 ile çıkar ve stderr'e bir şey yazmaz. Girdi okunamazsa, git ya da bir dilin aracı hata verirse ya da süre dolarsa sessiz kalır ve nedenini `%LOCALAPPDATA%\modern-tara\hook.log` dosyasına yazar (Linux'ta `$XDG_CACHE_HOME/modern-tara/hook.log`, `XDG_CACHE_HOME` tanımlı değilse `~/.cache/modern-tara/hook.log`; dosya 1 MiB'ı geçince `hook.log.1` adıyla kenara alınır, yeri `MODERN_TARA_HOOK_LOG` ile değişir). Bir çalışma en çok 45 saniye sürer; bu süre `MODERN_TARA_HOOK_TIMEOUT` ile saniye olarak değiştirilir, Claude Code'daki `timeout` ondan büyük kalmalı. 5 saniyeden uzun süren her çalışma, kendi süresi ve dillerin süreleriyle günlüğe yazılır. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#claude-code-hook).
 
 ## Kurulum
 
-[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın, sonra sabitlenmiş yardımcı araçları kurun:
+[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.4 ya da daha yenisi, Linux'ta bash; her iki sistemde de, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:
 
 ```
 scripts/install-tools.ps1   # Windows
 scripts/install-tools.sh    # Linux
 ```
+
+`modern-tara`'yı her yerden çalıştırabilmek için PATH'e eklemek gerekir. Windows'ta zip'i açtığınız klasörü kullanıcı `Path` değişkenine ekleyin. Linux'ta klasörün tamamı yerinde kalmalı (`js/`, `rules/` ve `tools.toml` çalıştırılabilir dosyanın yanında aranır); `~/.local/bin` içine `modern-tara` dosyasının `ln -s` ile sembolik bağını koyun ve bu klasör PATH'te değilse ekleyin.
+
+Son olarak kurulumu denetleyin:
+
+```
+modern-tara --version
+```
+
+Bu komut kendi sürümünü ve bulduğu her aracın sürümünü yazar; sabitlenmiş bir araç yoksa ya da `tools.toml`'daki sürümden farklıysa ayrıca bir `warning:` satırı çıkar.
 
 Araç sürümleri `tools.toml` içinde tek yerde durur. git 2.30 ya da daha yenisi gerekir; daha eski bir git ile tarama 2 ile çıkar ve nedenini söyler.
 

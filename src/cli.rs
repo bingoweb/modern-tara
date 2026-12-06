@@ -1,54 +1,126 @@
 //! Command-line options.
 
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const USAGE: &str = "usage: modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                        [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--quiet]
-                        [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
-                        [--waivers <file> | --no-waivers]
-       modern-tara hook
-       modern-tara --version
-
-  --range a..b  changed lines of `git diff -U0 a b`, contents from revision b
-  --range a...b the same from merge-base(a, b) to b (what a pull request adds)
-  --staged      changes in the index against HEAD
-  (neither)     work tree against HEAD, untracked files whole
-  --files       only these paths (globs allowed); with --all-lines, whole files,
-                also in a folder that is not a git repository
-  --all-lines   whole files; alone: every file (tracked and untracked, not ignored;
-                outside git every file but dependency and build folders)
-  --json FILE   write the JSON report to FILE instead of stdout
-  --quiet       no summary on stderr
-  --git-safe    trust a repository owned by another user (safe.directory, per command)
-  --timeout S   per-stack timeout in seconds (defaults: rust 900, csharp 600, js 300, go 600 for the whole stack, others 120-180)
-  --gate        exit 1 only for high-confidence `modern` findings; the others are warnings;
-                exit 2 also when a stack with touched files was skipped, left one unscanned
-                or was left out by --stacks
-  --allow-skipped L  with --gate, these stacks (or all) may be skipped, leave files unscanned
-                or be left out by --stacks
-  --waivers F   read the waivers from file F instead of modern-tara.toml at the top level
-  --no-waivers  ignore waivers (audits); excludes --waivers
-
-exit: 0 no findings, 1 findings, 2 tool error (or a stack failed and nothing was found)
+const SCAN_EXIT: &str = "exit: 0 no findings, 1 findings, 2 tool error or a bad command line (or a stack failed and nothing was found)
       with --gate: 1 only for high-confidence `modern` findings, 2 a stack failed, was skipped,
       left a touched file unscanned or had touched files --stacks left out (unless
-      --allow-skipped names it) and none was found
+      --allow-skipped names it) and none was found";
 
-hook: a Claude Code PostToolUse hook for Edit, Write and MultiEdit. Reads the hook's JSON on
-      stdin and scans the edited file's changed lines against HEAD (an untracked file whole),
-      with the repository's waivers, when the file is a js, css or python file in
-      a git work tree and not ignored; an untracked file must also lie outside dependency
-      folders (node_modules, .venv, ...) and build output (target, bin, obj of a Rust or
-      .NET project), as in scan. TypeScript is linted without type information.
-      High-confidence `modern` findings come out as one JSON object on stdout
-      (hookSpecificOutput.additionalContext); otherwise nothing is printed.
-      Always exits 0 and writes nothing to stderr: errors, a stack that fails and the time
-      budget running out go to the log instead.
+const HOOK_HELP: &str = "A Claude Code PostToolUse hook for Edit, Write and MultiEdit. Reads the hook's JSON on
+stdin and scans the edited file's changed lines against HEAD (an untracked file whole),
+with the repository's waivers, when the file is a js, css or python file in
+a git work tree and not ignored; an untracked file must also lie outside dependency
+folders (node_modules, .venv, ...) and build output (target, bin, obj of a Rust or
+.NET project), as in scan. TypeScript is linted without type information.
+High-confidence `modern` findings come out as one JSON object on stdout
+(hookSpecificOutput.additionalContext); otherwise nothing is printed.
+Always exits 0 and writes nothing to stderr: errors, a stack that fails and the time
+budget running out go to the log instead. It takes no options: any argument is ignored.
+
   MODERN_TARA_HOOK_TIMEOUT  the whole run's budget in seconds (default 45)
   MODERN_TARA_HOOK_LOG      the log file (default modern-tara/hook.log in the OS cache folder:
                             %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache on Linux);
                             moved to <log>.1 when it grows past 1 MiB";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "modern-tara",
+    about = "Finds old constructs on the changed lines of a repository",
+    disable_version_flag = true,
+    arg_required_else_help = true,
+    after_help = "exit: 0 no findings, 1 findings, 2 tool error or a bad command line"
+)]
+struct Cli {
+    /// Print this tool's version and that of every tool it runs (same as the `version` command)
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+    #[command(subcommand)]
+    command: Option<Sub>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Sub {
+    /// Scan the changed lines of a repository and print a JSON report
+    Scan(Box<ScanArgs>),
+    #[command(about = "A Claude Code PostToolUse hook (see `modern-tara help hook`)", long_about = HOOK_HELP, disable_help_flag = true)]
+    Hook {
+        /// Ignored (and logged): the hook never fails on its command line.
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        ignored: Vec<String>,
+    },
+    /// Print this tool's version and that of every tool it runs, then a warning for each that differs from tools.toml
+    Version,
+}
+
+/// A comma-separated list of stack names (see [`stack_list`]).
+#[derive(Debug, Clone)]
+struct StackList(Vec<String>);
+
+/// `--range a..b` or `a...b`.
+#[derive(Debug, Clone)]
+struct RangeSpec {
+    from: String,
+    to: String,
+    merge_base: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = SCAN_EXIT)]
+#[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
+struct ScanArgs {
+    /// The repository to scan; with --all-lines also a folder that is not a git repository
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    repo: PathBuf,
+    /// Changed lines of `git diff -U0 a b`, contents from revision b; `a...b` starts at
+    /// merge-base(a, b), what a pull request adds
+    #[arg(long, value_name = "A..B | A...B", value_parser = range_spec, conflicts_with = "staged")]
+    range: Option<RangeSpec>,
+    /// Changes in the index against HEAD
+    #[arg(long, overrides_with = "staged")]
+    staged: bool,
+    /// Only these paths (globs allowed); with --all-lines, whole files, also in a folder that is
+    /// not a git repository
+    #[arg(long, value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
+    files: Vec<String>,
+    /// Whole files; alone: every file (tracked and untracked, not ignored; outside git every
+    /// file but dependency and build folders)
+    #[arg(long, overrides_with = "all_lines")]
+    all_lines: bool,
+    /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go
+    #[arg(long, value_name = "LIST", value_parser = stacks_arg)]
+    stacks: Option<StackList>,
+    /// Write the JSON report to FILE instead of stdout
+    #[arg(long, value_name = "FILE")]
+    json: Option<PathBuf>,
+    /// No summary on stderr
+    #[arg(short, long, overrides_with = "quiet")]
+    quiet: bool,
+    /// Trust a repository owned by another user (safe.directory, per command)
+    #[arg(long, overrides_with = "git_safe")]
+    git_safe: bool,
+    /// Seconds each child process may run before it is killed (not per stack: a stack starts
+    /// several; Go has one budget for all its calls). Defaults: rust 900; csharp 300 for the
+    /// restore, 300 for the inventory, 600 for the format; js 300 (eslint), 120 (stylelint);
+    /// python 120; powershell 180; ast-grep 60; go 600 for the whole stack
+    #[arg(long, value_name = "SECONDS", value_parser = timeout_secs)]
+    timeout: Option<Duration>,
+    /// Exit 1 only for high-confidence `modern` findings, the others are warnings; exit 2 also
+    /// when a stack with touched files was skipped, left one unscanned or was left out by --stacks
+    #[arg(long, overrides_with = "gate")]
+    gate: bool,
+    /// With --gate, these stacks (or all) may be skipped, leave files unscanned or be left out by --stacks
+    #[arg(long, value_name = "LIST", value_parser = allow_skipped_arg)]
+    allow_skipped: Option<StackList>,
+    /// Read the waivers from FILE instead of modern-tara.toml at the top level
+    #[arg(long, value_name = "FILE", conflicts_with = "no_waivers")]
+    waivers: Option<PathBuf>,
+    /// Ignore waivers (audits)
+    #[arg(long, overrides_with = "no_waivers")]
+    no_waivers: bool,
+}
 
 #[derive(Debug, Default, Clone)]
 #[expect(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
@@ -79,15 +151,36 @@ pub struct Opts {
     pub hook: Option<crate::git::PathState>,
 }
 
+impl From<ScanArgs> for Opts {
+    fn from(a: ScanArgs) -> Self {
+        let (merge_base, range) = a.range.map_or((false, None), |r| (r.merge_base, Some((r.from, r.to))));
+        Opts {
+            repo: a.repo,
+            range,
+            merge_base,
+            staged: a.staged,
+            files: a.files,
+            all_lines: a.all_lines,
+            stacks: a.stacks.map(|l| l.0),
+            json_out: a.json,
+            quiet: a.quiet,
+            git_safe: a.git_safe,
+            timeout: a.timeout,
+            gate: a.gate,
+            waivers: a.waivers,
+            no_waivers: a.no_waivers,
+            allow_skipped: a.allow_skipped.map_or_default(|l| l.0),
+            hook: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     Scan(Box<Opts>),
     /// `hook`, with any arguments after it (ignored, and logged).
     Hook(Vec<String>),
     Version,
-    Help,
-    /// No arguments: the usage on stderr, exit 2.
-    Usage,
 }
 
 /// The longest `--timeout` taken (about 136 years): a larger value means the
@@ -106,75 +199,51 @@ fn stack_list(v: &str, all: bool) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
-pub fn parse(args: &[String]) -> Result<Command, String> {
-    let Some(first) = args.first() else { return Ok(Command::Usage) };
-    match first.as_str() {
-        "--version" | "-V" | "version" => return Ok(Command::Version),
-        "--help" | "-h" | "help" => return Ok(Command::Help),
-        // Never an option error: the hook must exit 0 whatever its command line says.
-        "hook" => return Ok(Command::Hook(args[1..].to_vec())),
-        "scan" => {}
-        other => return Err(format!("unknown command: {other}")),
+fn stacks_arg(v: &str) -> Result<StackList, String> {
+    let list = stack_list(v, false)?;
+    // An empty list would scan nothing and pass every gate.
+    if list.is_empty() {
+        return Err(format!("--stacks needs at least one stack (known: {})", crate::stacks::ALL.join(",")));
     }
-    let mut o = Opts { repo: PathBuf::from("."), ..Opts::default() };
-    let mut i = 1;
-    let value = |i: &mut usize, name: &str| -> Result<String, String> {
-        *i += 1;
-        args.get(*i).filter(|v| !v.starts_with("--")).cloned().ok_or_else(|| format!("{name} needs a value"))
-    };
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--repo" => o.repo = PathBuf::from(value(&mut i, a)?),
-            "--range" => {
-                let v = value(&mut i, a)?;
-                o.merge_base = v.contains("...");
-                let sep = if o.merge_base { "..." } else { ".." };
-                let (from, to) =
-                    v.split_once(sep).filter(|(f, t)| !f.is_empty() && !t.is_empty() && !t.starts_with('.')).ok_or("--range wants <a>..<b> or <a>...<b>")?;
-                o.range = Some((from.to_string(), to.to_string()));
-            }
-            "--staged" => o.staged = true,
-            "--all-lines" => o.all_lines = true,
-            "--quiet" | "-q" => o.quiet = true,
-            "--git-safe" => o.git_safe = true,
-            "--gate" => o.gate = true,
-            "--no-waivers" => o.no_waivers = true,
-            "--waivers" => o.waivers = Some(PathBuf::from(value(&mut i, a)?)),
-            "--json" => o.json_out = Some(PathBuf::from(value(&mut i, a)?)),
-            "--timeout" => {
-                let secs: u64 = value(&mut i, a)?.parse().map_err(|_| "--timeout wants seconds")?;
-                o.timeout = Some(Duration::from_secs(secs.clamp(1, MAX_TIMEOUT_SECS)));
-            }
-            "--stacks" => {
-                let list = stack_list(&value(&mut i, a)?, false)?;
-                // An empty list would scan nothing and pass every gate.
-                if list.is_empty() {
-                    return Err(format!("--stacks needs at least one stack (known: {})", crate::stacks::ALL.join(",")));
-                }
-                o.stacks = Some(list);
-            }
-            "--allow-skipped" => o.allow_skipped = stack_list(&value(&mut i, a)?, true)?,
-            "--files" => {
-                while args.get(i + 1).is_some_and(|v| !v.starts_with("--")) {
-                    i += 1;
-                    o.files.push(args[i].clone());
-                }
-                if o.files.is_empty() {
-                    return Err("--files needs at least one path".into());
-                }
-            }
-            other => return Err(format!("unknown option: {other}")),
-        }
-        i += 1;
+    Ok(StackList(list))
+}
+
+fn allow_skipped_arg(v: &str) -> Result<StackList, String> {
+    stack_list(v, true).map(StackList)
+}
+
+fn range_spec(v: &str) -> Result<RangeSpec, String> {
+    let merge_base = v.contains("...");
+    let sep = if merge_base { "..." } else { ".." };
+    let (from, to) = v.split_once(sep).filter(|(f, t)| !f.is_empty() && !t.is_empty() && !t.starts_with('.')).ok_or("--range wants <a>..<b> or <a>...<b>")?;
+    Ok(RangeSpec { from: from.to_string(), to: to.to_string(), merge_base })
+}
+
+fn timeout_secs(v: &str) -> Result<Duration, String> {
+    let secs: u64 = v.parse().map_err(|_| "--timeout wants seconds")?;
+    Ok(Duration::from_secs(secs.clamp(1, MAX_TIMEOUT_SECS)))
+}
+
+/// The command `args` (without the program name) ask for. An `Err` is what
+/// clap prints: help and version requests (exit 0, on stdout) and usage
+/// errors (exit 2, on stderr) alike; see [`clap::Error::exit_code`].
+pub fn parse(args: &[String]) -> Result<Command, clap::Error> {
+    // Never an option error: the hook must exit 0 whatever its command line says.
+    if let Some((first, rest)) = args.split_first()
+        && first == "hook"
+    {
+        return Ok(Command::Hook(rest.to_vec()));
     }
-    if o.range.is_some() && o.staged {
-        return Err("--range and --staged exclude each other".into());
+    let cli = Cli::try_parse_from(std::iter::once("modern-tara").chain(args.iter().map(String::as_str)))?;
+    if cli.version {
+        return Ok(Command::Version);
     }
-    if o.waivers.is_some() && o.no_waivers {
-        return Err("--waivers and --no-waivers exclude each other".into());
+    match cli.command {
+        Some(Sub::Scan(scan)) => Ok(Command::Scan(Box::new((*scan).into()))),
+        Some(Sub::Hook { ignored }) => Ok(Command::Hook(ignored)),
+        Some(Sub::Version) => Ok(Command::Version),
+        None => Err(Cli::command().error(ErrorKind::MissingSubcommand, "a command is required")),
     }
-    Ok(Command::Scan(Box::new(o)))
 }
 
 #[cfg(test)]
@@ -182,12 +251,26 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    fn parsed(args: &[&str]) -> Result<Command, clap::Error> {
+        parse(&args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    }
+
     fn scan(args: &[&str]) -> Opts {
-        let v: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        match parse(&v).unwrap() {
+        match parsed(args).unwrap() {
             Command::Scan(o) => *o,
-            _ => panic!("not scan"),
+            other => panic!("not scan: {other:?}"),
         }
+    }
+
+    /// The error's text, and where it goes: `(stdout?, exit code)`.
+    fn refused(args: &[&str]) -> (String, bool, i32) {
+        let e = parsed(args).unwrap_err();
+        (e.to_string(), !e.use_stderr(), e.exit_code())
+    }
+
+    #[test]
+    fn the_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     #[test]
@@ -200,6 +283,18 @@ mod tests {
         assert_eq!(o.stacks, Some(vec!["rust".into(), "python".into()]));
         assert_eq!(scan(&["scan", "--stacks", "Go,rust"]).stacks, Some(vec!["go".into(), "rust".into()]));
         assert!(o.waivers.is_none() && !o.no_waivers);
+        assert_eq!(scan(&["scan"]).repo, PathBuf::from("."));
+        assert!(scan(&["scan", "-q"]).quiet);
+    }
+
+    #[test]
+    fn equals_signs_and_flags_after_files() {
+        let o = scan(&["scan", "--repo=C:/r", "--json=out.json", "--timeout=7", "--stacks=js", "--range=a..b"]);
+        assert_eq!((o.repo, o.json_out), (PathBuf::from("C:/r"), Some(PathBuf::from("out.json"))));
+        assert_eq!((o.timeout, o.stacks, o.range), (Some(Duration::from_secs(7)), Some(vec!["js".into()]), Some(("a".into(), "b".into()))));
+        let o = scan(&["scan", "--files", "a.py", "b.py", "-q", "--gate", "--files", "c.py"]);
+        assert_eq!(o.files, vec!["a.py", "b.py", "c.py"]);
+        assert!(o.quiet && o.gate);
     }
 
     #[test]
@@ -209,11 +304,12 @@ mod tests {
         assert!(!w.no_waivers && w.gate);
         let n = scan(&["scan", "--no-waivers"]);
         assert!(n.no_waivers && n.waivers.is_none());
-        let both = parse(&["scan", "--waivers", "a.toml", "--no-waivers"].iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-        assert!(both.is_err_and(|e| e.contains("exclude each other")));
-        let flipped = parse(&["scan", "--no-waivers", "--waivers", "a.toml"].iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-        assert!(flipped.is_err());
-        assert!(USAGE.contains("--waivers") && USAGE.contains("--no-waivers"));
+        let (text, _, code) = refused(&["scan", "--waivers", "a.toml", "--no-waivers"]);
+        assert!(text.contains("--waivers") && text.contains("--no-waivers") && text.contains("cannot be used with"), "{text}");
+        assert_eq!(code, 2);
+        assert!(parsed(&["scan", "--no-waivers", "--waivers", "a.toml"]).is_err());
+        let (help, _, _) = refused(&["scan", "--help"]);
+        assert!(help.contains("--waivers") && help.contains("--no-waivers"));
     }
 
     #[test]
@@ -226,12 +322,13 @@ mod tests {
         assert_eq!(scan(&["scan", "--allow-skipped", "JS,rust"]).allow_skipped, vec!["js", "rust"]);
         assert_eq!(scan(&["scan", "--allow-skipped", "all"]).allow_skipped, crate::stacks::ALL.to_vec());
         assert_eq!(scan(&["scan"]).allow_skipped, Vec::<String>::new());
-        assert!(USAGE.contains("--allow-skipped") && USAGE.contains("<a>...<b>"));
+        let (help, _, _) = refused(&["scan", "-h"]);
+        assert!(help.contains("--allow-skipped") && help.contains("A...B"), "{help}");
     }
 
     #[test]
     fn bad_options() {
-        let bad = |a: &[&str]| parse(&a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).is_err();
+        let bad = |a: &[&str]| parsed(a).is_err_and(|e| e.exit_code() == 2 && e.use_stderr());
         assert!(bad(&["scan", "--range", "a....b"]));
         assert!(bad(&["scan", "--range", "...b"]));
         assert!(bad(&["scan", "--range", "a..."]));
@@ -246,15 +343,39 @@ mod tests {
         assert!(bad(&["scan", "--waivers"]));
         assert!(bad(&["scan", "--waivers", "--gate"]));
         assert!(bad(&["scan", "--waivers", "a.toml", "--no-waivers"]));
+        assert!(bad(&["scan", "--bogus"]));
+        assert!(bad(&["scan", "--timeout", "soon"]));
         assert!(bad(&["lint"]));
+    }
+
+    /// The action appends the caller's arguments after its own: a second value is an error, never a silent winner.
+    #[test]
+    fn a_repeated_single_value_option_is_an_error() {
+        let repeated: [&[&str]; 7] = [
+            &["--repo", "a", "--repo", "b"],
+            &["--json", "a", "--json=b"],
+            &["--timeout", "1", "--timeout", "2"],
+            &["--stacks", "js", "--stacks", "css"],
+            &["--allow-skipped", "js", "--allow-skipped", "css"],
+            &["--waivers", "a", "--waivers", "b"],
+            &["--range", "a..b", "--range", "c..d"],
+        ];
+        for twice in repeated {
+            let args = [&["scan"][..], twice].concat();
+            let (text, to_stdout, code) = refused(&args);
+            assert!(!to_stdout && code == 2 && text.contains("cannot be used multiple times"), "{twice:?}: {text}");
+        }
+        // A switch said twice means the same as once.
+        let o = scan(&["scan", "--gate", "-q", "--gate", "--quiet", "--staged", "--staged"]);
+        assert!(o.gate && o.quiet && o.staged);
     }
 
     /// `--stacks ""` and `--stacks ","` used to select nothing, so a gate passed on nothing.
     #[test]
     fn an_empty_stack_list_is_refused() {
         for list in ["", ",", " , ,"] {
-            let err = parse(&["scan".to_string(), "--stacks".to_string(), list.to_string()]).map(|_| ()).unwrap_err();
-            assert!(err.starts_with("--stacks needs at least one stack (known: csharp,"), "{list:?}: {err}");
+            let (text, _, code) = refused(&["scan", "--stacks", list]);
+            assert!(code == 2 && text.contains("--stacks needs at least one stack (known: csharp,"), "{list:?}: {text}");
         }
         assert_eq!(scan(&["scan", "--stacks", " python ,"]).stacks, Some(vec!["python".into()]));
     }
@@ -262,17 +383,32 @@ mod tests {
     /// `hook` takes no options, and a stray argument is no usage error (exit 2 would block Claude Code).
     #[test]
     fn hook_takes_any_arguments_without_an_error() {
-        let parsed = |a: &[&str]| parse(&a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
         assert_matches!(parsed(&["hook"]), Ok(Command::Hook(extra)) if extra.is_empty());
         assert_matches!(parsed(&["hook", "--gate", "x"]), Ok(Command::Hook(extra)) if extra == ["--gate", "x"]);
-        assert!(USAGE.contains("modern-tara hook") && USAGE.contains("MODERN_TARA_HOOK_TIMEOUT") && USAGE.contains("MODERN_TARA_HOOK_LOG"));
+        assert_matches!(parsed(&["hook", "--help", "-q", "--"]), Ok(Command::Hook(extra)) if extra == ["--help", "-q", "--"]);
+        let (help, to_stdout, code) = refused(&["help", "hook"]);
+        assert!(to_stdout && code == 0 && help.contains("MODERN_TARA_HOOK_TIMEOUT") && help.contains("MODERN_TARA_HOOK_LOG"), "{help}");
+    }
+
+    #[test]
+    fn version_and_help_have_their_aliases() {
+        for alias in ["--version", "-V", "version"] {
+            assert_matches!(parsed(&[alias]), Ok(Command::Version));
+        }
+        for alias in ["--help", "-h", "help", "scan --help", "scan -h", "help scan"] {
+            let args: Vec<&str> = alias.split(' ').collect();
+            let (text, to_stdout, code) = refused(&args);
+            assert!(to_stdout && code == 0 && text.contains("scan"), "{alias}: {text}");
+        }
+        let (help, _, _) = refused(&["--help"]);
+        assert!(help.contains("hook") && help.contains("version") && help.contains("--version"), "{help}");
     }
 
     /// No arguments used to print the usage and exit 0.
     #[test]
     fn no_arguments_is_the_usage_error() {
-        assert!(matches!(parse(&[]), Ok(Command::Usage)));
-        assert!(matches!(parse(&["--help".to_string()]), Ok(Command::Help)));
+        let (text, to_stdout, code) = refused(&[]);
+        assert!(!to_stdout && code == 2 && text.contains("Usage: modern-tara"), "{text}");
     }
 
     #[test]
@@ -280,5 +416,12 @@ mod tests {
         assert_eq!(scan(&["scan", "--timeout", "18446744073709551615"]).timeout, Some(Duration::from_secs(MAX_TIMEOUT_SECS)));
         assert_eq!(scan(&["scan", "--timeout", "0"]).timeout, Some(Duration::from_secs(1)));
         assert_eq!(scan(&["scan", "--timeout", "90"]).timeout, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn the_timeout_help_says_per_child_process() {
+        let (help, _, _) = refused(&["scan", "--help"]);
+        assert!(!help.contains("per-stack timeout") && help.contains("child process"), "{help}");
+        assert!(help.contains("csharp 300") && help.contains("600 for the format"), "{help}");
     }
 }

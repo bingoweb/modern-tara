@@ -64,7 +64,11 @@ modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--fil
                  [--waivers <file> | --no-waivers]
 modern-tara hook          # a Claude Code PostToolUse hook, see below
 modern-tara --version     # this tool, every underlying tool, and tools.toml mismatches
+modern-tara --help        # the options (also `scan --help`; `help [command]` too)
 ```
+
+Short forms: `-q` is `--quiet`, `-V` and the command `version` are
+`--version`, `-h` and the command `help` are `--help`.
 
 | change source | lines | file contents |
 |---|---|---|
@@ -93,6 +97,19 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
 - stdout: JSON (or `--json FILE`); stderr: one line per stack, a total line,
   and with `--gate` a final gate line. `--quiet` drops all of stderr.
 - No arguments at all print the usage on stderr and exit 2.
+- The command line is parsed by clap. `--option=value` works as well as
+  `--option value`. An option that takes one value (`--repo`, `--range`,
+  `--json`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
+  twice is an error (exit 2), never a silent last-one-wins: the action appends
+  the caller's `args` after its own. A switch (`--quiet`, `--gate`, ...)
+  given twice means the same as once. `--files` takes paths up to the next
+  option, so `--files a.py -q` is one path and the flag `-q`; it may be
+  repeated and adds up. A bad command line (an unknown option, a missing or
+  bad value, `--range` with `--staged`, `--waivers` with `--no-waivers`)
+  exits 2 with the message on stderr and nothing on stdout; help and
+  version go to stdout and exit 0. A write to stdout that fails (a full
+  disk, not a closed pipe) exits 2 with a message; a reader that closed the
+  pipe is ignored.
 - `--repo <subdir>` without `--files` limits the change to that subfolder.
 - `--stacks` takes at least one stack name; an empty list (`--stacks ""`,
   `--stacks ","`) is an error (exit 2). Changed files of the stacks it leaves
@@ -107,7 +124,9 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
   `--no-optional-locks` and fsmonitor off.
 - `--timeout` (and each default) applies **per child process**, not per stack,
   except for Go: there it is one budget for all go calls of the stack
-  (default 600 s). A value above 4294967295 (about 136 years) counts as that.
+  (default 600 s). The defaults: rust 900 s; csharp 300 s for the restore, 300 s
+  for the inventory and 600 s for `dotnet format`; js 300 s (ESLint) and 120 s
+  (stylelint); python 120 s; powershell 180 s; ast-grep 60 s. A value above 4294967295 (about 136 years) counts as that.
 - Every tool that takes a file list on its command line (ruff, ast-grep,
   `go list`/`go vet`) runs in chunks that keep each command line under 24000
   UTF-16 units (Windows allows 32767); a `.cmd` or `.bat` program (npm's
@@ -205,9 +224,9 @@ changed file whose copy fails to write is unscanned the same way
 (`not copied: <error>`). Not covered: two names that differ only in Unicode
 normalization (NFC/NFD), which macOS also takes for one.
 
-Changed files no stack takes (`.html`, `.scss`, no extension, ...) are
+Changed files no stack takes (`.html`, `.md`, no extension, ...) are
 counted in `no_stack` and on stderr (`modern-tara: <n> changed file(s) match
-no stack (html 2, scss 1)`); they never fail anything.
+no stack (html 2, md 1)`); they never fail anything.
 
 **Line numbers.** A finding's `line` is git's line (counted at `\n`), which
 is also what the changed lines are. Some tools count more line breaks, so on
@@ -343,6 +362,10 @@ stack. `change.merge_base` is true for `--range a...b` (`from` is then the
 merge base).
 
 `change.unmatched` is there only when a `--files` glob matched nothing.
+Outside a git repository (`--all-lines`, with or without `--files`) the
+`change` object is `{"mode": "files", "git": false, "all_lines": true,
+"files": <n>}` (plus `unmatched`): it has no `from`, `to`, `changed_lines`,
+`git_safe` or `merge_base` key, and `git` is there only in this form.
 `excluded` counts the changed files of the stacks `--stacks` left out, per
 stack (`{"files": 0, "stacks": {}, "left_out": []}` without `--stacks`);
 `left_out` names the stacks among them that `--allow-skipped` does not name,

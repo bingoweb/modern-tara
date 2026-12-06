@@ -506,7 +506,8 @@ pub fn which(name: &str, fallbacks: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// `name` in the absolute folders of `path` (a PATH value), else the first
-/// fallback that exists. On Windows a name without an extension is
+/// absolute fallback that exists (a relative one, from an empty HOME or
+/// `CARGO_HOME`, would be looked up in the scanned folder). On Windows a name without an extension is
 /// `<name>.exe` there; only when no folder and no fallback has one, the
 /// `.bat` and `.cmd` shims npm installs (`ast-grep.cmd`) are looked for on
 /// `path`, in the default PATHEXT order, so a found `.exe` never changes.
@@ -521,7 +522,7 @@ fn which_in(name: &str, path: Option<&OsStr>, fallbacks: &[PathBuf]) -> Option<P
     };
     let program = if windows_name { format!("{name}.exe") } else { name.to_string() };
     let shims = || windows_name.then(|| on_path(&[format!("{name}.bat"), format!("{name}.cmd")])).flatten();
-    on_path(&[program]).or_else(|| fallbacks.iter().find(|p| p.is_file()).cloned()).or_else(shims)
+    on_path(&[program]).or_else(|| fallbacks.iter().find(|p| p.is_absolute() && p.is_file()).cloned()).or_else(shims)
 }
 
 #[cfg(test)]
@@ -625,6 +626,18 @@ mod tests {
         }
         assert_eq!(which_in("none-such", None, std::slice::from_ref(&exe)).is_some(), exe.is_file(), "no PATH: the fallbacks");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty HOME or `CARGO_HOME` makes a fallback like `.cargo/bin/cargo`:
+    /// relative, so it would be found in (and run from) the scanned folder.
+    #[test]
+    fn which_never_takes_a_relative_fallback() {
+        // `Cargo.toml` is a file in the test's working folder, the crate root.
+        let relative = PathBuf::from("Cargo.toml");
+        assert!(relative.is_file() && !relative.is_absolute());
+        assert_eq!(which_in("whatever", None, std::slice::from_ref(&relative)), None);
+        let absolute = std::env::current_dir().unwrap().join(&relative);
+        assert_eq!(which_in("whatever", None, &[relative, absolute.clone()]), Some(absolute));
     }
 
     /// A shim runs through cmd.exe with its arguments intact, and chunked calls

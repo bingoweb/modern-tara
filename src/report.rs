@@ -117,6 +117,17 @@ pub enum Status {
     Error,
 }
 
+impl Status {
+    /// The name in the JSON report (`ok`, `skipped`, `error`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Skipped => "skipped",
+            Status::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StackReport {
     pub stack: &'static str,
@@ -214,7 +225,7 @@ impl StackReport {
             "pins": self.pins,
             "newest": self.newest,
             "tool": self.tool,
-            "status": match self.status { Status::Ok => "ok", Status::Skipped => "skipped", Status::Error => "error" },
+            "status": self.status.as_str(),
             "message": self.messages.join(" "),
             "duration_ms": self.duration_ms,
             "unscanned": self.unscanned.iter().map(|(file, reason)| json!({"file": file, "reason": reason})).collect::<Vec<_>>(),
@@ -292,11 +303,8 @@ pub fn summary(stacks: &[StackReport], findings: &[Finding], extras: &Extras, to
         if !s.unscanned.is_empty() {
             let _ = write!(counts, ", {} unscanned", s.unscanned.len());
         }
-        let status = match s.status {
-            Status::Ok => "ok",
-            Status::Skipped => "skipped",
-            Status::Error => "ERROR",
-        };
+        // An error stands out in capitals.
+        let status = if s.status == Status::Error { s.status.as_str().to_ascii_uppercase() } else { s.status.as_str().to_string() };
         let mut line = format!("{:<10} {:<7} {:>3} files  {:<44} {:>6.1}s", s.stack, status, s.files.len(), counts, ms_to_s(s.duration_ms));
         if s.status != Status::Ok && !s.messages.is_empty() {
             let msg: String = s.messages.join(" ").chars().take(160).collect();
@@ -362,6 +370,18 @@ fn ms_to_s(ms: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_names_are_the_reports_and_the_summarys() {
+        assert_eq!([Status::Ok, Status::Skipped, Status::Error].map(Status::as_str), ["ok", "skipped", "error"]);
+        let mut r = StackReport::new("python", vec!["a.py".into()]);
+        r.fail("boom");
+        assert_eq!(r.to_json()["status"], "error");
+        let (none, empty) = (NoStack::new(), json!({}));
+        let extras = Extras { waived: &[], waivers: &empty, warnings: &[], no_stack: &none, excluded: &none, left_out: &none };
+        let text = summary(&[r], &[], &extras, 0, None);
+        assert!(text.starts_with("python     ERROR "), "{text}");
+    }
 
     fn finding(file: &str, line: u32, kind: Kind) -> Finding {
         Finding {

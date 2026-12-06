@@ -1108,7 +1108,7 @@ fn no_waivers_ignores_the_file_and_waivers_reads_another() {
     assert!(stderr.contains("--waivers") && stdout.is_empty(), "{stderr}");
     let (code, _, stderr) = scan_raw(&bare.0, &["--all-lines", "--waivers", &missing, "--no-waivers"]);
     assert_eq!(code, 2);
-    assert!(stderr.contains("exclude each other"), "{stderr}");
+    assert!(stderr.contains("'--waivers <FILE>' cannot be used with '--no-waivers'"), "{stderr}");
 }
 
 #[test]
@@ -2327,7 +2327,7 @@ fn git_safe_from_a_subfolder_trusts_the_top_level() {
 fn no_arguments_is_a_usage_error() {
     let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("usage: modern-tara scan"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: modern-tara"));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
@@ -2354,4 +2354,163 @@ fn pyw_files_are_python() {
         assert_eq!(findings_in(&v, "gui.pyw"), vec![(JOIN_RULE.to_string(), 3)], "{v}");
         assert_eq!(code, 1);
     }
+}
+
+/// `modern-tara <args>` with no repository: exit code, stdout, stderr.
+fn run_cli(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(args).env("MODERN_TARA_HOME", own_home()).output().expect("modern-tara");
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// A clean repository: one text file no stack takes, so nothing is scanned.
+fn notes_repo(name: &str) -> TempRepo {
+    files_repo(name, &[("notes.txt", "a\n")], &[])
+}
+
+#[test]
+fn help_goes_to_stdout_with_exit_0() {
+    for args in [&["--help"][..], &["-h"], &["help"], &["scan", "--help"], &["scan", "-h"], &["help", "scan"]] {
+        let (code, stdout, stderr) = run_cli(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert!(stdout.contains("scan") && stderr.is_empty(), "{args:?}: {stdout}{stderr}");
+    }
+    let (_, stdout, _) = run_cli(&["scan", "--help"]);
+    assert!(stdout.contains("--repo") && stdout.contains("--gate") && stdout.contains("--allow-skipped"), "{stdout}");
+}
+
+#[test]
+fn a_bad_option_is_exit_2_with_the_message_on_stderr_alone() {
+    let (code, stdout, stderr) = run_cli(&["scan", "--bogus"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with("error:") && stderr.contains("--bogus"), "{stderr}");
+    let (code, stdout, _) = run_cli(&["lint"]);
+    assert_eq!((code, stdout.as_str()), (2, ""));
+}
+
+#[test]
+fn a_repeated_single_value_option_is_exit_2() {
+    let r = notes_repo("cli-repeat");
+    let dir = r.0.to_string_lossy().into_owned();
+    let first = r.0.join("first.json");
+    let (first_text, second) = (first.to_string_lossy().into_owned(), r.0.join("second.json").to_string_lossy().into_owned());
+    let (code, stdout, stderr) = run_cli(&["scan", "--repo", &dir, "--all-lines", "--json", &first_text, "--json", &second]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty() && stderr.contains("--json") && !first.exists(), "{stderr}");
+    let (code, _, stderr) = run_cli(&["scan", "--repo", &dir, "--repo", &dir]);
+    assert_eq!(code, 2, "{stderr}");
+    let (code, _, stderr) = run_cli(&["scan", "--timeout", "5", "--timeout=6"]);
+    assert_eq!(code, 2, "{stderr}");
+}
+
+#[test]
+fn option_values_may_follow_an_equals_sign_and_a_flag_ends_the_files() {
+    let r = notes_repo("cli-equals");
+    let dir = r.0.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = run_cli(&["scan", &format!("--repo={dir}"), "--all-lines", "--stacks=python", "--timeout=30"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["tool"], "modern-tara");
+    // `-q` after `--files a` is the flag, not another path.
+    let (code, stdout, stderr) = run_cli(&["scan", "--repo", &dir, "--all-lines", "--files", "notes.txt", "-q"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(stderr.is_empty() && v["change"]["files"] == 1, "{stdout}{stderr}");
+}
+
+#[test]
+fn quiet_leaves_stderr_empty_on_a_clean_scan() {
+    let r = notes_repo("cli-quiet");
+    for flag in ["--quiet", "-q"] {
+        let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", flag]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.is_empty() && stdout.contains("\"tool\""), "{flag}: {stdout}{stderr}");
+    }
+    let (_, _, stderr) = scan_raw(&r.0, &["--all-lines"]);
+    assert!(!stderr.is_empty(), "without --quiet the summary is there");
+}
+
+#[test]
+fn json_goes_to_the_file_and_stdout_stays_empty() {
+    let r = notes_repo("cli-json");
+    let report = r.0.with_extension("report.json");
+    let _cleanup = TempRepo(report.clone());
+    let path = report.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", "--quiet", "--json", &path]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "");
+    let v: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(v["tool"], "modern-tara");
+}
+
+#[test]
+fn an_unwritable_json_path_is_exit_2() {
+    let r = notes_repo("cli-json-bad");
+    let path = r.0.join("no-such-folder").join("r.json").to_string_lossy().into_owned();
+    let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", "--quiet", "--json", &path]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty() && stderr.contains("modern-tara:") && stderr.contains("r.json"), "{stdout}{stderr}");
+}
+
+/// A reader that went away (`modern-tara --version | head -0`) is no panic (exit 101).
+#[test]
+fn a_closed_stdout_or_stderr_is_no_panic() {
+    use std::process::Stdio;
+    for args in [&["--help"][..], &["--version"], &["help", "scan"]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(args).env("MODERN_TARA_HOME", own_home()).stdout(Stdio::piped()).spawn().unwrap();
+        drop(child.stdout.take());
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{args:?}: stdout closed");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(["scan", "--bogus"]).stderr(Stdio::piped()).spawn().unwrap();
+    drop(child.stderr.take());
+    assert_eq!(child.wait().unwrap().code(), Some(2), "stderr closed");
+}
+
+/// `--version` warns about a tool that differs from the pin, and still exits 0.
+#[test]
+fn version_warns_when_a_tool_differs_from_tools_toml() {
+    let home = bare_home("pin", None);
+    fs::write(home.0.join("tools.toml"), "[tools]\nruff = \"0.0.1\"\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).arg("--version").env("MODERN_TARA_HOME", &home.0).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.starts_with("modern-tara ") && text.lines().any(|l| l.starts_with("warning: ruff:")), "{text}");
+    for alias in ["-V", "version"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).arg(alias).env("MODERN_TARA_HOME", &home.0).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{alias}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("modern-tara "), "{alias}");
+    }
+}
+
+/// An empty `CARGO_HOME` made `bin/cargo` in the current folder a candidate:
+/// a planted file there must never be found, let alone run.
+#[test]
+fn an_empty_cargo_home_does_not_pick_up_tools_from_the_current_folder() {
+    let dir = std::env::temp_dir().join(format!("mt-test-relative-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let _ = fs::remove_dir_all(&dir);
+    let guard = TempRepo(dir.clone());
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["cargo", "rustc", "ast-grep"] {
+        fs::write(bin.join(exe(name)), "not a program").unwrap();
+    }
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .arg("--version")
+        .current_dir(&dir)
+        .env("CARGO_HOME", "")
+        .env("PATH", &empty)
+        .env("HOME", &empty)
+        .env("USERPROFILE", &empty)
+        .env("MODERN_TARA_HOME", own_home())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for name in ["rustc", "clippy", "ast-grep"] {
+        let line = text.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_default();
+        assert!(line.ends_with("not found"), "{name}: {text}");
+    }
+    drop(guard);
 }

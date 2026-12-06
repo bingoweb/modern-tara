@@ -38,34 +38,56 @@ fn main() {
     proc::contain_children();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let code = match cli::parse(&args) {
-        Ok(cli::Command::Help) => {
-            println!("{}", cli::USAGE);
-            0
-        }
-        Ok(cli::Command::Usage) => {
-            eprintln!("{}", cli::USAGE);
-            2
-        }
-        Ok(cli::Command::Version) => {
-            print!("{}", versions());
-            0
-        }
+        Ok(cli::Command::Version) => stdout_code(&versions()),
         // Always 0: a hook that exits 2 blocks Claude Code. `hook::run` also catches its own panics.
         Ok(cli::Command::Hook(extra)) => hook::run(&extra),
         Ok(cli::Command::Scan(opts)) => match scan(&opts) {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("modern-tara: {e}");
+                note(&format!("modern-tara: {e}\n"));
                 2
             }
         },
-        Err(e) => {
-            eprintln!("modern-tara: {e}\n{}", cli::USAGE);
-            2
+        // Help and version requests (exit 0) go to stdout, usage errors (exit 2) to stderr.
+        Err(e) if e.use_stderr() => {
+            note(&e.render().to_string());
+            e.exit_code()
         }
+        Err(e) => match stdout_code(&e.render().to_string()) {
+            0 => e.exit_code(),
+            failed => failed,
+        },
     };
     // Every guard (temp folders) has dropped by now.
     std::process::exit(code);
+}
+
+/// Writes `text` to stdout. A reader that closed the pipe is no error (there
+/// is nobody to tell); any other failed write is.
+fn write_stdout(text: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// [`write_stdout`] as an exit code: 0, or 2 with the failure on stderr.
+fn stdout_code(text: &str) -> i32 {
+    write_stdout(text).map_or_else(
+        |e| {
+            note(&format!("modern-tara: {e}\n"));
+            2
+        },
+        |()| 0,
+    )
+}
+
+/// `text` on stderr, best effort: a closed stderr must not panic the run, and
+/// there is no other place to report it.
+fn note(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes()).and_then(|()| err.flush());
 }
 
 /// The modern-tara folder holding `js/`, `rules/`, `ps/`, `sgconfig.yml` and
@@ -100,14 +122,12 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     if let Some(path) = &o.json_out {
         std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
     } else {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{text}");
-        let _ = out.flush();
+        write_stdout(&format!("{text}\n"))?;
     }
     let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let code = report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate);
     if !o.quiet {
-        eprint!("{}", report::summary(&scanned.reports, &scanned.findings, &extras, total_ms, o.gate.then_some(code)));
+        note(&report::summary(&scanned.reports, &scanned.findings, &extras, total_ms, o.gate.then_some(code)));
     }
     Ok(code)
 }

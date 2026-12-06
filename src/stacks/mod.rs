@@ -12,6 +12,7 @@ pub mod rust;
 use crate::change::{Change, LineBreaks};
 use crate::copy::TempRoot;
 use crate::proc::{self, Cmd};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -81,21 +82,34 @@ pub struct Tools {
 
 impl Tools {
     pub fn find() -> Tools {
-        let home = std::env::home_dir().unwrap_or_default();
-        let cargo_bin = std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from).join("bin");
-        // Where scripts/install-tools.ps1 and scripts/install-tools.sh put ruff and ast-grep.
-        let local_bin = home.join(".local").join("bin");
+        let (cargo_bin, local_bin) = user_bins(std::env::home_dir().as_deref(), std::env::var_os("CARGO_HOME"));
+        // Where the install scripts and cargo put a tool: only the absolute folders of the two.
+        let installed = |name: &str, dirs: &[Option<&Path>]| -> Vec<PathBuf> { dirs.iter().flatten().map(|d| exe_in(d, name)).collect() };
+        let (cargo_bin, local_bin) = (cargo_bin.as_deref(), local_bin.as_deref());
         Tools {
-            cargo: proc::which("cargo", &[exe_in(&cargo_bin, "cargo")]),
-            rustc: proc::which("rustc", &[exe_in(&cargo_bin, "rustc")]),
+            cargo: proc::which("cargo", &installed("cargo", &[cargo_bin])),
+            rustc: proc::which("rustc", &installed("rustc", &[cargo_bin])),
             dotnet: proc::which("dotnet", &fallbacks("dotnet")),
-            ruff: proc::which("ruff", &[exe_in(&local_bin, "ruff")]),
+            ruff: proc::which("ruff", &installed("ruff", &[local_bin])),
             node: proc::which("node", &fallbacks("node")),
             pwsh: proc::which("pwsh", &fallbacks("pwsh")),
-            ast_grep: proc::which("ast-grep", &[exe_in(&local_bin, "ast-grep"), exe_in(&cargo_bin, "ast-grep")]),
+            ast_grep: proc::which("ast-grep", &installed("ast-grep", &[local_bin, cargo_bin])),
             go: proc::which("go", &fallbacks("go")),
         }
     }
+}
+
+/// `(cargo's bin folder, ~/.local/bin)` for this user's home and `CARGO_HOME`
+/// (set, even empty, it replaces `~/.cargo`). A folder that is not absolute,
+/// from an empty or relative HOME or `CARGO_HOME`, is `None`: a tool must
+/// never be looked up, let alone run, from the scanned folder.
+fn user_bins(home: Option<&Path>, cargo_home: Option<OsString>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let absolute = |p: PathBuf| p.is_absolute().then_some(p);
+    let cargo_home = match cargo_home {
+        Some(dir) => absolute(PathBuf::from(dir)),
+        None => home.and_then(|h| absolute(h.join(".cargo"))),
+    };
+    (cargo_home.map(|c| c.join("bin")), home.and_then(|h| absolute(h.join(".local").join("bin"))))
 }
 
 /// `dir/name` with the platform's executable suffix.
@@ -105,8 +119,14 @@ pub fn exe_in(dir: &Path, name: &str) -> PathBuf {
 
 /// Usual install locations of `name`, tried when it is not on PATH.
 pub fn fallbacks(name: &str) -> Vec<PathBuf> {
+    fallbacks_in(name, std::env::home_dir().as_deref(), std::env::var_os("ProgramFiles"))
+}
+
+/// [`fallbacks`] for a given home and `ProgramFiles`; every path is absolute
+/// (an empty or relative HOME leaves out the paths under it).
+fn fallbacks_in(name: &str, home: Option<&Path>, program_files: Option<OsString>) -> Vec<PathBuf> {
     if cfg!(windows) {
-        let pf = std::env::var_os("ProgramFiles").map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
+        let pf = program_files.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
         match name {
             "git" => vec![pf.join("Git").join("cmd").join("git.exe")],
             "dotnet" => vec![pf.join("dotnet").join("dotnet.exe")],
@@ -116,9 +136,9 @@ pub fn fallbacks(name: &str) -> Vec<PathBuf> {
             _ => Vec::new(),
         }
     } else {
-        let home = std::env::home_dir().unwrap_or_default();
+        let own_dotnet = home.map(|h| h.join(".dotnet").join("dotnet")).filter(|p| p.is_absolute());
         match name {
-            "dotnet" => vec![home.join(".dotnet").join("dotnet"), PathBuf::from("/usr/share/dotnet/dotnet"), PathBuf::from("/usr/lib/dotnet/dotnet")],
+            "dotnet" => own_dotnet.into_iter().chain([PathBuf::from("/usr/share/dotnet/dotnet"), PathBuf::from("/usr/lib/dotnet/dotnet")]).collect(),
             "pwsh" => vec![PathBuf::from("/opt/microsoft/powershell/7/pwsh"), PathBuf::from("/usr/bin/pwsh")],
             "go" => vec![PathBuf::from("/usr/local/go/bin/go"), PathBuf::from("/usr/lib/go/bin/go")],
             "git" | "node" => vec![PathBuf::from("/usr/bin").join(name)],
@@ -261,6 +281,27 @@ mod tests {
         assert_eq!((line_breaks("python", "tool", "PTH118"), line_breaks("powershell", "tool", "PSAvoidUsingWMICmdlet")), (LineBreaks::Cr, LineBreaks::Cr));
         assert_eq!(line_breaks("csharp", "tool", "IDE0090"), LineBreaks::CrNelLsPs);
         assert_eq!((line_breaks("rust", "tool", "clippy::x"), line_breaks("go", "tool", "go/any")), (LineBreaks::Lf, LineBreaks::Lf));
+    }
+
+    /// An empty HOME or `CARGO_HOME` must not give `.cargo/bin/cargo` or `.local/bin/ruff`
+    /// (relative paths, found in the scanned folder).
+    #[test]
+    fn an_empty_home_or_cargo_home_gives_no_relative_candidate() {
+        let empty = Path::new("");
+        assert_eq!(user_bins(Some(empty), None), (None, None));
+        assert_eq!(user_bins(None, None), (None, None));
+        assert_eq!(user_bins(Some(empty), Some(OsString::new())), (None, None));
+        assert_eq!(user_bins(Some(Path::new("rel")), Some("rel-cargo".into())), (None, None));
+        let home = std::env::temp_dir();
+        assert_eq!(user_bins(Some(&home), Some(OsString::new())).0, None, "an empty CARGO_HOME is no reason to look elsewhere");
+        let (cargo, local) = user_bins(Some(&home), None);
+        assert_eq!((cargo, local), (Some(home.join(".cargo").join("bin")), Some(home.join(".local").join("bin"))));
+        assert_eq!(user_bins(Some(empty), Some(home.clone().into_os_string())).0, Some(home.join("bin")), "an absolute CARGO_HOME alone is enough");
+        for name in ["git", "dotnet", "node", "pwsh", "go", "ruff"] {
+            for found in [fallbacks_in(name, Some(empty), Some(OsString::new())), fallbacks_in(name, None, None)] {
+                assert!(found.iter().all(|p| p.is_absolute()), "{name}: {found:?}");
+            }
+        }
     }
 
     #[test]
