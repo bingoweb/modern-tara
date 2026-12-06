@@ -3,7 +3,7 @@ description: Runs modern-tara on the changed lines and stops only on high-confid
 
 inputs:
   version:
-    description: Release tag of modern-tara to run, such as v0.8.0 (0.7.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
+    description: Release tag of modern-tara to run, such as v0.9.0 (0.7.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
     required: false
     default: ""
   range:
@@ -151,6 +151,10 @@ runs:
         # The scan step passes these itself; repeated in args, scan would stop with exit 2 (repeated option).
         if ($env:MT_ARGS -match '(^|\s)--(range|json)(\s|=|$)') {
           throw 'modern-tara: the action passes --range, --json, --gate, --waivers and --allow-skipped to scan itself; use the inputs (range, waivers, allow-skipped) instead of putting them in args'
+        }
+        # Scan would print its usage and exit 0 (-h, --help) or stop on an unknown option (-V, --version): no scan, or a red one for the wrong reason.
+        if ($env:MT_ARGS -match '(^|\s)(-h|-V|--help|--version)(\s|=|$)') {
+          throw 'modern-tara: -h, --help, -V and --version in args would scan nothing; remove them from args'
         }
         $hint = 'use actions/checkout with fetch-depth: 0 (and, for a private repository, a token that can read it)'
         if ($env:MT_TEST_EVENT) {
@@ -435,6 +439,10 @@ runs:
         $longest = (@([regex]::Matches($text, '`+')) | ForEach-Object Length | Measure-Object -Maximum).Maximum
         $fence = '`' * [Math]::Max(3, 1 + [int]$longest)
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ("${fence}text`n" + $text.TrimEnd() + "`n$fence")
+        # A scan that ended with 0 or 1 always wrote its report; none means it printed something else (a usage) and scanned nothing.
+        if ($code -le 1 -and -not (Test-Path -LiteralPath $report -PathType Leaf)) {
+          throw "modern-tara: scan exited $code but wrote no report, so nothing was scanned (is -h or --help in args?)"
+        }
         "report=$report" >> $env:GITHUB_OUTPUT
         $host.SetShouldExit($code)
         exit $code

@@ -20,7 +20,11 @@ High-confidence `modern` findings come out as one JSON object on stdout
 Always exits 0 and writes nothing to stderr: errors, a stack that fails and the time
 budget running out go to the log instead. It takes no options: any argument is ignored.
 
-  MODERN_TARA_HOOK_TIMEOUT  the whole run's budget in seconds (default 45)
+  MODERN_TARA_HOOK_TIMEOUT  the whole run's budget in seconds (default 15); the stacks it stops are
+                            left out in that repository for 10 minutes (the first edit that
+                            leaves one out logs it)
+  MODERN_TARA_HOOK_SLOW     seconds after which a run is logged with its phases' times (default 5;
+                            0 logs every run)
   MODERN_TARA_HOOK_LOG      the log file (default modern-tara/hook.log in the OS cache folder:
                             %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache on Linux);
                             moved to <log>.1 when it grows past 1 MiB";
@@ -390,6 +394,24 @@ mod tests {
         assert_matches!(parsed(&["hook", "--help", "-q", "--"]), Ok(Command::Hook(extra)) if extra == ["--help", "-q", "--"]);
         let (help, to_stdout, code) = refused(&["help", "hook"]);
         assert!(to_stdout && code == 0 && help.contains("MODERN_TARA_HOOK_TIMEOUT") && help.contains("MODERN_TARA_HOOK_LOG"), "{help}");
+    }
+
+    /// The numbers the hook's help prints are the ones `src/hook.rs` uses: they are read
+    /// from its constants (private to that module), so a change there fails this test.
+    #[test]
+    fn hook_help_states_the_hooks_real_defaults() {
+        let source = include_str!("hook.rs");
+        let number = |name: &str| -> u64 {
+            let tail = source.split_once(&format!("const {name}: ")).unwrap_or_else(|| panic!("no const {name} in hook.rs")).1;
+            let value = tail.split_once('=').and_then(|(_, rest)| rest.split_once(';')).unwrap().0;
+            value.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or_else(|_| panic!("no number in {name}"))
+        };
+        let (budget, slow, cooldown) = (number("DEFAULT_BUDGET_SECS"), number("DEFAULT_SLOW_SECS"), number("COOLDOWN"));
+        let (help, _, _) = refused(&["help", "hook"]);
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(&format!("MODERN_TARA_HOOK_TIMEOUT the whole run's budget in seconds (default {budget});")), "{help}");
+        assert!(flat.contains(&format!("MODERN_TARA_HOOK_SLOW seconds after which a run is logged with its phases' times (default {slow};")), "{help}");
+        assert!(flat.contains(&format!("left out in that repository for {} minutes", cooldown / 60)), "{help}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # Installs the external tools modern-tara runs, at the exact versions in
 # tools.toml, for the current user only. Every download is checked against
 # its SHA-256 in tools.toml. Safe to run again: a tool that is already at its

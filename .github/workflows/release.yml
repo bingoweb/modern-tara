@@ -141,7 +141,24 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    env:
+      # Every file a release has: the two zips and the SHA256SUMS that lists them.
+      EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
     steps:
+      # The one place that compares a release's assets with EXPECTED_ASSETS: the two checks
+      # below call this script with the name they give the release in their message.
+      - name: Asset check script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/check-assets.sh" <<'SCRIPT'
+          set -euo pipefail
+          have="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '[.assets[].name] | sort | join(" ")')"
+          want="$(printf '%s\n' $EXPECTED_ASSETS | sort | paste -sd ' ')"
+          if [ "$have" != "$want" ]; then
+            echo "$1 has assets '$have', expected '$want'" >&2
+            exit 1
+          fi
+          SCRIPT
       # A re-run of this workflow (a failed retain, a flaky step) meets what the first
       # run left. With immutable releases, a published release's assets and tag cannot
       # change and the tag name cannot be used again, and a rebuild would not give the
@@ -153,7 +170,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
         run: |
           set -euo pipefail
           count="$(gh api "repos/$GH_REPO/releases" --paginate | jq -s --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag and (.draft | not))] | length')"
@@ -161,10 +177,8 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          have="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '[.assets[].name] | sort | join(" ")')"
-          want="$(printf '%s\n' $EXPECTED_ASSETS | sort | paste -sd ' ')"
-          if [ "$have" != "$want" ]; then
-            echo "release $GITHUB_REF_NAME is already published with assets '$have', expected '$want'; a published release cannot be changed" >&2
+          if ! bash "$RUNNER_TEMP/check-assets.sh" "release $GITHUB_REF_NAME, which is already published,"; then
+            echo "a published release cannot be changed" >&2
             exit 1
           fi
           echo "release $GITHUB_REF_NAME is already published with every asset; nothing to do"
@@ -225,14 +239,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
-        run: |
-          have="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '[.assets[].name] | sort | join(" ")')"
-          want="$(printf '%s\n' $EXPECTED_ASSETS | sort | paste -sd ' ')"
-          if [ "$have" != "$want" ]; then
-            echo "draft release $GITHUB_REF_NAME has assets '$have', expected '$want'" >&2
-            exit 1
-          fi
+        run: bash "$RUNNER_TEMP/check-assets.sh" "draft release $GITHUB_REF_NAME"
       - name: Publish
         if: steps.existing.outputs.published != 'true'
         env:

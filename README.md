@@ -94,10 +94,10 @@ steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.8.0
+  - uses: bingoweb/modern-tara@v0.9.0
 ```
 
-Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.8.0` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
+Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.9.0` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
 
 Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket için ve GitHub'ın kendi çalıştırıcısında üretildiğini (attestation) ve SHA256'sını doğrular. Yalnız değişikliğin dokunduğu dillerin araçlarını kurar, olaya göre seçtiği aralığı `--gate` ile tarar ve özeti iş akışı sayfasına yazar. Varsayılan dala yapılan push `before..sha` ile, zorla yapılan (force) push ortak atadan bu yana taranır; başka bir dala ya da etikete yapılan push, o dalın varsayılan dala eklediği her şeyle taranır. Eylem bir sürüm etiketinin commit'ine de sabitlenebilir (`@<commit>`): sürüm o commit'in `Cargo.toml`'undan okunur ve zip'in tam o commit'ten üretildiği de denetlenir. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#github-action).
 

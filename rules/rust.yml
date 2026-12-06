@@ -43,7 +43,10 @@ metadata:
 # anywhere in the function (a name bound inside the closure itself counts too,
 # which only errs towards low); or when its argument holds a macro or a string
 # with `{name` (an inline format argument, `format!("v{version}")`, captures a
-# name no identifier shows).
+# name no identifier shows). It also takes a get_or_init to need a human when
+# its argument can panic (`.unwrap()`, `.expect(`, and any macro, which covers
+# `panic!`, `unreachable!` and `todo!`): a panic in OnceLock::get_or_init leaves
+# it empty for the next call to retry, a LazyLock stays poisoned.
 #
 # code-elsewhere: a private static is visible to the file's child modules, and
 # a body-less `mod x;` (a `#[path]` one too) loads one from another file,
@@ -117,6 +120,12 @@ utils:
                 any:
                   - kind: macro_invocation
                   - { kind: string_literal, regex: "\\{[a-z_]" }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                kind: field_identifier
+                regex: "^(unwrap|expect|unwrap_err|expect_err)$"
   code-elsewhere:
     any:
       - all:
@@ -193,7 +202,7 @@ rule:
 id: rust-oncelock-static-lazylock-captures
 language: rust
 severity: info
-message: "`static X: OnceLock<T>` filled by a `get_or_init` whose closure may capture a parameter or a local of its function: `std::sync::LazyLock` (Rust 1.80) fits only if it captures neither."
+message: "`static X: OnceLock<T>` filled by a `get_or_init` whose closure may capture a parameter or a local of its function: `std::sync::LazyLock` (Rust 1.80) fits only if it captures neither and cannot panic (a panic poisons a LazyLock for good, where OnceLock retries)."
 metadata:
   gate: rust-version
   min: "1.80"
@@ -258,6 +267,12 @@ utils:
                 any:
                   - kind: macro_invocation
                   - { kind: string_literal, regex: "\\{[a-z_]" }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                kind: field_identifier
+                regex: "^(unwrap|expect|unwrap_err|expect_err)$"
 rule:
   kind: static_item
   all:
@@ -346,6 +361,12 @@ utils:
                 any:
                   - kind: macro_invocation
                   - { kind: string_literal, regex: "\\{[a-z_]" }
+          - has:
+              field: arguments
+              has:
+                stopBy: end
+                kind: field_identifier
+                regex: "^(unwrap|expect|unwrap_err|expect_err)$"
   code-elsewhere:
     any:
       - all:

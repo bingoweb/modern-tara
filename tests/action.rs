@@ -1263,15 +1263,25 @@ fn archive_input_runs_a_local_zip_checked_against_its_sha256sums() {
     assert!(run.out.contains("SHA256SUMS says"), "{}", run.out);
 }
 
-/// A stand-in for `modern-tara` that prints `text` to stderr and ends with `code`.
+/// What a stand-in `modern-tara` runs last: writes `{}` to the file named after
+/// `--json` (the report the action waits for), then ends with `code`.
+fn stub_tail(code: i32) -> String {
+    if cfg!(windows) {
+        format!(":next\r\n@if \"%~1\"==\"\" exit /b {code}\r\n@if \"%~1\"==\"--json\" echo {{}}> \"%~2\"\r\n@shift\r\n@goto next\r\n")
+    } else {
+        format!("while [ $# -gt 0 ]; do if [ \"$1\" = --json ]; then echo '{{}}' > \"$2\"; fi; shift; done\nexit {code}\n")
+    }
+}
+
+/// A stand-in for `modern-tara` that prints `text` to stderr, writes its report and ends with `code`.
 fn stub_saying(work: &Work, code: i32, text: &str) -> PathBuf {
     if cfg!(windows) {
         let path = work.path(format!("stub{code}.cmd").as_str());
-        fs::write(&path, format!("@echo {text} 1>&2\r\n@exit /b {code}\r\n")).unwrap();
+        fs::write(&path, format!("@echo {text} 1>&2\r\n{}", stub_tail(code))).unwrap();
         path
     } else {
         let path = work.path(format!("stub{code}.sh").as_str());
-        fs::write(&path, format!("#!/bin/sh\necho '{text}' >&2\nexit {code}\n")).unwrap();
+        fs::write(&path, format!("#!/bin/sh\necho '{text}' >&2\n{}", stub_tail(code))).unwrap();
         let chmod = Command::new("chmod").arg("0755").arg(&path).status().expect("chmod");
         assert!(chmod.success());
         path
@@ -1511,11 +1521,11 @@ fn install_tools_sh_runs_only_the_parts_asked_for() {
 fn echo_stub(work: &Work) -> PathBuf {
     if cfg!(windows) {
         let path = work.path("echo.cmd");
-        fs::write(&path, "@echo %* > \"%~dp0args.txt\"\r\n@exit /b 0\r\n").unwrap();
+        fs::write(&path, format!("@echo %* > \"%~dp0args.txt\"\r\n{}", stub_tail(0))).unwrap();
         path
     } else {
         let path = work.path("echo.sh");
-        fs::write(&path, "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\nexit 0\n").unwrap();
+        fs::write(&path, format!("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\n{}", stub_tail(0))).unwrap();
         assert!(Command::new("chmod").arg("0755").arg(&path).status().expect("chmod").success());
         path
     }
@@ -1614,6 +1624,65 @@ fn range_and_json_in_args_are_refused_before_anything_runs() {
     assert_eq!(run.code, 0, "{}", run.out);
 }
 
+/// `-h` and `--help` make scan print its usage and exit 0, `-V` and `--version`
+/// are no scan option: none of them may pass for a scan, so the range step refuses them.
+#[test]
+fn help_and_version_in_args_are_refused_before_anything_runs() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    for args in ["-h", "--help", "--stacks python --help", "-V", "--version", "--quiet -h"] {
+        let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", args)]);
+        assert_eq!(run.code, 2, "{args}: {}", run.out);
+        assert!(run.out.contains("-h, --help, -V and --version"), "{args}: {}", run.out);
+    }
+    // Similar names are other options.
+    let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", "--helpx --version-x")]);
+    assert_eq!(run.code, 0, "{}", run.out);
+}
+
+/// A scan that exits 0 or 1 without writing its report did not scan (a `-qh`
+/// the range step does not see prints the usage and exits 0): the job must not go green.
+#[test]
+fn a_scan_that_wrote_no_report_is_exit_2() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    let b = commit(&origin, "b");
+    let range = format!("{a}..{b}");
+    let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", &range), ("MT_ARGS", "--help")]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("wrote no report"), "{}", run.out);
+    // The same scan without the usage request writes it.
+    let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", &range)]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    assert!(run.report.is_some(), "{}", run.out);
+    // A stand-in that exits 0 or 1 and writes nothing.
+    for code in [0, 1] {
+        let exe = if cfg!(windows) {
+            let p = work.path(format!("silent{code}.cmd").as_str());
+            fs::write(&p, format!("@exit /b {code}\r\n")).unwrap();
+            p
+        } else {
+            let p = work.path(format!("silent{code}.sh").as_str());
+            fs::write(&p, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            assert!(Command::new("chmod").arg("0755").arg(&p).status().expect("chmod").success());
+            p
+        };
+        let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", &range), ("MT_EXE", &exe.display().to_string())]);
+        assert_eq!(run.code, 2, "{code}: {}", run.out);
+        assert!(run.out.contains("wrote no report"), "{code}: {}", run.out);
+    }
+}
+
 const INSTALL: &str = "Install the pinned tools";
 
 /// Each stack's extensions, read from the source of `stacks::extensions`
@@ -1708,11 +1777,11 @@ fn the_scan_runs_the_pinned_tools_before_any_other_on_path() {
     // The PATH the scan gets, as a stand-in modern-tara writes it.
     let stub = if cfg!(windows) {
         let p = work.path("path-stub.cmd");
-        fs::write(&p, "@echo %PATH%> \"%~dp0path.txt\"\r\n@exit /b 0\r\n").unwrap();
+        fs::write(&p, format!("@echo %PATH%> \"%~dp0path.txt\"\r\n{}", stub_tail(0))).unwrap();
         p
     } else {
         let p = work.path("path-stub.sh");
-        fs::write(&p, "#!/bin/sh\nprintf '%s' \"$PATH\" > \"$(dirname \"$0\")/path.txt\"\n").unwrap();
+        fs::write(&p, format!("#!/bin/sh\nprintf '%s' \"$PATH\" > \"$(dirname \"$0\")/path.txt\"\n{}", stub_tail(0))).unwrap();
         assert!(Command::new("chmod").arg("0755").arg(&p).status().expect("chmod").success());
         p
     };

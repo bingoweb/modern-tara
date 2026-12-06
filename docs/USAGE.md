@@ -367,7 +367,7 @@ cooldown at once.
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.8.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.9.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -438,7 +438,7 @@ Confidence:
   `prefer-module`, `prefer-for-of`, `no-var` on a global `var` in a classic
   or Svelte script, where `let` would not create the global), one whose
   autofix is known to change behaviour (`prefer-includes`,
-  `prefer-array-find`, `prefer-spread`, `prefer-group-by`, `no-for-loop`),
+  `prefer-array-find`, `prefer-spread`, `prefer-group-by`, `prefer-array-some`, `no-for-each`, `no-for-loop`),
   every logical property, fix or not (it matches the physical one only in a
   left-to-right, horizontal writing mode), and
   ast-grep catalogue heuristics, where the old form is often right where it
@@ -619,7 +619,7 @@ every clippy lint and every ESLint, stylelint and @eslint/css rule (see [JSON](#
 | C# | IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, CA1829 CA1865 CA1847 CA1858 CA1872 | always (Roslyn code fixes are mechanical) | - |
 | C# | CA1866 | never | always: its fix swaps a culture-aware string comparison for an ordinal char one (`"\u00ADabc".StartsWith("a")` is true, `StartsWith('a')` false) |
 | JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` and the rows below | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
-| JS/TS | unicorn and typescript-eslint `prefer-includes`, unicorn `prefer-array-find`, `prefer-spread`, `prefer-group-by` (`BEHAVIOUR_CHANGING_FIX` in `src/stacks/js.rs`) | never | always: the autofix is known to change behaviour on the values the rule is meant for. `[NaN].indexOf(NaN) !== -1` is false, `[NaN].includes(NaN)` true; `[, 5].filter((x) => x !== 1)[0]` is 5, `.find(...)` `undefined`; `s.slice()` on a string becomes the array `[...s]`; `Object.groupBy()` has no prototype where the `{}` it replaces had one |
+| JS/TS | unicorn and typescript-eslint `prefer-includes`, unicorn `prefer-array-find`, `prefer-spread`, `prefer-group-by`, `prefer-array-some`, `no-for-each` (`BEHAVIOUR_CHANGING_FIX` in `src/stacks/js.rs`) | never | always: the autofix is known to change behaviour on the values the rule is meant for. `[NaN].indexOf(NaN) !== -1` is false, `[NaN].includes(NaN)` true; `[, 5].filter((x) => x !== 1)[0]` is 5, `.find(...)` `undefined`; `s.slice()` on a string becomes the array `[...s]`; `Object.groupBy()` has no prototype where the `{}` it replaces had one; `[, 1].findIndex((x) => x === undefined) !== -1` is true, `.some(...)` skips the hole; `Array(3).forEach(f)` never calls `f`, `for (const x of Array(3))` does, 3 times |
 | JS/TS | unicorn `prefer-string-slice` on `substring()` | never | always: its fix `s.slice(Math.max(0, start))` is longer and `substring` is not deprecated |
 | JS/TS | unicorn `no-for-loop` | never | always: its for-of fix changes behaviour on strings (UTF-16 units against code points) and unicorn cannot tell strings from arrays |
 | JS/TS | unicorn `no-array-sort`, `no-array-reverse` (`toSorted`/`toReversed`, ES2023) | never | always: there is no autofix and the mutation may be intended |
@@ -918,7 +918,7 @@ in Svelte). A component that does not parse is unscanned. The rules:
   [shortening rules](#shortening-rules) no-useless-spread,
   prefer-negative-index, prefer-string-slice (`high` with an ESLint `fix`, else
   `low`; `substring()` findings always `low`) and no-for-loop, no-array-sort,
-  no-array-reverse (always `low`). prefer-includes, prefer-array-find,
+  no-array-reverse (always `low`). prefer-includes, prefer-array-find, prefer-array-some, no-for-each,
   prefer-spread and prefer-group-by are always `low` too: their autofix is
   known to change behaviour (see [Shortening rules](#shortening-rules)).
 - typescript-eslint: prefer-for-of. With a tsconfig, `projectService` also
@@ -1205,7 +1205,9 @@ use in the file is the receiver of its one `get_or_init`, but
 capture: it sits in a function with parameters, its argument names a
 `let`, `for`, `if let`/`while let`, match-arm, parameter or closure-parameter
 binding of its function (lower-case names), or its argument holds a macro or
-a string with `{name` (`format!("v{version}")`); a heuristic that errs
+a string with `{name` (`format!("v{version}")`), or it can panic (`.unwrap()`,
+`.expect(`, a macro such as `panic!`: a panic poisons a `LazyLock` for good,
+where `OnceLock` retries); a heuristic that errs
 towards low; and `rust-oncelock-static-lazylock-pub`, low, for a static with
 a visibility such as `pub` or `pub(crate)`, one in a file whose module has
 code in another file (a body-less `mod x;`, `include!`), either of which
@@ -1321,10 +1323,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.8.0
+  - uses: bingoweb/modern-tara@v0.9.0
 ```
 
-`@v0.8.0` runs release v0.8.0. `@<sha>`, the full 40-character id of a
+`@v0.9.0` runs release v0.9.0. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -1334,7 +1336,7 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 |---|---|---|
 | `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.7.0 or newer: older releases do not fail the gate when `--stacks` leaves out a stack the change touches, so a green run would be false; the action refuses an older tag with that reason |
 | `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
-| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `waivers` and `allow-skipped` inputs instead of those options (`--range` and `--json` in `args` stop the action with exit 2, because scan refuses a repeated option); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
+| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `waivers` and `allow-skipped` inputs instead of those options (`--range` and `--json` in `args` stop the action with exit 2, because scan refuses a repeated option; so do `-h`, `--help`, `-V` and `--version`, which would scan nothing); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
 | `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
 | `allow-skipped` | none, so a skipped stack, an unscanned file or a touched stack `--stacks` leaves out fails the gate | passed as `--allow-skipped` |
 | `allow-pull-request-target` | `false` | `true` lets the action run under `pull_request_target`; read [pull_request_target](#pull_request_target) first |
@@ -1432,7 +1434,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.8.0
+      - uses: bingoweb/modern-tara@v0.9.0
         with:
           allow-pull-request-target: true
 ```

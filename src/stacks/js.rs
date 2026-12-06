@@ -197,8 +197,20 @@ const ES2023_COPY_RULES: [&str; 2] = ["unicorn/no-array-sort", "unicorn/no-array
 /// - `prefer-group-by`: a `{}` accumulator becomes `Object.groupBy()`, whose
 ///   result has no prototype (`hasOwnProperty`, `toString` are gone) and
 ///   keeps a `__proto__` key as its own.
-const BEHAVIOUR_CHANGING_FIX: [&str; 5] =
-    ["unicorn/prefer-includes", "@typescript-eslint/prefer-includes", "unicorn/prefer-array-find", "unicorn/prefer-spread", "unicorn/prefer-group-by"];
+/// - `prefer-array-some`: `findIndex(f) !== -1` calls `f` on array holes,
+///   `some(f)` skips them (`[, 1].findIndex((x) => x === undefined) !== -1` is true).
+/// - `no-for-each`: unicorn fixes a receiver it knows is an array, `Array(n)`
+///   and `[1, , 3]` included, where `forEach` skips the holes and `for…of`
+///   visits them as `undefined`.
+const BEHAVIOUR_CHANGING_FIX: [&str; 7] = [
+    "unicorn/prefer-includes",
+    "@typescript-eslint/prefer-includes",
+    "unicorn/prefer-array-find",
+    "unicorn/prefer-spread",
+    "unicorn/prefer-group-by",
+    "unicorn/prefer-array-some",
+    "unicorn/no-for-each",
+];
 
 /// `??` keeps `''`, `0`, `0n`, `false` and `NaN` where `||` replaces them: `high`
 /// only where the driver marks the finding `nullishSafe` (`NULLISH` in `js/modern-tara.eslint.mjs`).
@@ -1126,6 +1138,11 @@ mod tests {
         assert_eq!(fixed("unicorn/prefer-spread"), Confidence::Low);
         // `Object.groupBy()` has no prototype: `groups.hasOwnProperty` is gone.
         assert_eq!(fixed("unicorn/prefer-group-by"), Confidence::Low);
+        // `[, 1].findIndex((x) => x === undefined) !== -1` is true (findIndex visits the hole), `[, 1].some(...)` false.
+        assert_eq!(fixed("unicorn/prefer-array-some"), Confidence::Low);
+        // `Array(3).forEach(f)` never calls `f`, `for (const x of Array(3)) f(x)` calls it 3 times
+        // (unicorn fixes a receiver it knows is an array, `Array(n)` and `[1, , 3]` included).
+        assert_eq!(fixed("unicorn/no-for-each"), Confidence::Low);
         let eslint = include_str!("../../js/modern-tara.eslint.mjs");
         for rule in BEHAVIOUR_CHANGING_FIX {
             assert!(RULES.iter().any(|r| r.id == rule), "{rule}");
