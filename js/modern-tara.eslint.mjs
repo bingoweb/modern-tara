@@ -4,6 +4,7 @@
 import esx from 'eslint-plugin-es-x';
 import unicorn from 'eslint-plugin-unicorn';
 import tseslint from 'typescript-eslint';
+import typescript from 'typescript';
 
 // es-x rules come per file from modern-tara (`esx`): only features the
 // engines.node minimum does not ship yet; reported as kind "baseline".
@@ -50,6 +51,67 @@ export const UNICORN = [
 // typescript-eslint rules that need type information (projectService).
 export const TS_TYPED = ['prefer-optional-chain', 'prefer-nullish-coalescing', 'prefer-includes', 'prefer-string-starts-ends-with'];
 export const TS_UNTYPED = ['prefer-for-of'];
+export const NULLISH = '@typescript-eslint/prefer-nullish-coalescing';
+// Two private rules rate each NULLISH finding; they are never findings
+// themselves. `??` keeps what `||` did only where the tested value cannot be a
+// falsy non-nullish value (`''`, `0`, `0n`, `false`, `NaN`). SAFE_NULLISH is
+// the rule again with `ignorePrimitives` (it skips string, number, bigint and
+// boolean constituents, any and unknown); FALSY_LEFT is ours and reports where
+// a truthiness test may still see such a value: a type parameter by its
+// constraint (none: anything) and an object type `''`, `0`, `0n` or `false`
+// is assignable to (`{}`, `Object`, `{ length: number }`). A finding is safe
+// where SAFE_NULLISH reports the same place and FALSY_LEFT does not.
+export const SAFE_NAMESPACE = 'modern-tara-safe';
+export const SAFE_NULLISH = `${SAFE_NAMESPACE}/prefer-nullish-coalescing`;
+export const FALSY_LEFT = `${SAFE_NAMESPACE}/falsy-left`;
+
+/** Whether a value of `type` may be falsy without being null or undefined. */
+function mayBeFalsy(checker, type, depth = 0) {
+  const falsy = [checker.getStringLiteralType(''), checker.getNumberLiteralType(0), checker.getBigIntLiteralType({ negative: false, base10Value: '0' }), checker.getFalseType()];
+  return (type.isUnion() ? type.types : [type]).some((t) => {
+    if (t.flags & (typescript.TypeFlags.Null | typescript.TypeFlags.Undefined | typescript.TypeFlags.Void)) return false;
+    const generic = (x) => (x.flags & typescript.TypeFlags.Instantiable) !== 0;
+    if (generic(t) || (t.isIntersection() && t.types.some(generic))) {
+      const constraint = checker.getBaseConstraintOfType(t);
+      return !constraint || constraint === t || depth > 8 || mayBeFalsy(checker, constraint, depth + 1);
+    }
+    return falsy.some((f) => checker.isTypeAssignableTo(f, t));
+  });
+}
+
+const falsyLeft = {
+  meta: { type: 'problem', schema: [], messages: { falsy: 'The tested value may be falsy without being nullish.' } },
+  create(context) {
+    const services = context.sourceCode.parserServices;
+    if (!services?.program) return {};
+    const checker = services.program.getTypeChecker();
+    const falsy = (node) => mayBeFalsy(checker, services.getTypeAtLocation(node));
+    // Where prefer-nullish-coalescing reports: the operator of `||` and `||=`.
+    const operator = (node) => {
+      if (!falsy(node.left)) return;
+      const token = context.sourceCode.getTokenAfter(node.left, (t) => t.type === 'Punctuator' && t.value === node.operator);
+      context.report({ loc: token.loc, messageId: 'falsy' });
+    };
+    // A ternary or if test of `a` or `!a` (not a comparison) tests truthiness; it reports the whole node.
+    const test = (node) => {
+      const t = node.test;
+      if (t.type === 'BinaryExpression' || t.type === 'LogicalExpression') return;
+      if (falsy(t.type === 'UnaryExpression' ? t.argument : t)) context.report({ node, messageId: 'falsy' });
+    };
+    return {
+      'LogicalExpression[operator="||"]': operator,
+      'AssignmentExpression[operator="||="]': operator,
+      ConditionalExpression: test,
+      IfStatement: (node) => node.alternate === null && test(node),
+    };
+  },
+};
+
+/** The rules of the private namespace: SAFE_NULLISH and FALSY_LEFT. */
+const safePlugin = {
+  meta: { name: SAFE_NAMESPACE },
+  rules: { 'prefer-nullish-coalescing': tseslint.plugin.rules['prefer-nullish-coalescing'], 'falsy-left': falsyLeft },
+};
 // Core rules that move code to an ES2015+ construct. prefer-const is left out:
 // let and const are the same generation, so it is style, not age.
 export const CORE = ['prefer-object-has-own', 'no-var', 'prefer-template', 'object-shorthand'];
@@ -238,6 +300,8 @@ export function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType, kind =
     for (const r of TS_UNTYPED) rules[`@typescript-eslint/${r}`] = 'warn';
     if (typeAware) {
       for (const r of TS_TYPED) rules[`@typescript-eslint/${r}`] = 'warn';
+      rules[SAFE_NULLISH] = ['warn', { ignorePrimitives: true }];
+      rules[FALSY_LEFT] = 'warn';
       // The typed versions know the receiver type; avoid double reports.
       rules['unicorn/prefer-includes'] = 'off';
       rules['unicorn/prefer-string-starts-ends-with'] = 'off';
@@ -309,7 +373,7 @@ export function buildConfig(root, files, parsers = {}) {
       files: [files],
       ...(kind === 'astro' ? { processor: astroProcessor(parsers.astro) } : {}),
       languageOptions,
-      plugins: ts ? { unicorn, '@typescript-eslint': tseslint.plugin } : { unicorn, 'es-x': esx },
+      plugins: ts ? { unicorn, '@typescript-eslint': tseslint.plugin, [SAFE_NAMESPACE]: safePlugin } : { unicorn, 'es-x': esx },
       rules,
     });
     if (kind === 'astro') {

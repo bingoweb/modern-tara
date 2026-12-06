@@ -156,7 +156,7 @@ pub const RULES: [Rule; 43] = [
     rule("unicorn/no-array-sort", (20, 0), false, Es::Lib(2023), &["javascript.builtins.Array.toSorted"], "Array#toSorted(), ES2023"),
     rule("unicorn/no-array-reverse", (20, 0), false, Es::Lib(2023), &["javascript.builtins.Array.toReversed"], "Array#toReversed(), ES2023"),
     rule("@typescript-eslint/prefer-optional-chain", (14, 0), true, Es::Any, &["javascript.operators.optional_chaining"], "optional chaining, ES2020"),
-    rule("@typescript-eslint/prefer-nullish-coalescing", (14, 0), true, Es::Any, &["javascript.operators.nullish_coalescing"], "nullish coalescing, ES2020"),
+    rule(NULLISH, (14, 0), true, Es::Any, &["javascript.operators.nullish_coalescing"], "nullish coalescing, ES2020"),
     rule("@typescript-eslint/prefer-includes", (6, 0), false, Es::Lib(2016), &INCLUDES, "includes(), ES2016"),
     rule("@typescript-eslint/prefer-string-starts-ends-with", (4, 0), false, Es::Lib(2015), &STARTS_ENDS, "startsWith()/endsWith(), ES2015"),
     rule("@typescript-eslint/prefer-for-of", (0, 12), true, Es::Target(2015), &FOR_OF, "for-of, ES2015"),
@@ -186,13 +186,21 @@ const NO_FOR_LOOP: &str = "unicorn/no-for-loop";
 /// ES2023 copy methods: no autofix (the mutation may be intended), so always `low`.
 const ES2023_COPY_RULES: [&str; 2] = ["unicorn/no-array-sort", "unicorn/no-array-reverse"];
 
+/// `??` keeps `''`, `0`, `0n`, `false` and `NaN` where `||` replaces them: `high`
+/// only where the driver marks the finding `nullishSafe` (`NULLISH` in `js/modern-tara.eslint.mjs`).
+const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
+
 /// `low` for `no-for-loop`, the ES2023 copy rules, a `substring()` finding
 /// of `prefer-string-slice` (its fix `s.slice(Math.max(0, start))` is longer and
-/// `substring` is not deprecated) and a `FIX_GATED` rule without an autofix,
-/// else `high`.
-fn confidence_for(rule: &str, fixable: bool, message: &str) -> Confidence {
+/// `substring` is not deprecated), a `FIX_GATED` rule without an autofix and a
+/// `NULLISH` finding where `??` may change the result (no `nullishSafe`),
+/// else `high`. `result` is the driver's record of the finding.
+fn confidence_for(rule: &str, result: &Value) -> Confidence {
+    let flag = |k: &str| result.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let message = result.get("message").and_then(Value::as_str).unwrap_or("");
     let substring = rule == "unicorn/prefer-string-slice" && message.contains("`String#substring()`");
-    if rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || substring || FIX_GATED.contains(&rule) && !fixable {
+    let nullish = rule == NULLISH && !flag("nullishSafe");
+    if rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || substring || nullish || FIX_GATED.contains(&rule) && !flag("fixable") {
         Confidence::Low
     } else {
         Confidence::High
@@ -767,9 +775,8 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
             browsers: r.get("browsers"),
         };
         let (upgrade, unsure) = upgrade_for(def, &facts);
-        let fixable = r.get("fixable").and_then(Value::as_bool).unwrap_or(false);
         let message = r.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-        let confidence = if unsure.is_some() { Confidence::Low } else { confidence_for(&rule, fixable, &message) };
+        let confidence = if unsure.is_some() { Confidence::Low } else { confidence_for(&rule, r) };
         unsure_notes.extend(unsure);
         report.findings.push(Finding {
             stack: "js",
@@ -1039,7 +1046,7 @@ mod tests {
 
     #[test]
     fn shortening_rules_are_high_only_with_an_autofix() {
-        let c = |rule: &str, fixable, message: &str| confidence_for(rule, fixable, message);
+        let c = |rule: &str, fixable: bool, message: &str| confidence_for(rule, &json!({"fixable": fixable, "message": message}));
         assert_eq!(c("unicorn/no-for-loop", true, ""), Confidence::Low);
         assert_eq!(c("unicorn/no-useless-spread", true, ""), Confidence::High);
         assert_eq!(c("unicorn/no-useless-spread", false, ""), Confidence::Low);
@@ -1050,6 +1057,8 @@ mod tests {
         assert_eq!(c("unicorn/prefer-string-slice", true, substr), Confidence::High);
         assert_eq!(c("unicorn/prefer-string-slice", false, substr), Confidence::Low);
         assert_eq!(c("unicorn/prefer-string-slice", true, substring), Confidence::Low);
+        assert_eq!(c(NULLISH, true, ""), Confidence::Low);
+        assert_eq!(confidence_for(NULLISH, &json!({"nullishSafe": true})), Confidence::High);
         let eslint = include_str!("../../js/modern-tara.eslint.mjs");
         for rule in FIX_GATED.iter().chain(&ES2023_COPY_RULES).chain(&[NO_FOR_LOOP]) {
             let name = rule.trim_start_matches("unicorn/");

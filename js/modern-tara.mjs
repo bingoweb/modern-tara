@@ -403,7 +403,7 @@ async function runEslint() {
   overlayNodeModules(ts, job.root, job.repo);
   const browserslist = require('browserslist');
   const { ESLint } = await import('eslint');
-  const { astroScan, buildConfig, componentParsers, ruleIds } = await import('./modern-tara.eslint.mjs');
+  const { astroScan, buildConfig, componentParsers, ruleIds, NULLISH, SAFE_NAMESPACE, SAFE_NULLISH, FALSY_LEFT } = await import('./modern-tara.eslint.mjs');
   const parsers = await componentParsers(job.files);
   const wanted = ruleIds();
   const results = [];
@@ -463,6 +463,7 @@ async function runEslint() {
   for (let attempt = 0; attempt < 2 && files.length > 0; attempt++) {
     const config = buildConfig(job.root, files, parsers);
     enabledRules(config, rules);
+    for (const id of rules) if (id.startsWith(`${SAFE_NAMESPACE}/`)) rules.delete(id);
     const eslint = new ESLint({
       cwd: job.root,
       overrideConfigFile: true,
@@ -514,6 +515,11 @@ async function runEslint() {
         if (entry.fromScript) warnings.push(`${entry.path} is in classic-scripts but parses only as an ES module`);
       }
       const classic = entry && !entry.ts && entry.sourceType === 'script';
+      // `??` keeps what `||` did where SAFE_NULLISH reports the same place (and message) and FALSY_LEFT does not.
+      const place = (m) => `${m.line}:${m.column}:${m.endLine}:${m.endColumn}`;
+      const reportsOf = (id, key) => new Set(r.messages.filter((m) => m.ruleId === id).map(key));
+      const safe = reportsOf(SAFE_NULLISH, (m) => `${place(m)}:${m.messageId}`);
+      const falsy = reportsOf(FALSY_LEFT, place);
       for (const m of r.messages) {
         if (!m.ruleId || !(wanted.has(m.ruleId) || m.ruleId.startsWith('es-x/'))) continue;
         if (STRICT_NULL.test(m.message) && m.line === 1 && m.ruleId.includes('nullish')) {
@@ -528,7 +534,9 @@ async function runEslint() {
         // `fixable`: ESLint offers an autofix (a suggestion alone does not count).
         // `client`: in an .astro client script (browser code, not the server's Node).
         const client = Boolean(entry?.client?.(m.line, m.column));
-        results.push({ file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, messageId: m.messageId ?? null, message: m.message, fixable: Boolean(m.fix), client });
+        const out = { file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, messageId: m.messageId ?? null, message: m.message, fixable: Boolean(m.fix), client };
+        if (m.ruleId === NULLISH) out.nullishSafe = safe.has(`${place(m)}:${m.messageId}`) && !falsy.has(place(m));
+        results.push(out);
       }
     }
     if (retry.length > 0 && attempt === 0) {

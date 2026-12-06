@@ -242,6 +242,24 @@ fn a_vendor_prefix_is_high_only_when_the_unprefixed_form_is_baseline() {
     assert_eq!(code, 0, "prefixes the browsers still need never stop the gate: {stderr}");
 }
 
+/// Regression: 0.6.0 rated every vendor prefix `high`, this one included.
+#[test]
+fn a_vendor_prefix_next_to_its_unprefixed_twin_is_rated_by_itself() {
+    let css = ".k-paste-field {\n  \
+               height: auto; min-height: 120px; padding: 10px 14px; line-height: 24px; cursor: text; caret-color: var(--tp-blue);\n  \
+               border-style: dashed; border-color: var(--tp-blue);\n  \
+               -webkit-user-select: text; user-select: text;\n\
+               }\n\
+               b { -webkit-transition: color 1s; color: red; }\n";
+    let r = repo("vendor-twin", &[("field.css", css)]);
+    let (code, v, stderr) = scan(&r.0, &["--all-lines", "--stacks", "css", "--gate"]);
+    if !ran(&v, "css") {
+        return;
+    }
+    assert_eq!(at(&v, "field.css", "property-no-vendor-prefix"), vec![low(4), high(6)], "{v}");
+    assert_eq!(code, 1, "only the transition prefix stops the gate: {stderr}");
+}
+
 const API_TS: &str = "export const last = (xs: number[]) => xs[xs.length - 1];\n\
                       export const own = (o: object) => Object.prototype.hasOwnProperty.call(o, 'k');\n\
                       export const swap = (s: string) => s.replace(/a/g, 'b');\n";
@@ -292,6 +310,55 @@ fn typescript_lib_and_target_keep_api_rules_below_them_needs_newer() {
     assert_eq!(at(&v, "src/api.ts", "unicorn/prefer-at"), vec![high(1)], "{v}");
     assert_eq!(at(&v, "src/api.ts", "unicorn/prefer-string-replace-all"), vec![high(3)], "{v}");
     assert_eq!(code, 1);
+}
+
+/// `??` keeps `''`, `0`, `0n`, `false` and `NaN` where `||` replaces them: a
+/// prefer-nullish-coalescing finding is `high` only where the left side can
+/// be none of them (or the test is an explicit null/undefined check), else
+/// `low`. The same for `||`, `||=`, the ternary and the if statement.
+#[test]
+fn nullish_coalescing_is_high_only_where_it_keeps_the_behaviour() {
+    let tsconfig =
+        "{ \"compilerOptions\": { \"target\": \"ES2022\", \"module\": \"ESNext\", \"moduleResolution\": \"Bundler\", \"strict\": true, \"noEmit\": true } }\n";
+    let code = "type Entry = { name?: string; count?: number; tags?: string[] };\n\
+                export const label = (e: Entry) => e.name || 'shared';\n\
+                export const n = (e: Entry) => e.count || 1;\n\
+                export const tags = (e: Entry) => e.tags || [];\n\
+                export const pick = (e: Entry) => (e.name ? e.name : 'shared');\n\
+                export const list = (e: Entry) => (e.tags ? e.tags : []);\n\
+                export const named = (e: Entry) => (e.name !== undefined ? e.name : 'shared');\n\
+                export const raw = (x: any) => x || 1;\n\
+                export function fill(e: Entry) {\n  \
+                  e.name ||= 'shared';\n  \
+                  e.tags ||= [];\n\
+                }\n\
+                export function reset(e: Entry) {\n  \
+                  if (!e.count) e.count = 1;\n  \
+                  if (!e.tags) e.tags = [];\n\
+                }\n\
+                export function or<T>(v: T | undefined, d: T) { return v || d; }\n\
+                export const str = <T extends string>(v: T | undefined, d: T) => v || d;\n\
+                export const empty = (x: {} | undefined) => x || 1;\n\
+                export const boxed = (x: Object | undefined) => (x ? x : 1);\n\
+                export const sized = (x: { length: number } | undefined) => x || [];\n\
+                export const objs = <T extends object>(v: T | undefined, d: T) => v || d;\n\
+                export const lists = <T extends string[]>(v: T | undefined, d: T) => (v ? v : d);\n\
+                export function setT<T>(e: { v?: T }, d: T) { e.v ||= d; }\n\
+                export function fillT<T>(e: { v?: T }, d: T) { if (!e.v) e.v = d; }\n\
+                export function nonNull<T>(e: { v?: NonNullable<T> }, d: NonNullable<T>) { return e.v || d; }\n\
+                export const checked = (x: {} | undefined) => (x !== undefined ? x : 1);\n";
+    let r = repo("nullish", &[("package.json", MODULE_PACKAGE), ("tsconfig.json", tsconfig), ("src/entry.ts", code)]);
+    let (_, v, _) = scan(&r.0, &["--all-lines", "--stacks", "js"]);
+    if !ran(&v, "js") {
+        return;
+    }
+    // A type parameter counts by its constraint (none: anything), and `{}`,
+    // `Object` and `{ length: number }` take `''` and `0` too.
+    let mut want = vec![low(2), low(3), high(4), low(5), high(6), high(7), low(8), low(10), high(11), low(14), high(15)];
+    want.extend([low(17), low(18), low(19), low(20), low(21), high(22), high(23), low(24), low(25), low(26), high(27)]);
+    assert_eq!(at(&v, "src/entry.ts", "@typescript-eslint/prefer-nullish-coalescing"), want, "{v}");
+    let rules = stack(&v, "js")["rules"].to_string();
+    assert!(!rules.contains("modern-tara-safe") && !v["findings"].to_string().contains("modern-tara-safe"), "the probe rule stays private: {v}");
 }
 
 const API_JS: &str = "export const last = (xs) => xs[xs.length - 1];\nexport const own = (o) => Object.prototype.hasOwnProperty.call(o, 'k');\n";

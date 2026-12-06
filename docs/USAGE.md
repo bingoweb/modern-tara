@@ -231,7 +231,7 @@ modern-tara: gate stopped (2 high-confidence modern findings)
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.7.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.7.1", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -756,7 +756,13 @@ in Svelte). A component that does not parse is unscanned. The rules:
 - typescript-eslint: prefer-for-of. With a tsconfig, `projectService` also
   enables prefer-optional-chain, prefer-nullish-coalescing, prefer-includes and
   prefer-string-starts-ends-with. TypeScript reads the repository's
-  `node_modules` through a read-only `ts.sys` overlay.
+  `node_modules` through a read-only `ts.sys` overlay. A prefer-nullish-coalescing
+  finding is `high` only where `??` keeps the behaviour: the tested value's
+  type allows no falsy value other than `null` and `undefined` (a type
+  parameter counts by its constraint, an unconstrained one as anything; `any`,
+  `unknown`, `{}` and `Object` allow `''` and `0`), or the test is an explicit
+  null/undefined check. Elsewhere it is `low`, since `??` keeps `''`, `0`,
+  `0n`, `false` and `NaN` where `||` replaces them.
 - core: prefer-object-has-own, no-var, prefer-template, object-shorthand.
 
 `RULES` in `src/stacks/js.rs` gives each rule the first Node version that
@@ -1121,10 +1127,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.7.0
+  - uses: bingoweb/modern-tara@v0.7.1
 ```
 
-`@v0.7.0` runs release v0.7.0. `@<sha>`, the full 40-character id of a
+`@v0.7.1` runs release v0.7.1. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -1232,7 +1238,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.7.0
+      - uses: bingoweb/modern-tara@v0.7.1
         with:
           allow-pull-request-target: true
 ```
