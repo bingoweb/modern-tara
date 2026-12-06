@@ -100,117 +100,18 @@ runs:
             }
           }
           $origins = @(Get-HeaderOrigin)
-          $configs = @()
+          $files = @()
+          # The scanned checkout's own config (git finds it through a .git file and commondir too).
           $gitDir = git rev-parse --path-format=absolute --git-common-dir 2>$null
           if ($LASTEXITCODE -ne 0) {
             # No checkout here holds no git config; one git cannot open (dubious ownership) may still hold a token.
             if (Test-Path -LiteralPath .git) { throw "modern-tara: git rev-parse exited $LASTEXITCODE in $PWD, $notRun" }
           } else {
-            $configs += Join-Path $gitDir 'config'
+            $config = Join-Path $gitDir 'config'
+            $files = @($config) + @(Get-Include $config)
           }
-          # Other checkouts of the job (path: tools) made before v6 keep the token in their own .git/config. Every
-          # folder of the workspace is searched, at any depth, and links are followed wherever they lead: a pull
-          # request can commit tools as a link, and actions/checkout writes through it. Each link's final target is
-          # searched once, so a link loop ends; past $limit folders in all the check stops rather than pass.
-          $samePath = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
-          $limit = 200000
-          # The first line of a .git file ("gitdir: <path>") or a commondir file; one that cannot be read stops the check.
-          function Read-GitPointer([string]$Path) {
-            try { $text = [IO.File]::ReadAllText($Path) } catch { throw "modern-tara: cannot read $Path ($($_.Exception.Message)), $notRun" }
-            $line = ($text -split "`r?`n", 2)[0].Trim()
-            if (-not $line) { throw "modern-tara: $Path is empty, $notRun" }
-            $line
-          }
-          if ($env:GITHUB_WORKSPACE -and [IO.Directory]::Exists($env:GITHUB_WORKSPACE)) {
-            # One native pass per root (a node_modules of 100 000 folders takes seconds, not minutes): every .git
-            # (folder or file) and every link, counting folders; it enters neither links nor .git folders. Hidden
-            # folders too (.github; .NET calls every dot folder hidden on Linux).
-            Add-Type -TypeDefinition @'
-        using System;
-        using System.Collections.Generic;
-        using System.IO;
-        using System.IO.Enumeration;
-
-        public static class ModernTaraWalk
-        {
-            public sealed class Result
-            {
-                public List<FileSystemInfo> Found { get; } = new();
-                public long Folders { get; set; }
-                public bool Exceeded { get; set; }
-            }
-
-            public static Result Find(string root, long limit)
-            {
-                var result = new Result();
-                var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true, RecurseSubdirectories = true };
-                var entries = new FileSystemEnumerable<FileSystemInfo>(root, (ref FileSystemEntry e) => e.ToFileSystemInfo(), options)
-                {
-                    ShouldIncludePredicate = (ref FileSystemEntry e) =>
-                    {
-                        if (e.IsDirectory && ++result.Folders > limit) result.Exceeded = true;
-                        return e.FileName.SequenceEqual(".git") || (e.IsDirectory && (e.Attributes & FileAttributes.ReparsePoint) != 0);
-                    },
-                    ShouldRecursePredicate = (ref FileSystemEntry e) =>
-                        !result.Exceeded && (e.Attributes & FileAttributes.ReparsePoint) == 0 && !e.FileName.SequenceEqual(".git"),
-                };
-                foreach (var entry in entries) result.Found.Add(entry);
-                return result;
-            }
-        }
-        '@
-            $seen = [Collections.Generic.HashSet[string]]::new($samePath)
-            $roots = [Collections.Generic.Queue[string]]::new()
-            $roots.Enqueue([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)))
-            $folders = 0
-            $dotGits = [Collections.Generic.List[IO.FileSystemInfo]]::new()
-            while ($roots.Count -gt 0) {
-              $root = $roots.Dequeue()
-              if (-not $seen.Add($root)) { continue }
-              try {
-                $walk = [ModernTaraWalk]::Find($root, $limit - $folders)
-              } catch [UnauthorizedAccessException] {
-                # A folder that cannot be listed cannot be read by the build either.
-                continue
-              } catch [IO.IOException] {
-                throw "modern-tara: cannot search $root ($($_.Exception.Message)), so the check for a credential the build could read did not finish"
-              }
-              $folders += $walk.Folders
-              if ($walk.Exceeded) {
-                throw "modern-tara: the workspace and the folders its links lead to hold more than $limit folders, so the check for a credential the build could read did not finish"
-              }
-              foreach ($entry in $walk.Found) {
-                if ($entry.Name -eq '.git') { $dotGits.Add($entry); continue }
-                # A link leads to its final target, inside the workspace or not; a broken one leads nowhere.
-                # Another kind of reparse point (not a link) is a folder to search as it is.
-                try { $target = $entry.ResolveLinkTarget($true) } catch { continue }
-                if ($null -eq $target) {
-                  $roots.Enqueue($entry.FullName)
-                } elseif ($target.Exists) {
-                  $roots.Enqueue([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($target.FullName)))
-                }
-              }
-            }
-            foreach ($dotGit in $dotGits) {
-              $repoDir = $dotGit.FullName
-              if ($dotGit -is [IO.FileInfo]) {
-                # "gitdir: <path>", relative to the folder that holds the .git file.
-                $line = Read-GitPointer $dotGit.FullName
-                if ($line -notmatch '^gitdir:\s*(.+)$') { throw "modern-tara: $($dotGit.FullName) does not name a gitdir, $notRun" }
-                $repoDir = [IO.Path]::GetFullPath($Matches[1], $dotGit.DirectoryName)
-              }
-              # A worktree's config is in the main repository's folder, which commondir names.
-              $common = [IO.Path]::Join($repoDir, 'commondir')
-              if ([IO.File]::Exists($common)) { $repoDir = [IO.Path]::GetFullPath((Read-GitPointer $common), $repoDir) }
-              $config = [IO.Path]::Join($repoDir, 'config')
-              if ([IO.File]::Exists($config)) { $configs += $config } else { Write-Output "::debug::modern-tara: $($dotGit.FullName) leads to no config: nothing to read" }
-            }
-          }
-          # Each config once, whichever way it was reached.
-          $unique = [Collections.Generic.HashSet[string]]::new($samePath)
-          $configs = @($configs | ForEach-Object { [IO.Path]::GetFullPath($_) } | Where-Object { $unique.Add($_) })
-          $files = @($configs | ForEach-Object { $_; Get-Include $_ })
-          # Another checkout of the job made with v6 and later leaves its token there, under this name.
+          # Complete for actions/checkout v6 and later, which keeps every checkout's token in RUNNER_TEMP under this name.
+          # A second checkout made with v4 or v5 keeps it in its own .git/config, not read here: it needs persist-credentials: false.
           if ($env:RUNNER_TEMP -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
             $files += @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'git-credentials-*.config' -File -Force | ForEach-Object FullName)
           }

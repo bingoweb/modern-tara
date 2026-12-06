@@ -1200,18 +1200,15 @@ and later include from it), also one set through `GIT_CONFIG_*` variables.
 Every file the checkout's own config includes is read whether or not git's
 `includeIf` condition matches on this runner, since the build can read it
 either way; includes inside those files are followed as git follows them,
-so their conditions still apply. Another checkout of the job
-(`path: tools`) is read too: the `.git/config` of every checkout anywhere
-under `GITHUB_WORKSPACE`, following links wherever they lead (a pull
-request can commit `tools` as a link, and `actions/checkout` writes through
-it), with its own includes read the same way; for a worktree or submodule
-that is the config its `.git` file leads to. So is every
-`$RUNNER_TEMP/git-credentials-*.config`, where v6 and later keep the token.
-The stop names the file, never what it holds. When git cannot read one of
-these configs, or a `.git` or `commondir` file says nothing readable, the
-action stops too (exit 2) rather than call it clean; so it does when the
-workspace and the folders its links lead to hold more than 200 000
-folders. It does not detect a token in a remote's
+so their conditions still apply. Every
+`$RUNNER_TEMP/git-credentials-*.config` is read too: that is where
+`actions/checkout` v6 and later keep the token of every checkout of the
+job, so for v6 and later the check is complete. A second checkout made with
+`actions/checkout` v4 or v5 (`path: tools`) keeps its token in its own
+`.git/config`, which this check does not look at: every such checkout must
+set `persist-credentials: false`. The stop names the file, never what it
+holds. When git cannot read one of these configs the action stops too
+(exit 2) rather than call it clean. It does not detect a token in a remote's
 URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, includes in
 `.git/config.worktree`, or a credential helper's store (`~/.git-credentials`
 and the like): keep those out of the job yourself. It cannot see

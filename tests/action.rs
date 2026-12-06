@@ -1072,102 +1072,27 @@ fn pull_request_target_opt_in_reads_every_file_a_token_could_be_in() {
     refused(&work, &config, &clean, &[], "git-credentials-0d1e.config");
 }
 
-/// A link from `link` to the folder `target`: a junction on Windows (no
-/// admin rights needed), a symbolic link elsewhere.
-fn dir_link(link: &Path, target: &Path) {
-    #[cfg(windows)]
-    {
-        let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
-        let command = format!("New-Item -ItemType Junction -Path {} -Target {} | Out-Null", quoted(link), quoted(target));
-        let out = Command::new("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &command]).output().expect("pwsh");
-        assert!(out.status.success(), "junction {}: {}", link.display(), String::from_utf8_lossy(&out.stderr));
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
-
-/// Removes a [`dir_link`], never what it leads to.
-fn remove_link(link: &Path) {
-    if cfg!(windows) { fs::remove_dir(link) } else { fs::remove_file(link) }.unwrap();
-}
-
-/// A repository at `dir` whose own .git/config holds the token.
-fn token_checkout(dir: &Path) -> String {
-    init(dir);
-    git(dir, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    named(&dir.join(".git").join("config"))
-}
-
-/// Another checkout of the job (`path: tools`) made before v6 keeps the token
-/// in its own .git/config. Every one in the workspace is read, at any depth,
-/// through links wherever they lead, and a link loop ends.
+/// The scanned checkout may be a worktree: git finds its config through the
+/// `.git` file and commondir. A `.git` file git cannot follow stops the check.
 #[test]
-fn pull_request_target_opt_in_reads_every_checkout_in_the_workspace() {
+fn pull_request_target_opt_in_reads_a_worktree_checkout() {
     if !available() {
         return;
     }
     let work = Work::new();
     let config = isolated_git_config(&work);
-    let clean = checkout(&work, "clean");
-    // A link back to the workspace: the search still ends, and finds nothing.
-    dir_link(&clean.join("loop"), &clean);
-    let run = opted_in_check(&work, &config, &clean, &[]);
-    assert_eq!(run.code, 0, "{}", run.out);
-
-    // Two folders down, with a plain and a URL extraheader ...
-    let tools = clean.join("deps").join("tools");
-    let tools_config = token_checkout(&tools);
-    git(&tools, &["config", "http.https://github.com/.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    refused(&work, &config, &clean, &[], &tools_config);
-    // ... and in a file its .git/config includes, whatever the condition.
-    let tools_creds = work.path("tools-creds.config");
-    credential_config(&tools_creds, None);
-    git(&tools, &["config", "--unset-all", "http.extraheader"]);
-    git(&tools, &["config", "--unset-all", "http.https://github.com/.extraheader"]);
-    git(&tools, &["config", ELSEWHERE, &slashed(&tools_creds)]);
-    refused(&work, &config, &clean, &[], "tools-creds.config");
-    fs::remove_dir_all(clean.join("deps")).unwrap();
-
-    // Three folders down: `path: .github/actions/<repo>`.
-    let action = clean.join(".github").join("actions").join("x");
-    let action_config = token_checkout(&action);
-    refused(&work, &config, &clean, &[], &action_config);
-    fs::remove_dir_all(clean.join(".github")).unwrap();
-
-    // A link the pull request committed (`tools` to a folder outside the
-    // workspace), the checkout three folders below where it leads.
-    let outside = work.path("outside");
-    let deep_config = token_checkout(&outside.join("a").join("b").join("c"));
-    dir_link(&clean.join("tools"), &outside);
-    refused(&work, &config, &clean, &[], &deep_config);
-    remove_link(&clean.join("tools"));
-
-    // A `.git` file points to the folder whose config counts: a worktree
-    // (whose config is the one commondir names) ...
     let shared = checkout(&work, "shared");
-    let shared_config = token_checkout(&shared);
-    git(&shared, &["worktree", "add", "-q", &slashed(&clean.join("wt")), "-b", "wt"]);
-    refused(&work, &config, &clean, &[], &shared_config);
-    git(&shared, &["worktree", "remove", "--force", &slashed(&clean.join("wt"))]);
-    // ... or a submodule, relative to the folder that holds the .git file.
-    let modules = clean.join(".git").join("modules").join("sub");
-    git(&clean, &["init", "-q", "--bare", &slashed(&modules)]);
-    git(&clean, &["--git-dir", &slashed(&modules), "config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
-    fs::create_dir_all(clean.join("sub")).unwrap();
-    fs::write(clean.join("sub").join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
-    refused(&work, &config, &clean, &[], &named(&modules.join("config")));
+    git(&shared, &["config", "http.extraheader", &format!("AUTHORIZATION: basic {TOKEN}")]);
+    let wt = work.path("wt");
+    git(&shared, &["worktree", "add", "-q", &slashed(&wt), "-b", "wt"]);
+    refused(&work, &config, &wt, &[], &named(&shared.join(".git").join("config")));
 
-    // A .git file or a commondir that says nothing stops the check.
-    fs::write(clean.join("sub").join(".git"), "not a pointer\n").unwrap();
-    let run = opted_in_check(&work, &config, &clean, &[]);
+    let pointer = work.path("pointer");
+    fs::create_dir_all(&pointer).unwrap();
+    fs::write(pointer.join(".git"), "not a pointer\n").unwrap();
+    let run = opted_in_check(&work, &config, &pointer, &[]);
     assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("modern-tara:") && run.out.contains("does not name a gitdir") && run.out.contains("--name-only"), "{}", run.out);
-    fs::write(clean.join("sub").join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
-    git(&clean, &["--git-dir", &slashed(&modules), "config", "--unset-all", "http.extraheader"]);
-    fs::write(modules.join("commondir"), "\n").unwrap();
-    let run = opted_in_check(&work, &config, &clean, &[]);
-    assert_eq!(run.code, 2, "{}", run.out);
-    assert!(run.out.contains("modern-tara:") && run.out.contains("commondir is empty") && run.out.contains("--name-only"), "{}", run.out);
+    assert!(run.out.contains("modern-tara:") && run.out.contains("did not run") && run.out.contains("--name-only"), "{}", run.out);
 }
 
 #[test]
