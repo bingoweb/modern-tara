@@ -1207,8 +1207,12 @@ job, so for v6 and later the check is complete. A second checkout made with
 `actions/checkout` v4 or v5 (`path: tools`) keeps its token in its own
 `.git/config`, which this check does not look at: every such checkout must
 set `persist-credentials: false`. The stop names the file, never what it
-holds. A malformed config or include stops the action too (exit 2) rather
-than call it clean. It does not detect a token in a remote's
+holds. A malformed config or include, or a checkout git refuses to open
+(dubious ownership: add `safe.directory`), stops the action too (exit 2)
+rather than call it clean. It reads the configs git itself reads under the
+job's environment, so a token left where a job-level `GIT_DIR`,
+`GIT_CONFIG_NOSYSTEM` or `GIT_CONFIG_GLOBAL` points git away from is not
+seen. It does not detect a token in a remote's
 URL (`remote.<name>.url`) or in `url.<base>.insteadOf`, includes in
 `.git/config.worktree`, or a credential helper's store (`~/.git-credentials`
 and the like): keep those out of the job yourself. It cannot see
