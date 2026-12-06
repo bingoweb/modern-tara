@@ -1268,7 +1268,7 @@ scan in a git repository with an older git stops with exit 2 and says so.
 Install or repair the set for the current user (both scripts read
 `tools.toml` and leave a tool alone when it is already at its version):
 
-- Windows: `scripts/install-tools.ps1` (PowerShell 7.4+): the ruff and
+- Windows: `scripts/install-tools.ps1` (PowerShell 7.6 LTS or newer): the ruff and
   ast-grep release archives for the platform from GitHub, SHA-256 checked,
   executables into `~/.local/bin` (`-BinDir`); PSScriptAnalyzer through
   `Save-PSResource -AsNupkg` into a temp folder, SHA-256 checked, then
@@ -1315,7 +1315,7 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 |---|---|---|
 | `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.7.0 or newer: older releases do not fail the gate when `--stacks` leaves out a stack the change touches, so a green run would be false; the action refuses an older tag with that reason |
 | `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
-| `args` | none | more `scan` arguments, split on spaces; with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
+| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `waivers` and `allow-skipped` inputs instead of those options (`--range` and `--json` in `args` stop the action with exit 2, because scan refuses a repeated option); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
 | `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
 | `allow-skipped` | none, so a skipped stack, an unscanned file or a touched stack `--stacks` leaves out fails the gate | passed as `--allow-skipped` |
 | `allow-pull-request-target` | `false` | `true` lets the action run under `pull_request_target`; read [pull_request_target](#pull_request_target) first |
@@ -1539,13 +1539,39 @@ commit on `main`. `.github/workflows/release.yml` checks both first (job
 `verify`), runs ci.yml on the tagged commit (job `ci`), and only then builds
 `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` and uploads
 `modern-tara-<target>.zip` (executable, `js/` without `node_modules`,
-`rules/`, `ps/`, `scripts/`, `sgconfig.yml`, `tools.toml`, `LICENSE`) and
+`rules/`, `ps/`, `scripts/install-tools.*`, `sgconfig.yml`, `tools.toml`,
+`LICENSE`; the maintainers' `scripts/retain.ps1` and `scripts/package.ps1` are
+not in it) and
 `SHA256SUMS`. Each build job unpacks its own zip the way a user does
 (Expand-Archive, unzip) and runs `modern-tara --version` from it, outside the
 checkout: it must print the tag's version and find its home and a readable
 `tools.toml` in the unpacked folder. The build jobs have read-only
 permissions and hand the zips over as a workflow artifact; a separate
 `attest` job checks them against their SHA-256 lines, attests their build
-provenance and publishes the release; a last job (`retain`) keeps the newest
-five stable releases by version and deletes the older ones with their tags,
-and any pre-release that is not newer than the newest stable one.
+provenance, and makes the release in three steps: it is created as a draft
+with every asset, checked to hold exactly `SHA256SUMS` and both zips, and only
+then published. The repository uses immutable releases: once published, a
+release's assets and tag cannot change and the tag name cannot be used again,
+so nothing is published before it is complete. A tag with a `-`
+(`v1.2.3-rc.1`) is published as a pre-release (`--prerelease`); any other tag
+is a stable release.
+
+A last job (`retain`, one at a time: concurrency group `release-retain`) keeps
+the newest five stable releases by version (semantic version order, not by
+date) and deletes the older ones with their tags, and the pre-releases that
+are older than the newest stable one. Drafts, tags that are not
+`v<major>.<minor>.<patch>[-<pre-release>]` in ASCII (a capital `V`, a `+build`
+suffix) and the tag being released are never deleted. A deleted tag name
+cannot be reused, so a pin to a deleted release must move up. Run with
+`-DryRun`, `scripts/retain.ps1` prints what would be deleted and deletes
+nothing (`-ReleasesJson <file> -DryRun -Current <tag>`).
+
+Re-running the workflow for a tag is safe. If the tag's release is already
+published with `SHA256SUMS` and both zips, the `attest` job skips attesting,
+creating and publishing and succeeds (a rebuild would not give the same zips,
+and a published release cannot change); a published release that lacks an
+asset fails the job. If an earlier run died before publishing, its draft
+release is deleted first and a new one is made, so the tag never ends up with
+two releases. The `action` job of ci.yml tests the newest stable published
+release, looked up at run time, so the retention can never delete the version
+it tests.

@@ -5,18 +5,22 @@ Picks the GitHub releases to delete and, without -DryRun, deletes them.
 
 .DESCRIPTION
 Reads the output of `gh release list --limit 200 --json tagName,isPrerelease,isDraft`.
-Stable tags (v1.2.3) are ordered by their numbers, never by text or date; the newest
--Keep of them stay and the older ones are deleted. Pre-releases (v1.2.3-rc.1) whose
-base version is not newer than the newest stable release are deleted too. Drafts and
-tags of any other form are never touched. With fewer than -Keep stable releases
-nothing is deleted. The tags to delete are written one per line. Malformed JSON or
--Keep below 1 stops with exit code 2.
+Tags are v<major>.<minor>.<patch>[-<pre-release>] in ASCII (a capital V, a build
+suffix or anything else is never touched) and are ordered as semantic versions
+by PowerShell's [semver], never by text or date. The newest -Keep stable
+releases stay and the older ones are deleted. A pre-release is deleted when it is
+older than the newest stable release. Drafts and tags of any other form are never
+touched. With fewer than -Keep stable releases nothing is deleted. The tag in
+-Current (the release being made) is never deleted: it is dropped from the
+list with a warning on stderr. The tags to delete are written one per line.
+Malformed JSON or -Keep below 1 stops with exit code 2.
 #>
 [CmdletBinding()]
 param(
     [int]$Keep = 5,
     [Parameter(Mandatory)][string]$ReleasesJson,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$Current = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,32 +46,34 @@ foreach ($r in $releases) {
         Stop-Refused 'every release needs a string tagName and boolean isDraft and isPrerelease'
     }
     if ($r.isDraft) { continue }
-    if (-not $r.isPrerelease -and $r.tagName -match '^v(\d+)\.(\d+)\.(\d+)$') {
-        $stable.Add([pscustomobject]@{ Tag = $r.tagName; Key = @([bigint]$Matches[1], [bigint]$Matches[2], [bigint]$Matches[3]) })
-    } elseif ($r.isPrerelease -and $r.tagName -match '^v(\d+)\.(\d+)\.(\d+)-.+$') {
-        $pre.Add([pscustomobject]@{ Tag = $r.tagName; Key = @([bigint]$Matches[1], [bigint]$Matches[2], [bigint]$Matches[3]) })
+    # Case-sensitive and ASCII only, before [semver] sees the text. [semver] reads
+    # 01.2.3 as 1.2.3, so a number with a leading zero is not matched here.
+    if ($r.tagName -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$') { continue }
+    $version = $null
+    if (-not [semver]::TryParse($r.tagName.Substring(1), [ref]$version)) { continue }
+    $entry = [pscustomobject]@{ Tag = $r.tagName; Version = $version }
+    if (-not $r.isPrerelease -and -not $version.PreReleaseLabel) {
+        $stable.Add($entry)
+    } elseif ($r.isPrerelease -and $version.PreReleaseLabel) {
+        $pre.Add($entry)
     }
-}
-
-function Compare-Key($a, $b) {
-    for ($i = 0; $i -lt 3; $i++) {
-        $c = $a[$i].CompareTo($b[$i])
-        if ($c -ne 0) { return $c }
-    }
-    0
 }
 
 if ($stable.Count -lt $Keep) { return }
 
-$sorted = @($stable | Sort-Object -Property { $_.Key[0] }, { $_.Key[1] }, { $_.Key[2] } -Descending)
-$newest = $sorted[0].Key
+$sorted = @($stable | Sort-Object -Property Version -Descending)
+$newest = $sorted[0].Version
 $doomed = [System.Collections.Generic.List[string]]::new()
 foreach ($s in ($sorted | Select-Object -Skip $Keep)) { $doomed.Add($s.Tag) }
 foreach ($p in $pre) {
-    if ((Compare-Key $p.Key $newest) -le 0) { $doomed.Add($p.Tag) }
+    if ($p.Version -lt $newest) { $doomed.Add($p.Tag) }
 }
 
 foreach ($tag in ($doomed | Select-Object -Unique)) {
+    if ($Current -and $tag -ceq $Current) {
+        [Console]::Error.WriteLine("retain: warning: $tag is the release being made and is kept although the rules select it")
+        continue
+    }
     Write-Output $tag
     if (-not $DryRun) {
         gh release delete $tag --cleanup-tag --yes | Out-Host

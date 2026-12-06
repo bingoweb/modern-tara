@@ -1,6 +1,7 @@
 #Requires -Version 7.4
 # Builds the release zip: the executable next to js/ (without node_modules),
-# rules/, ps/, scripts/, sgconfig.yml, tools.toml and LICENSE. release.yml
+# rules/, ps/, scripts/install-tools.* (not the maintainers' retain.ps1 and
+# package.ps1), sgconfig.yml, tools.toml and LICENSE. release.yml
 # ships this zip and ci.yml tests it, so both get the same layout.
 #
 #   scripts/package.ps1 -Binary target/release/modern-tara -Zip dist/modern-tara-x86_64-unknown-linux-gnu.zip -Stage $env:RUNNER_TEMP/stage
@@ -21,13 +22,16 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 $binary = (Get-Item -LiteralPath $Binary).FullName
-$zip = [IO.Path]::GetFullPath($Zip)
-$stage = [IO.Path]::GetFullPath($Stage)
+$zip = [IO.Path]::GetFullPath($Zip, $PWD.ProviderPath)
+$stage = [IO.Path]::GetFullPath($Stage, $PWD.ProviderPath)
 
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -LiteralPath $binary -Destination $stage
-foreach ($d in 'rules', 'ps', 'scripts') { Copy-Item -LiteralPath (Join-Path $root $d) -Destination (Join-Path $stage $d) -Recurse }
+foreach ($d in 'rules', 'ps') { Copy-Item -LiteralPath (Join-Path $root $d) -Destination (Join-Path $stage $d) -Recurse }
+# Only what users run; retain.ps1 and this script are for the maintainers.
+$scripts = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts')
+Get-ChildItem -LiteralPath (Join-Path $root 'scripts') -Filter 'install-tools.*' | Copy-Item -Destination $scripts
 $js = New-Item -ItemType Directory -Path (Join-Path $stage 'js')
 Get-ChildItem -LiteralPath (Join-Path $root 'js') -Force | Where-Object Name -NE 'node_modules' | Copy-Item -Destination $js -Recurse
 foreach ($f in 'sgconfig.yml', 'tools.toml', 'LICENSE') { Copy-Item -LiteralPath (Join-Path $root $f) -Destination $stage }

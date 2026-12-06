@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   args:
-    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python`). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
+    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python` or `--repo <dir>`). The action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself; use the range, waivers and allow-skipped inputs instead (`--range` and `--json` in args stop the action with exit 2). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
     required: false
     default: ""
   allow-skipped:
@@ -148,6 +148,10 @@ runs:
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
+        # The scan step passes these itself; repeated in args, scan would stop with exit 2 (repeated option).
+        if ($env:MT_ARGS -match '(^|\s)--(range|json)(\s|=|$)') {
+          throw 'modern-tara: the action passes --range, --json, --gate, --waivers and --allow-skipped to scan itself; use the inputs (range, waivers, allow-skipped) instead of putting them in args'
+        }
         $hint = 'use actions/checkout with fetch-depth: 0 (and, for a private repository, a token that can read it)'
         if ($env:MT_TEST_EVENT) {
           $e = Get-Content -LiteralPath $env:MT_TEST_EVENT -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
@@ -422,7 +426,7 @@ runs:
           $extra += @('--waivers', $env:MT_WAIVERS)
         }
         if ($env:MT_ALLOW_SKIPPED) { $extra += @('--allow-skipped', $env:MT_ALLOW_SKIPPED) }
-        & $env:MT_EXE scan --repo . @scope --gate --json $report @extra 2> $summary
+        & $env:MT_EXE scan @scope --gate --json $report @extra 2> $summary
         $code = $LASTEXITCODE
         $text = Get-Content -LiteralPath $summary -Raw -Encoding utf8
         if ($null -eq $text) { $text = '' }

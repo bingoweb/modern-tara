@@ -294,13 +294,27 @@ jobs:
           MT_ORIGIN: ${{ steps.repo.outputs.origin }}
           MT_SHA: ${{ steps.repo.outputs.b }}
         run: '& (Join-Path $env:RUNNER_TEMP "mt-checkout.ps1") -Sha $env:MT_SHA -Branch main'
+      # The newest stable release at run time: release.yml keeps the newest five and deletes
+      # older ones with their tags, so a fixed tag here would one day be gone.
+      - name: Newest published release
+        id: newest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release list --repo bingoweb/modern-tara --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "no stable release found (got '$tag')" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Action, published release
         id: release
         continue-on-error: true
         uses: ./mt
         with:
-          # A release that release.yml still keeps (the newest five stable ones).
-          version: v0.8.0
+          version: ${{ steps.newest.outputs.tag }}
           test-event: ${{ runner.temp }}/events/normal.json
       - name: Check, published release
         shell: pwsh

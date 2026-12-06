@@ -4,9 +4,10 @@ on:
   push:
     tags: ["v*"]
 
-# Each job asks for what it needs. In the attest job, the only one that can write,
-# the token reaches actions/attest (its default github-token input) and
-# the `gh` step.
+# Each job asks for what it needs. Two jobs can write: attest (contents: write, which
+# its `gh` steps use to create and publish the release and to remove drafts; there the
+# token also reaches actions/attest, its default github-token input) and retain
+# (contents: write, to delete old releases and their tags).
 permissions: {}
 
 jobs:
@@ -141,19 +142,49 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # A re-run of this workflow (a failed retain, a flaky step) meets what the first
+      # run left. With immutable releases, a published release's assets and tag cannot
+      # change and the tag name cannot be used again, and a rebuild would not give the
+      # same zips anyway. So a published release for this tag that has every asset is the
+      # finished result: the steps that attest, create and publish are skipped and the job
+      # succeeds. One without every asset cannot be repaired, so it fails the job.
+      - name: Release already published?
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
+        run: |
+          set -euo pipefail
+          count="$(gh api "repos/$GH_REPO/releases" --paginate | jq -s --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag and (.draft | not))] | length')"
+          if [ "$count" -eq 0 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          have="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '[.assets[].name] | sort | join(" ")')"
+          want="$(printf '%s\n' $EXPECTED_ASSETS | sort | paste -sd ' ')"
+          if [ "$have" != "$want" ]; then
+            echo "release $GITHUB_REF_NAME is already published with assets '$have', expected '$want'; a published release cannot be changed" >&2
+            exit 1
+          fi
+          echo "release $GITHUB_REF_NAME is already published with every asset; nothing to do"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      - if: steps.existing.outputs.published != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: modern-tara-*
           merge-multiple: true
           path: dist
       - name: SHA256SUMS
+        if: steps.existing.outputs.published != 'true'
         run: |
           cd dist
           cat modern-tara-*.zip.sha256 > SHA256SUMS
           rm modern-tara-*.zip.sha256
           sha256sum -c SHA256SUMS
       # No predicate input: SLSA build provenance, as attest-build-provenance made.
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - if: steps.existing.outputs.published != 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/modern-tara-*.zip
       # The repository uses immutable releases: once published, a release's assets and its
@@ -161,8 +192,25 @@ jobs:
       # --cleanup-tag` still works (the retention job below). So the release is created as
       # a draft with every asset, checked, and only then published.
       # Source: docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases
+      # A draft is the only thing that can be removed and made again, so a draft that an
+      # earlier run left for this tag (it died before Publish) is deleted first; otherwise
+      # `gh release create` would add a second release for the same tag. A published
+      # release is never touched here: that case ended above.
+      - name: Remove drafts left by an earlier run
+        if: steps.existing.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/$GH_REPO/releases" --paginate | jq -sr --arg tag "$GITHUB_REF_NAME" '.[][] | select(.draft and .tag_name == $tag) | .id')"
+          for id in $ids; do
+            echo "deleting draft release $id of $GITHUB_REF_NAME"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
       # A tag with a `-` (v1.2.3-rc.1) is a pre-release.
       - name: Release (draft)
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -173,6 +221,7 @@ jobs:
           esac
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}" dist/modern-tara-*.zip dist/SHA256SUMS
       - name: Draft has every asset
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -185,6 +234,7 @@ jobs:
             exit 1
           fi
       - name: Publish
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -200,6 +250,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    # Two tags pushed close together must not delete from lists that miss each other.
+    concurrency:
+      group: release-retain
+      cancel-in-progress: false
     env:
       KEEP_STABLE_RELEASES: "5"
       GH_TOKEN: ${{ github.token }}
@@ -216,4 +270,5 @@ jobs:
         run: |
           gh release list --limit 200 --json tagName,isPrerelease,isDraft > $env:RELEASES_JSON
           if ($LASTEXITCODE -ne 0) { throw "gh release list failed ($LASTEXITCODE)" }
-          ./scripts/retain.ps1 -Keep ([int]$env:KEEP) -ReleasesJson $env:RELEASES_JSON
+          # -Current: the release this run made is never deleted, whatever the list says.
+          ./scripts/retain.ps1 -Keep ([int]$env:KEEP) -ReleasesJson $env:RELEASES_JSON -Current $env:GITHUB_REF_NAME

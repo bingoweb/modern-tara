@@ -1547,7 +1547,9 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     );
     let got = args(&run);
     let report = work.path("runner").join("modern-tara.json").display().to_string();
-    assert_eq!(&got[..3], ["scan", "--repo", "."], "{got:?}");
+    // `.` is scan's own default, so a user's `--repo <dir>` in `args` cannot be a repeated option.
+    assert_eq!(got[0], "scan", "{got:?}");
+    assert!(!got.iter().any(|a| a == "--repo"), "{got:?}");
     assert!(has(&got, &["--range", &format!("{a}..{b}")]), "{got:?}");
     assert!(has(&got, &["--stacks", "rust,python", "--quiet"]), "{got:?}");
     assert!(has(&got, &["--waivers", "waivers.toml"]), "{got:?}");
@@ -1568,6 +1570,48 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     let run = scan(&work, &origin, &[("MT_EXE", &exe), ("MT_BEFORE", ZEROS), ("MT_WAIVERS", "missing.toml")]);
     assert_eq!(run.code, 2, "{}", run.out);
     assert!(run.out.contains("waivers file 'missing.toml' not found"), "{}", run.out);
+}
+
+/// A user's `--repo <dir>` in `args` reaches `scan` once, not next to an
+/// option of the action's own.
+#[test]
+fn a_repo_option_in_args_is_passed_once() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    commit(&origin, "b");
+    let exe = echo_stub(&work);
+    let run = scan(&work, &origin, &[("MT_EXE", &exe.display().to_string()), ("MT_BEFORE", &a), ("MT_ARGS", "--repo sub")]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let got: Vec<String> = fs::read_to_string(work.path("args.txt")).unwrap().split_whitespace().map(str::to_string).collect();
+    assert_eq!(got.iter().filter(|a| *a == "--repo").count(), 1, "{got:?}");
+    assert!(got.windows(2).any(|w| w == ["--repo", "sub"]), "{got:?}");
+}
+
+/// `--range` and `--json` are the action's own: in `args` they would repeat the
+/// option scan already gets (exit 2 from clap), so the range step says so first.
+#[test]
+fn range_and_json_in_args_are_refused_before_anything_runs() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    for args in ["--range a..b", "--stacks rust --range=a..b", "--json out.json", "--json=out.json"] {
+        let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", args)]);
+        assert_eq!(run.code, 2, "{args}: {}", run.out);
+        assert!(run.out.contains("use the inputs"), "{args}: {}", run.out);
+        assert!(run.out.contains("--range, --json, --gate"), "{args}: {}", run.out);
+    }
+    // Similar names are other options.
+    let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", "--range-x --jsonx")]);
+    assert_eq!(run.code, 0, "{}", run.out);
 }
 
 const INSTALL: &str = "Install the pinned tools";
@@ -1951,7 +1995,7 @@ fn install_scripts_have_download_timeouts() {
 
 /// `scripts/package.ps1` is the one place that lays out the release zip
 /// (release.yml ships it, ci.yml tests it): the executable, js/ without
-/// `node_modules`, rules/, ps/, scripts/ and three files, all at the top.
+/// `node_modules`, rules/, ps/, the two install scripts and three files, all at the top.
 #[test]
 fn package_script_lays_out_the_release_zip() {
     if !available() {
@@ -1990,12 +2034,14 @@ fn package_script_lays_out_the_release_zip() {
         "rules/",
         "ps/",
         "scripts/install-tools.sh",
-        "scripts/package.ps1",
+        "scripts/install-tools.ps1",
     ] {
         let found = if want.ends_with('/') { names.iter().any(|n| n.starts_with(want)) } else { names.iter().any(|n| n == want) };
         assert!(found, "{want} is not in the zip: {names:?}");
     }
     assert!(!names.iter().any(|n| n.contains("node_modules") || n.contains("stale.txt")), "{names:?}");
+    // The maintainers' own scripts (release retention, this packaging) are not for users.
+    assert!(!names.iter().any(|n| n.ends_with("retain.ps1") || n.ends_with("package.ps1")), "{names:?}");
 }
 
 /// A failed download names the release and the URL, and for an action used at
@@ -2301,4 +2347,120 @@ fn retain_refuses_malformed_json_and_a_bad_keep() {
         assert_eq!(code, 2, "Keep {keep}");
         assert!(tags.is_empty(), "{tags:?}");
     }
+}
+
+/// A stand-in `gh` first on PATH: it appends its arguments to the file named by
+/// `MT_GH_LOG` and fails with exit 3 when its third argument is `MT_GH_FAIL`
+/// (`gh release delete <tag> ...`).
+fn fake_gh(work: &Work) -> PathBuf {
+    let dir = work.path("fake-gh");
+    fs::create_dir_all(&dir).unwrap();
+    if cfg!(windows) {
+        fs::write(dir.join("gh.cmd"), "@echo %*>>\"%MT_GH_LOG%\"\r\n@if \"%~3\"==\"%MT_GH_FAIL%\" exit /b 3\r\n@exit /b 0\r\n").unwrap();
+    } else {
+        let path = dir.join("gh");
+        fs::write(&path, "#!/bin/sh\necho \"$*\" >> \"$MT_GH_LOG\"\n[ -n \"$MT_GH_FAIL\" ] && [ \"$3\" = \"$MT_GH_FAIL\" ] && exit 3\nexit 0\n").unwrap();
+        assert!(Command::new("chmod").arg("0755").arg(&path).status().expect("chmod").success());
+    }
+    dir
+}
+
+/// Runs `scripts/retain.ps1` without `-DryRun` against the fake `gh`: the exit
+/// code, the tags it wrote, its stderr and each `gh` call.
+fn retain_live(json: &str, extra: &[&str], fail_tag: &str) -> (i32, Vec<String>, String, Vec<String>) {
+    let work = Work::new();
+    let file = work.path("releases.json");
+    fs::write(&file, json).unwrap();
+    let log = work.path("gh-calls.txt");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join("retain.ps1");
+    let out = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(&script)
+        .arg("-ReleasesJson")
+        .arg(&file)
+        .args(extra)
+        .env("PATH", prepend_path(&fake_gh(&work)))
+        .env("MT_GH_LOG", &log)
+        .env("MT_GH_FAIL", fail_tag)
+        .output()
+        .expect("pwsh");
+    let lines = |text: &str| -> Vec<String> { text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect() };
+    let calls = fs::read_to_string(&log).map_or_default(|t| lines(&t));
+    (out.status.code().unwrap_or(-1), lines(&String::from_utf8_lossy(&out.stdout)), String::from_utf8_lossy(&out.stderr).into_owned(), calls)
+}
+
+fn eight_stable() -> String {
+    releases(&stable(&["v1.5.0", "v1.0.0", "v1.7.0", "v1.2.0", "v1.1.0", "v1.6.0", "v1.4.0", "v1.3.0"]))
+}
+
+#[test]
+fn retain_deletes_each_tag_with_gh_release_delete() {
+    if !available() {
+        return;
+    }
+    let (code, _, err, mut calls) = retain_live(&eight_stable(), &[], "");
+    assert_eq!(code, 0, "{err}");
+    calls.sort();
+    assert_eq!(calls, ["release delete v1.0.0 --cleanup-tag --yes", "release delete v1.1.0 --cleanup-tag --yes", "release delete v1.2.0 --cleanup-tag --yes"]);
+}
+
+#[test]
+fn retain_stops_at_the_first_failed_delete() {
+    if !available() {
+        return;
+    }
+    // The newest of the doomed go first: v1.2.0, v1.1.0, v1.0.0. gh fails on v1.1.0.
+    let (code, tags, _, calls) = retain_live(&eight_stable(), &[], "v1.1.0");
+    assert_ne!(code, 0);
+    assert_eq!(tags, ["v1.2.0", "v1.1.0"]);
+    assert_eq!(calls, ["release delete v1.2.0 --cleanup-tag --yes", "release delete v1.1.0 --cleanup-tag --yes"]);
+}
+
+#[test]
+fn retain_never_deletes_the_current_tag() {
+    if !available() {
+        return;
+    }
+    let (code, tags, err, calls) = retain_live(&eight_stable(), &["-Current", "v1.1.0"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("v1.1.0 is the release being made"), "{err}");
+    assert_eq!(tags, ["v1.2.0", "v1.0.0"]);
+    assert!(!calls.iter().any(|c| c.contains("v1.1.0")), "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    // The dry run agrees.
+    let (code, tags, _) = retain(&eight_stable(), &["-Current", "v1.1.0"]);
+    assert_eq!(code, 0);
+    assert_eq!(tags, ["v1.2.0", "v1.0.0"]);
+}
+
+#[test]
+fn retain_orders_prereleases_as_semantic_versions() {
+    if !available() {
+        return;
+    }
+    let mut items = stable(&["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.10.0"]);
+    for tag in ["v1.10.0-rc.10", "v1.10.0-rc.2", "v1.10.0-alpha", "v1.10.1-rc.2", "v1.10.1-rc.10", "v1.9.9-rc.1"] {
+        items.push((tag, true, false));
+    }
+    let (code, mut tags, err) = retain(&releases(&items), &[]);
+    assert_eq!(code, 0, "{err}");
+    tags.sort();
+    // Below v1.10.0, the newest stable: its own pre-releases and those of older versions.
+    // The pre-releases of v1.10.1 are newer and stay.
+    assert_eq!(tags, ["v1.10.0-alpha", "v1.10.0-rc.10", "v1.10.0-rc.2", "v1.9.9-rc.1"]);
+}
+
+#[test]
+fn retain_leaves_tags_that_are_not_plain_ascii_versions_alone() {
+    if !available() {
+        return;
+    }
+    let mut items = stable(&["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.5.0"]);
+    for tag in ["V0.0.1", "V1.2.3", "v01.2.3", "v0.0.2+build", "v\u{ff11}.0.0", "v1.0.0-"] {
+        items.push((tag, false, false));
+    }
+    items.push(("V0.0.3-rc.1", true, false));
+    let (code, tags, err) = retain(&releases(&items), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(tags, ["v1.0.0"]);
 }

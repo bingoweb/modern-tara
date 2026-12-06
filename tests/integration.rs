@@ -2465,6 +2465,46 @@ fn a_closed_stdout_or_stderr_is_no_panic() {
     assert_eq!(child.wait().unwrap().code(), Some(2), "stderr closed");
 }
 
+/// A scan whose reader went away is no panic (101) and no failed scan (2): the
+/// result is the gate's own, 0 or 1.
+#[test]
+fn a_scan_with_stdout_closed_ends_with_the_gates_code() {
+    use std::process::Stdio;
+    let r = notes_repo("cli-closed-stdout");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .args(["scan", "--all-lines", "--quiet", "--repo"])
+        .arg(&r.0)
+        .env("MODERN_TARA_CACHE", cache_for(&r.0))
+        .env("MODERN_TARA_HOME", own_home())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let code = out.status.code();
+    assert!(matches!(code, Some(0 | 1)), "{code:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Any other failed write to stdout (here, a full disk) is exit 2 with a message.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scan_that_cannot_write_to_stdout_is_exit_2() {
+    let r = notes_repo("cli-full-stdout");
+    let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .args(["scan", "--all-lines", "--quiet", "--repo"])
+        .arg(&r.0)
+        .env("MODERN_TARA_CACHE", cache_for(&r.0))
+        .env("MODERN_TARA_HOME", own_home())
+        .stdout(full)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot write to stdout"), "{stderr}");
+}
+
 /// `--version` warns about a tool that differs from the pin, and still exits 0.
 #[test]
 fn version_warns_when_a_tool_differs_from_tools_toml() {
