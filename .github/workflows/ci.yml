@@ -129,7 +129,8 @@ jobs:
             git -C $author commit -q -m $Path
             git -C $author rev-parse HEAD
           }
-          $red = "import os.path`n`nprint(os.path.join(`"a`", `"b`"))`n"
+          # ruff UP018 (str("a") -> "a") has a safe fix, so it stays high-confidence.
+          $red = "print(str(`"a`"))`n"
           $a = Add-Commit 'notes.md' "a`n"
           [IO.File]::WriteAllText((Join-Path $author 'ok.py'), "print(`"ok`")`n")
           [IO.File]::WriteAllText((Join-Path $author 'web.mjs'), "export const x = 1;`n")
