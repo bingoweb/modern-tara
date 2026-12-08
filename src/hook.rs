@@ -735,6 +735,13 @@ mod tests {
         append(&path, "one\n");
         let kept = (path.with_added_extension("1").exists(), fs::read(&path).unwrap().ends_with(b"one\n"));
         drop(held);
+        // A child process another test thread forks in this moment holds a
+        // copy of the descriptor, and with it the lock, until it execs (seen
+        // once on Linux CI): wait until the OS has let go, as a real hook would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while copy::lock_file(&path.with_added_extension("lock")).is_err() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         append(&path, "two\n");
         let moved = (fs::read_to_string(&path).unwrap(), path.with_added_extension("1").exists());
         let _ = fs::remove_dir_all(&dir);
