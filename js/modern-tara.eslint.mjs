@@ -1,10 +1,16 @@
 // Flat ESLint config owned by modern-tara: modernizer rules only, built per
 // run for the files of the temp copy. Never merged with a repository config.
 
-import esx from 'eslint-plugin-es-x';
 import unicorn from 'eslint-plugin-unicorn';
-import tseslint from 'typescript-eslint';
-import typescript from 'typescript';
+
+// typescript-eslint (which loads TypeScript) and eslint-plugin-es-x are the
+// slowest imports here, about 1.7 s and 0.4 s: loadFor() imports each only
+// when a file needs it, so the hook on a .js file under a recent Node floor
+// skips both.
+let tseslint;
+let typescript;
+let esx;
+let safePlugin;
 
 // es-x rules come per file from modern-tara (`esx`): only features the
 // engines.node minimum does not ship yet; reported as kind "baseline".
@@ -107,11 +113,13 @@ const falsyLeft = {
   },
 };
 
-/** The rules of the private namespace: SAFE_NULLISH and FALSY_LEFT. */
-const safePlugin = {
-  meta: { name: SAFE_NAMESPACE },
-  rules: { 'prefer-nullish-coalescing': tseslint.plugin.rules['prefer-nullish-coalescing'], 'falsy-left': falsyLeft },
-};
+/** The rules of the private namespace: SAFE_NULLISH and FALSY_LEFT (made once typescript-eslint is loaded). */
+function makeSafePlugin() {
+  return {
+    meta: { name: SAFE_NAMESPACE },
+    rules: { 'prefer-nullish-coalescing': tseslint.plugin.rules['prefer-nullish-coalescing'], 'falsy-left': falsyLeft },
+  };
+}
 // Core rules that move code to an ES2015+ construct. prefer-const is left out:
 // let and const are the same generation, so it is style, not age.
 export const CORE = ['prefer-object-has-own', 'no-var', 'prefer-template', 'object-shorthand'];
@@ -314,13 +322,34 @@ export function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType, kind =
 // frontmatter and client scripts) go to typescript-eslint's parser, plain
 // scripts to espree. Line and column numbers are the component file's own.
 const COMPONENT = {
-  vue: { module: 'vue-eslint-parser', parserOptions: { parser: { ts: tseslint.parser, tsx: tseslint.parser }, ecmaFeatures: { jsx: true } } },
-  svelte: { module: 'svelte-eslint-parser', parserOptions: { parser: { ts: tseslint.parser, typescript: tseslint.parser } } },
-  astro: { module: 'astro-eslint-parser', parserOptions: { parser: tseslint.parser } },
+  vue: { module: 'vue-eslint-parser', parserOptions: () => ({ parser: { ts: tseslint.parser, tsx: tseslint.parser }, ecmaFeatures: { jsx: true } }) },
+  svelte: { module: 'svelte-eslint-parser', parserOptions: () => ({ parser: { ts: tseslint.parser, typescript: tseslint.parser } }) },
+  astro: { module: 'astro-eslint-parser', parserOptions: () => ({ parser: tseslint.parser }) },
 };
 
-/** The parsers of the component kinds among `files`, loaded only when such a file is there. */
-export async function componentParsers(files) {
+// A component may hold `<script lang="ts">`, so its kind needs
+// typescript-eslint. es-x runs only on a file whose list of es-x rules (from
+// its engines.node floor) is not empty; components and .ts files get none.
+const needsTsEslint = (f) => Boolean(f.ts || COMPONENT[f.kind]);
+const needsEsx = (f) => f.esx?.length > 0;
+
+/** `plugins` with es-x added when the group runs es-x rules. */
+function withEsx(plugins, esxList) {
+  return esxList?.length ? { ...plugins, 'es-x': esx } : plugins;
+}
+
+/**
+ * Imports what the config of `files` needs: typescript-eslint and TypeScript,
+ * eslint-plugin-es-x and the parsers of the component kinds, each only when
+ * such a file is there. Returns the component parsers for {@link buildConfig}.
+ */
+export async function loadFor(files) {
+  if (!tseslint && files.some(needsTsEslint)) {
+    typescript = (await import('typescript')).default;
+    tseslint = (await import('typescript-eslint')).default;
+    safePlugin = makeSafePlugin();
+  }
+  if (!esx && files.some(needsEsx)) esx = (await import('eslint-plugin-es-x')).default;
   const parsers = {};
   for (const kind of new Set(files.map((f) => f.kind))) {
     if (COMPONENT[kind]) parsers[kind] = await import(COMPONENT[kind].module);
@@ -330,9 +359,11 @@ export async function componentParsers(files) {
 
 /**
  * @param files {{path: string, kind?: string, sourceType: string, typeAware: boolean, ts: boolean, cjs?: boolean}[]}
- * @param parsers what {@link componentParsers} loaded for them
+ * @param parsers what {@link loadFor} loaded for them
  */
 export function buildConfig(root, files, parsers = {}) {
+  if (files.some(needsTsEslint) && !tseslint) throw new Error('typescript-eslint was not loaded for these files (loadFor)');
+  if (files.some(needsEsx) && !esx) throw new Error('eslint-plugin-es-x was not loaded for these files (loadFor)');
   const groups = new Map();
   for (const f of files) {
     const kind = f.kind ?? (f.ts ? 'ts' : 'js');
@@ -352,7 +383,7 @@ export function buildConfig(root, files, parsers = {}) {
     let languageOptions;
     if (component) {
       if (!parsers[kind]) throw new Error(`${component.module} was not loaded for the ${kind} files`);
-      languageOptions = { ecmaVersion: 'latest', sourceType: 'module', parser: parsers[kind], parserOptions: component.parserOptions };
+      languageOptions = { ecmaVersion: 'latest', sourceType: 'module', parser: parsers[kind], parserOptions: component.parserOptions() };
     } else if (ts) {
       languageOptions = {
         parser: tseslint.parser,
@@ -373,7 +404,7 @@ export function buildConfig(root, files, parsers = {}) {
       files: [files],
       ...(kind === 'astro' ? { processor: astroProcessor(parsers.astro) } : {}),
       languageOptions,
-      plugins: ts ? { unicorn, '@typescript-eslint': tseslint.plugin, [SAFE_NAMESPACE]: safePlugin } : { unicorn, 'es-x': esx },
+      plugins: ts ? { unicorn, '@typescript-eslint': tseslint.plugin, [SAFE_NAMESPACE]: safePlugin } : withEsx({ unicorn }, esxList),
       rules,
     });
     if (kind === 'astro') {
@@ -383,7 +414,7 @@ export function buildConfig(root, files, parsers = {}) {
       const block = (name) => (p) => ASTRO_BLOCK.test(p) && name.test(p) && files(p.replace(/[\\/]\d+_[^\\/]+$/, ''));
       const classicRules = { ...rules };
       for (const r of MODULE_ONLY) classicRules[`unicorn/${r}`] = 'off';
-      const plugins = { unicorn, 'es-x': esx };
+      const plugins = withEsx({ unicorn }, esxList);
       config.push(
         { files: [block(/_script\d+\.ts$/i)], languageOptions: { parser: tseslint.parser, sourceType: 'module' }, plugins, rules },
         { files: [block(/_inline\d+\.mjs$/i)], languageOptions: { ecmaVersion: 'latest', sourceType: 'module' }, plugins, rules },

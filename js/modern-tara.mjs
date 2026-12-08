@@ -399,12 +399,14 @@ const COMPONENT_KINDS = new Set(['vue', 'svelte', 'astro']);
 const TS_SCRIPT = /<script\b[^>]*\blang\s*=\s*["']?(ts|tsx|typescript)\b/i;
 
 async function runEslint() {
-  const ts = require('typescript');
+  // TypeScript only where a file has a tsconfig or goes to typescript-eslint
+  // (loadFor imports this same instance), patched before anything reads files.
+  const ts = job.files.some((f) => f.tsconfig || f.ts || COMPONENT_KINDS.has(f.kind)) ? require('typescript') : undefined;
   overlayNodeModules(ts, job.root, job.repo);
   const browserslist = require('browserslist');
   const { ESLint } = await import('eslint');
-  const { astroScan, buildConfig, componentParsers, ruleIds, NULLISH, SAFE_NAMESPACE, SAFE_NULLISH, FALSY_LEFT } = await import('./modern-tara.eslint.mjs');
-  const parsers = await componentParsers(job.files);
+  const { astroScan, buildConfig, loadFor, ruleIds, NULLISH, SAFE_NAMESPACE, SAFE_NULLISH, FALSY_LEFT } = await import('./modern-tara.eslint.mjs');
+  const parsers = await loadFor(job.files);
   const wanted = ruleIds();
   const results = [];
   const kinds = {};
@@ -671,24 +673,27 @@ function cssKeys({ rule, message, unprefixedKey, line, column }, parsed) {
   }
 }
 
+// The PostCSS syntax of each non-CSS stylesheet kind, imported only when a file of it is there.
+const SYNTAX_MODULES = { scss: 'postcss-scss', less: 'postcss-less', html: 'postcss-html' };
+
 async function runStylelint() {
   const stylelint = (await import('stylelint')).default;
   const baselineModule = await import('stylelint-plugin-use-baseline');
   const useBaseline = baselineModule.default ?? baselineModule;
   const { default: config } = await import('./modern-tara.stylelint.mjs');
   const browserslist = require('browserslist');
-  const syntaxes = {
-    scss: (await import('postcss-scss')).default,
-    less: (await import('postcss-less')).default,
-    html: (await import('postcss-html')).default,
-  };
   const postcss = (await import('postcss')).default;
-  const syntaxFor = (file) => {
+  // Only the syntaxes these files use are imported (postcss-html alone takes about 0.3 s).
+  const syntaxKey = (file) => {
     const e = ext(file);
-    if (e === 'scss' || e === 'less') return syntaxes[e];
-    if (COMPONENT_KINDS.has(e) || e === 'html') return syntaxes.html;
+    if (e === 'scss' || e === 'less') return e;
+    if (COMPONENT_KINDS.has(e) || e === 'html') return 'html';
     return undefined;
   };
+  const syntaxes = {};
+  for (const key of new Set(job.files.map((f) => syntaxKey(f.path)))) {
+    if (key) syntaxes[key] = (await import(SYNTAX_MODULES[key])).default;
+  }
   const results = [];
   const rules = new Set();
   const probeCache = new Map();
@@ -772,12 +777,15 @@ async function runStylelint() {
       continue;
     }
     codes.set(f.path, code);
-    const syntax = syntaxFor(f.path);
+    const key = syntaxKey(f.path);
+    const syntax = syntaxes[key];
     const isCss = !syntax;
+    // By the key: a job with no markup file has no syntaxes.html to compare with.
+    const isHtml = key === 'html';
     // postcss-html places a block by lines that a lone CR also ends, PostCSS
     // counts inside it at LF alone. A lone CR is whitespace to CSS and HTML
     // both: as a space the whole file has LF lines (git's), offsets unmoved.
-    if (syntax === syntaxes.html) code = code.replaceAll(LONE_CR, ' ');
+    if (isHtml) code = code.replaceAll(LONE_CR, ' ');
     let parsed;
     try {
       parsed = (syntax ?? postcss).parse(code, { from: abs });
@@ -785,7 +793,7 @@ async function runStylelint() {
     } catch {
       parsed = null; // stylelint reports the syntax error below.
     }
-    if (syntax === syntaxes.html && parsed) {
+    if (isHtml && parsed) {
       // postcss-html drops a <style> whose lang it has no syntax for (stylus, sass): never silently.
       // Not counted: a `<style>` in a comment or in script text (no tag to
       // postcss-html either) and an empty one with `src`/`href` (no code).

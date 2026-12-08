@@ -920,3 +920,85 @@ fn a_missing_component_parser_skips_the_stack() {
     assert!(js["message"].as_str().unwrap().contains("vue-eslint-parser is not installed"), "{v}");
     assert_eq!(out.status.code(), Some(2), "{v}");
 }
+
+/// The hook's time on one file is mostly imports: typescript-eslint (with
+/// TypeScript) loads only for TypeScript and component files, es-x only for a
+/// file with es-x rules to run. Asked of the config module itself, in Node.
+#[test]
+fn heavy_eslint_modules_load_only_for_the_files_that_need_them() {
+    let js = Path::new(env!("CARGO_MANIFEST_DIR")).join("js");
+    if !js.join("node_modules").join("typescript-eslint").is_dir() {
+        assert!(!in_ci(), "the npm set is not installed in js/");
+        eprintln!("npm set not installed: skipped");
+        return;
+    }
+    let probe = r"
+import { createRequire } from 'node:module';
+import path from 'node:path';
+const require = createRequire(import.meta.url);
+const loaded = (name) => Object.keys(require.cache).some((k) => k.includes(`${path.sep}node_modules${path.sep}${name}${path.sep}`));
+const m = await import('./modern-tara.eslint.mjs');
+const plain = [{ path: 'a.js', kind: 'js', ts: false, sourceType: 'module', typeAware: false, esx: [] }];
+await m.loadFor(plain);
+const out = { plain: [loaded('typescript'), loaded('typescript-eslint'), m.buildConfig('/r', plain).some((c) => c.plugins?.['es-x'])] };
+const old = [{ path: 'b.js', kind: 'js', ts: false, sourceType: 'module', typeAware: false, esx: ['es-x/no-regexp-v-flag'] }];
+let threw = false;
+try { m.buildConfig('/r', old); } catch { threw = true; }
+await m.loadFor(old);
+out.esx = [threw, m.buildConfig('/r', old).some((c) => c.plugins?.['es-x'])];
+await m.loadFor([{ path: 'c.ts', kind: 'ts', ts: true, sourceType: 'module', typeAware: false, esx: [] }]);
+out.ts = [loaded('typescript'), loaded('typescript-eslint')];
+console.log(JSON.stringify(out));
+";
+    let out = Command::new("node").args(["--no-warnings", "--input-type=module", "-e", probe]).current_dir(&js).output().expect("node");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).expect("probe JSON");
+    assert_eq!(v["plain"], serde_json::json!([false, false, false]), "a .js file with no es-x rules loads neither module: {v}");
+    assert_eq!(
+        v["esx"],
+        serde_json::json!([true, true]),
+        "loadFor for the plain file left es-x unloaded (buildConfig throws), loadFor for es-x rules loads it: {v}"
+    );
+    assert_eq!(v["ts"], serde_json::json!([true, true]), "a .ts file loads typescript-eslint and TypeScript: {v}");
+    // The driver requires TypeScript itself (for tsconfig files): never for every run.
+    let driver = fs::read_to_string(js.join("modern-tara.mjs")).unwrap();
+    assert!(!driver.contains("const ts = require('typescript');"), "the driver loads TypeScript for every run");
+    assert!(driver.contains("f.tsconfig || f.ts || COMPONENT_KINDS.has(f.kind)) ? require('typescript')"), "the driver's TypeScript condition changed");
+}
+
+/// A `.js` file is the only file of the job under a tsconfig: TypeScript is
+/// still loaded for its `allowJs` view (no `.ts` file asks for it).
+#[test]
+fn a_js_file_alone_under_a_tsconfig_is_linted() {
+    let r = repo(
+        "js-tsconfig",
+        &[
+            ("package.json", MODULE_PACKAGE),
+            ("tsconfig.json", "{ \"compilerOptions\": { \"allowJs\": true, \"checkJs\": true, \"module\": \"nodenext\" } }\n"),
+            ("vite.config.js", "var port = 1;\nexport default { port };\n"),
+        ],
+    );
+    let (code, v, stderr) = scan(&r.0, &["--all-lines", "--gate", "--stacks", "js"]);
+    if !ran(&v, "js") {
+        return;
+    }
+    assert_eq!(unscanned(&v, "js"), vec![], "{v}");
+    assert_eq!(at(&v, "vite.config.js", "no-var"), vec![high(1)], "{v}");
+    assert_eq!(code, 1, "{stderr}");
+}
+
+/// A plain `.css` file is never read as markup, also when no markup file is
+/// in the job: a comment naming `<style lang="stylus">` is CSS text, not an
+/// unscanned block.
+#[test]
+fn a_css_file_alone_is_not_read_as_markup() {
+    let css = "/* moved from <style lang=\"stylus\"> */\np { color: rgba(0, 0, 0, 0.5); }\n";
+    let r = repo("css-alone", &[("package.json", MODULE_PACKAGE), ("a.css", css)]);
+    let (code, v, stderr) = scan(&r.0, &["--all-lines", "--gate", "--stacks", "css"]);
+    if !ran(&v, "css") {
+        return;
+    }
+    assert_eq!(unscanned(&v, "css"), vec![], "{v}");
+    assert_eq!(at(&v, "a.css", "color-function-notation"), vec![high(2)], "{v}");
+    assert_eq!(code, 1, "{stderr}");
+}
