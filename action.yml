@@ -3,7 +3,7 @@ description: Runs modern-tara on the changed lines and stops only on high-confid
 
 inputs:
   version:
-    description: Release tag of modern-tara to run, such as v0.9.0 (0.7.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
+    description: Release tag of modern-tara to run, such as v0.9.1 (0.7.0 or newer). Default is the release this action is used at, by its tag or by the commit of its tag.
     required: false
     default: ""
   range:

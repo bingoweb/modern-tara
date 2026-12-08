@@ -367,7 +367,7 @@ cooldown at once.
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.9.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.9.1", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -1324,10 +1324,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.9.0
+  - uses: bingoweb/modern-tara@v0.9.1
 ```
 
-`@v0.9.0` runs release v0.9.0. `@<sha>`, the full 40-character id of a
+`@v0.9.1` runs release v0.9.1. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -1437,7 +1437,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.9.0
+      - uses: bingoweb/modern-tara@v0.9.1
         with:
           allow-pull-request-target: true
 ```
