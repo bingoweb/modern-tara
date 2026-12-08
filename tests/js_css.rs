@@ -950,7 +950,14 @@ await m.loadFor([{ path: 'c.ts', kind: 'ts', ts: true, sourceType: 'module', typ
 out.ts = [loaded('typescript'), loaded('typescript-eslint')];
 console.log(JSON.stringify(out));
 ";
-    let out = Command::new("node").args(["--no-warnings", "--input-type=module", "-e", probe]).current_dir(&js).output().expect("node");
+    let out = match Command::new("node").args(["--no-warnings", "--input-type=module", "-e", probe]).current_dir(&js).output() {
+        Ok(out) => out,
+        Err(e) => {
+            assert!(!in_ci(), "node did not start: {e}");
+            eprintln!("node did not start ({e}): skipped");
+            return;
+        }
+    };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).expect("probe JSON");
     assert_eq!(v["plain"], serde_json::json!([false, false, false]), "a .js file with no es-x rules loads neither module: {v}");

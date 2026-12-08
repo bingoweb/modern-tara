@@ -358,7 +358,7 @@ export async function loadFor(files) {
 }
 
 /**
- * @param files {{path: string, kind?: string, sourceType: string, typeAware: boolean, ts: boolean, cjs?: boolean}[]}
+ * @param files {{path: string, kind?: string, sourceType: string, typeAware: boolean, ts: boolean, cjs?: boolean, esx?: string[]}[]}
  * @param parsers what {@link loadFor} loaded for them
  */
 export function buildConfig(root, files, parsers = {}) {

@@ -1553,8 +1553,10 @@ built from `tests/fixtures/` (stacks whose tool is missing are skipped) and
 `tests/action.rs`, which runs the action's steps under pwsh, the way a
 runner does, on repositories built at test time. CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check`,
-`cargo clippy --all-targets -- -D warnings` and `cargo test` on Windows and
-Linux (job `test`), and the action itself on both (job `action`, see
+`cargo clippy --all-targets -- -D warnings` and
+`cargo nextest run --locked --no-fail-fast` (the same tests, each in its own
+process; locally `cargo test` runs them as well) on Windows and Linux (job
+`test`), and the action itself on both (job `action`, see
 [Testing the action](#testing-the-action)): with a zip built like a
 release's for a normal push, a force push, a new branch and a branch after a
 red push, then with a published release, for its download and attestation.

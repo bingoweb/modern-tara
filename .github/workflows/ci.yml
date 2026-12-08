@@ -56,8 +56,18 @@ jobs:
         run: cargo run --quiet --locked -- --version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Every test binary runs, so one run shows every failure.
-      - run: cargo test --locked --no-fail-fast
+      # cargo-nextest runs the tests of every binary side by side, each test in
+      # its own process (no test inherits another's open files); with
+      # --no-fail-fast one run shows every failure. The crate has no library,
+      # so there are no doctests for `cargo test` to run on top. The newest
+      # 0.9 that this install-action release lists, checked against its hash
+      # (no cargo-binstall fallback): a Dependabot bump of the action moves it.
+      # The action does not hand on the token without that fallback.
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest@0.9
+          fallback: none
+      - run: cargo nextest run --locked --no-fail-fast
 
   # The action itself (`uses: ./mt`), run by the runner on throwaway
   # repositories made here: a bare origin under RUNNER_TEMP, and the workspace
