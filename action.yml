@@ -477,6 +477,16 @@ runs:
             foreach ($f in $doc.waived) { "$($f.file):$($f.line):$($f.column) [waived] $($f.rule): $($f.message) (reason: $($f.waiver.reason))" }
           )
           if ($details.Count -gt 0) { $text += "`n" + ($details -join "`n") + "`n" }
+          # Normally stderr already contains this section. With -q, render it
+          # from JSON, inside the same safe fence as all other report text.
+          $upgrades = @($doc.upgrades | Where-Object { $null -ne $_ } | Sort-Object -Property unlocks -Descending -Stable | Select-Object -First 5)
+          if ($upgrades.Count -gt 0 -and $text -notmatch '(?m)^upgrades:\r?$') {
+            $text += "`nupgrades:`n"
+            foreach ($u in $upgrades) {
+              $from = @($u.from) -join ', '
+              $text += "  $($u.stack) $($u.pin): $from -> $($u.to) (unlocks $($u.unlocks) findings)`n"
+            }
+          }
           if ($annotations -and ($errors -gt 10 -or $warnings -gt 10)) {
             $text += "`nGitHub displays at most 10 error and 10 warning annotations per step; this report has $errors errors and $warnings warnings. All findings are listed above and in the JSON report.`n"
           }

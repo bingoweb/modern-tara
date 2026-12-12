@@ -24,6 +24,8 @@ Hiçbir kuralın yakalamadığı birkaç kalıp için ast-grep kuralları da var
 - **needs-newer**: daha iyi yapı var ama sürüm sabitini yükseltmek gerekiyor; bulgu, hangi sabitin neye çıkacağını da söyler.
 - **baseline**: kullanılan bir özellik, projenin hedeflediği tarayıcılarda ya da Node sürümünde henüz olmayabilir.
 
+JSON raporundaki `upgrades` dizisi, etkin `needs-newer` bulgularını dil, sabit ve hedef sürüme göre toplar: başlangıç değerlerini, o hedefi isteyen bulgu sayısını, tekil kuralları ve dosya sayısını gösterir. `unlocks`, o hedefe çıkınca alt hedeflerle birlikte toplam kaç bulgunun açılacağını söyler; örneğin Python 3.13, 3.12 isteyen bulguları da kapsar. `waived` bulgular bu plana katılmaz. stderr özeti en çok bulgu açan ilk beş yükseltmeyi listeler (`-q` ile yazılmaz); GitHub iş özeti de bu bölümü gösterir. Alanların ayrıntıları: [JSON](docs/USAGE.md#json).
+
 Her bulgunun bir de güven düzeyi var. Yalnızca düzeltmesi birebir, mekanik ve kodun davranışını değiştirmeyen bulgular kesin sayılır: aracın kendi güvenli düzeltmesi olanlar (ruff'ın `safe` düzeltmesi, clippy'nin `MachineApplicable` önerisi, ESLint'in otomatik düzeltmesi gibi) ve eski biçimi birebir yakalayan ast-grep kuralları. Bir insanın değerlendirmesi gereken her bulgunun güven düzeyi düşüktür.
 
 ## Kullanım

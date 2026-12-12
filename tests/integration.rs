@@ -2479,6 +2479,51 @@ fn github_output_keeps_json_summary_gate_and_waivers() {
 }
 
 #[test]
+fn upgrades_use_active_findings_and_survive_quiet_and_github_output() {
+    let code = "from typing import List\n\ndef old(xs: List[int]) -> List[int]:\n    return xs\n";
+    let r = python_repo_with(
+        "cli-upgrades",
+        ">=3.8",
+        code,
+        &[("waived.py", code), ("modern-tara.toml", "[[waiver]]\nrule = \"UP*\"\nstack = \"python\"\npaths = [\"waived.py\"]\nreason = \"keep\"\n")],
+    );
+    let report = r.0.join("report.json").display().to_string();
+    let mut reference = Value::Null;
+    for (format, quiet) in [("json", false), ("json", true), ("github", false), ("github", true)] {
+        let mut args = vec!["--all-lines", "--stacks", "python", "--gate", "--format", format, "--json", report.as_str()];
+        if quiet {
+            args.push("-q");
+        }
+        let (exit, stdout, stderr) = scan_raw(&r.0, &args);
+        assert_eq!(exit, 0, "{stdout}{stderr}");
+        let doc: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(doc["stacks"][0]["status"], "ok", "the python tools are needed: {doc}");
+        assert!(!doc["waived"].as_array().unwrap().is_empty(), "{doc}");
+        let plans = doc["upgrades"].as_array().unwrap();
+        assert!(!plans.is_empty(), "{doc}");
+        assert_eq!(
+            plans.iter().map(|p| p["findings"].as_u64().unwrap()).sum::<u64>(),
+            doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "needs-newer").count() as u64,
+            "{doc}"
+        );
+        assert!(plans.iter().all(|p| p["files"] == 1 && p["from"] == serde_json::json!([">=3.8"])), "{doc}");
+        if reference.is_null() {
+            reference = doc["upgrades"].clone();
+        }
+        assert_eq!(doc["upgrades"], reference);
+        assert_eq!(stderr.is_empty(), quiet, "{stderr}");
+        if !quiet {
+            assert_eq!(stderr.matches("upgrades:\n").count(), 1, "{stderr}");
+        }
+        if format == "github" {
+            assert!(stdout.starts_with("::warning file=app.py,"), "{stdout}");
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn an_unwritable_json_path_is_exit_2() {
     let r = notes_repo("cli-json-bad");
     let path = r.0.join("no-such-folder").join("r.json").to_string_lossy().into_owned();

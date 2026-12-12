@@ -95,7 +95,8 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
 `+` lines themselves, never a hunk's context.
 
 - stdout: JSON (or `--json FILE`); stderr: one line per stack, a total line,
-  and with `--gate` a final gate line. `--quiet` drops all of stderr.
+  up to five upgrade suggestions, and with `--gate` a final gate line.
+  `--quiet` drops all of stderr.
 - `--format github` writes GitHub workflow commands to stdout instead of JSON:
   one `::error` for each high-confidence `modern` finding, `::warning` for
   every other active finding, none for `waived`. Each command has `file`,
@@ -261,8 +262,16 @@ python     ok        1 files  2 modern high, 1 needs-newer low                0.
 rust       ok        2 files  no findings, 1 unscanned                        1.2s
 modern-tara: rust unscanned: tools/x.rs: no Cargo.toml above it: clippy did not run (catalogue rules only)
 modern-tara: 3 findings (2 modern high, 1 needs-newer low) in 0.6s
+upgrades:
+  python requires-python: >=3.8 -> >=3.12 (unlocks 1 findings)
 modern-tara: gate stopped (2 high-confidence modern findings)
 ```
+
+The `upgrades:` section lists at most five targets, by descending `unlocks`
+(lower targets included), and is absent when there are none. `-q` suppresses
+it on stderr. The GitHub action includes it in the job summary even with `-q`,
+using the JSON report if necessary; the same dynamically sized code fence
+protects pin names and versions as well as finding text.
 
 ## Claude Code hook
 
@@ -394,6 +403,9 @@ cooldown at once.
                   "kind": "modern|needs-newer|baseline", "confidence": "high|low",
                   "source": "tool|ast-grep",
                   "upgrade": { "pin", "from", "to", "note" } | null } ],
+  "upgrades": [ { "stack": "python", "pin": "requires-python",
+                  "from": [">=3.8"], "to": ">=3.12", "findings": 2,
+                  "unlocks": 5, "rules": ["UP040"], "files": 1 } ],
   "waived": [ { ...the finding's keys..., "waiver": { "index", "rule", "reason", "card" } } ],
   "waivers": { "file": "modern-tara.toml" | "<--waivers path>" | null,
                "entries": [ { "index", "rule", "paths", "stack", "reason", "card", "expires",
@@ -402,6 +414,40 @@ cooldown at once.
   "no_stack": { "files": 3, "extensions": { "html": 2, "(none)": 1 } },
   "excluded": { "files": 2, "stacks": { "rust": 2 }, "left_out": [ "rust" ] } }
 ```
+
+`upgrades` is always an array (`[]` without eligible findings). Each entry
+groups active `needs-newer` findings with an `upgrade` by the exact
+`(stack, pin, to)` strings. Waived findings never contribute. Both confidence
+levels count; the existing findings, annotations and gate behaviour stay the
+same.
+
+| field | meaning |
+|---|---|
+| `stack`, `pin`, `to` | the group's stack, pin name and target value, copied from the findings |
+| `from` | sorted, distinct original values in this exact group; an array because different projects can pin different versions |
+| `findings` | number of findings requiring this exact target |
+| `rules` | sorted, distinct rule ids in this exact group |
+| `files` | number of distinct repo-relative file paths in this exact group |
+| `unlocks` | total findings covered by this target for the same stack and pin, including lower or equivalent targets |
+
+For example, three findings targeting 3.12 and two targeting 3.13 produce two
+entries with `findings` 3 and 2, and `unlocks` 3 and 5. Counts are findings,
+not automatic edits: individual `upgrade.note` values still describe any
+additional requirements, such as raising both Rust's edition and MSRV.
+
+Targets compare by dot-separated numeric parts, with missing trailing parts
+treated as zero (`3.9 < 3.12`, `1.99 < 1.100`, `3.12 = 3.12.0`). An optional
+`>=` is ignored for comparison; numeric parts with the same alphabetic prefix
+also compare numerically (`net9.0 < net10.0`, `py39 < py312`, `ES2023 < ES2024`).
+Rust editions compare as integers (`2021 < 2024`); `ESNext` covers numeric
+`ES` targets. Different prefixes never cover one another. Other labels sort
+lexically and cover only an identical label, so an unknown target never
+silently unlocks an unrelated one. This is a summary of reported requirements,
+not a general dependency or version-constraint solver.
+
+Entries sort by descending `unlocks`, then stack, pin, numeric target order
+and the original target string as a final tie-breaker. Only the stderr and
+job summaries are limited to five; JSON contains every group.
 
 `rules` lists the rule ids that ran, from the same constants the stack passes
 to its tool: ruff's `--select` codes, the clippy lints (`clippy::manual_*`
