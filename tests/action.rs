@@ -1334,6 +1334,53 @@ fn job_summary_fence_is_longer_than_any_backtick_run_in_the_text() {
     assert!(text.contains("a```b.py"), "{text}");
 }
 
+#[test]
+fn job_summary_includes_top_upgrades_from_json_when_stderr_is_quiet() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let upgrades: Vec<_> = (1..=7)
+        .map(|n| {
+            serde_json::json!({
+                "stack": "python", "pin": "pin````name", "from": ["old", "older"], "to": format!("3.{n}"),
+                "findings": 1, "unlocks": n, "files": 1, "rules": ["A"],
+            })
+        })
+        .collect();
+    let fixture = serde_json::json!({"findings": [], "waived": [], "upgrades": upgrades});
+    fs::write(origin.join("fixture.json"), fixture.to_string()).unwrap();
+    let stub = r"function Invoke-Plan {
+      if ($args -contains '--help') { '  --format json|github'; $global:LASTEXITCODE = 0; return }
+      $at = [Array]::IndexOf($args, '--json')
+      Copy-Item -LiteralPath 'fixture.json' -Destination $args[$at + 1]
+      $global:LASTEXITCODE = 0
+    }
+";
+    for enabled in ["true", "false"] {
+        let path = work.path("runner/job-summary.md");
+        let _ = fs::remove_file(&path);
+        let run = run_steps_with(
+            &work,
+            &[SCAN],
+            &origin,
+            &[("MT_EXE", "Invoke-Plan"), ("MT_SCOPE", "HEAD..HEAD"), ("MT_ARGS", "-q"), ("MT_ANNOTATIONS", enabled)],
+            stub,
+        );
+        assert_eq!(run.code, 0, "{}", run.out);
+        assert_eq!(run.report, Some(fixture.clone()));
+        let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        assert!(text.starts_with("`````text\n") && text.trim_end().ends_with("\n`````"), "{text}");
+        let lines: Vec<_> = text.lines().skip_while(|l| *l != "upgrades:").skip(1).take(5).collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        for (line, n) in lines.iter().zip((3..=7).rev()) {
+            assert_eq!(*line, format!("  python pin````name: old, older -> 3.{n} (unlocks {n} findings)"));
+        }
+        assert!(!text.contains(" -> 3.2 ") && !text.contains(" -> 3.1 "), "{text}");
+    }
+}
+
 /// Older releases still get annotations from JSON; the display limit never
 /// truncates the commands, the JSON or the summary (including waivers).
 #[test]

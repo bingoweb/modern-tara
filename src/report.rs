@@ -1,7 +1,8 @@
 //! Findings, per-stack results, JSON, GitHub annotations and the stderr summary.
 
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,6 +58,97 @@ pub struct Upgrade {
     pub from: String,
     pub to: String,
     pub note: String,
+}
+
+/// One exact (stack, pin, target) group; only `unlocks` includes lower targets.
+struct UpgradePlan<'a> {
+    stack: &'a str,
+    pin: &'a str,
+    from: BTreeSet<&'a str>,
+    to: &'a str,
+    findings: usize,
+    unlocks: usize,
+    rules: BTreeSet<&'a str>,
+    files: BTreeSet<&'a str>,
+}
+
+impl UpgradePlan<'_> {
+    fn to_json(&self) -> Value {
+        json!({
+            "stack": self.stack, "pin": self.pin, "from": self.from, "to": self.to,
+            "findings": self.findings, "unlocks": self.unlocks, "rules": self.rules, "files": self.files.len(),
+        })
+    }
+}
+
+/// The active list has already been tidied and separated from waivers.
+fn upgrades(findings: &[Finding]) -> Vec<UpgradePlan<'_>> {
+    let mut groups = BTreeMap::new();
+    for f in findings.iter().filter(|f| f.kind == Kind::NeedsNewer) {
+        let Some(u) = &f.upgrade else { continue };
+        let group = groups.entry((f.stack, u.pin.as_str(), u.to.as_str())).or_insert_with(|| UpgradePlan {
+            stack: f.stack,
+            pin: &u.pin,
+            from: BTreeSet::new(),
+            to: &u.to,
+            findings: 0,
+            unlocks: 0,
+            rules: BTreeSet::new(),
+            files: BTreeSet::new(),
+        });
+        group.from.insert(u.from.as_str());
+        group.findings += 1;
+        group.rules.insert(f.rule.as_str());
+        group.files.insert(f.file.as_str());
+    }
+    let mut plans: Vec<_> = groups.into_values().collect();
+    for i in 0..plans.len() {
+        plans[i].unlocks =
+            plans.iter().filter(|p| p.stack == plans[i].stack && p.pin == plans[i].pin && target_covers(p.to, plans[i].to)).map(|p| p.findings).sum();
+    }
+    plans.sort_by(|a, b| {
+        b.unlocks.cmp(&a.unlocks).then_with(|| (a.stack, a.pin).cmp(&(b.stack, b.pin))).then_with(|| target_cmp(a.to, b.to)).then(a.to.cmp(b.to))
+    });
+    plans
+}
+
+/// Numeric dotted parts, optionally prefixed (`net9.0`, `ES2024`, `py312`).
+/// Keep digits as text to compare arbitrarily large parts without overflow.
+fn target_parts(value: &str) -> Option<(&str, Vec<&str>)> {
+    let value = value.trim().trim_start_matches(">=");
+    let start = value.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, number) = value.split_at(start);
+    let parts: Vec<_> = number.split('.').collect();
+    (prefix.bytes().all(|b| b.is_ascii_alphabetic()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some((prefix, parts))
+}
+
+/// Numeric parts compare by magnitude, with absent trailing parts as zero.
+/// Unknown labels sort lexically; that order alone never implies coverage.
+fn target_cmp(a: &str, b: &str) -> Ordering {
+    let (ap, an) = target_parts(a).unwrap_or((a, Vec::new()));
+    let (bp, bn) = target_parts(b).unwrap_or((b, Vec::new()));
+    ap.cmp(bp).then_with(|| {
+        for i in 0..an.len().max(bn.len()) {
+            let a = an.get(i).unwrap_or(&"0").trim_start_matches('0');
+            let b = bn.get(i).unwrap_or(&"0").trim_start_matches('0');
+            let order = a.len().cmp(&b.len()).then(a.cmp(b));
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        Ordering::Equal
+    })
+}
+
+fn target_covers(required: &str, target: &str) -> bool {
+    if required == target {
+        return true;
+    }
+    let Some((prefix, _)) = target_parts(required) else { return false };
+    if prefix == "ES" && target == "ESNext" {
+        return true;
+    }
+    target_parts(target).is_some_and(|(p, _)| p == prefix && target_cmp(required, target) != Ordering::Greater)
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +383,7 @@ pub fn document(version: &str, repo: &str, change: &Value, stacks: &[StackReport
         "change": change,
         "stacks": stacks.iter().map(StackReport::to_json).collect::<Vec<_>>(),
         "findings": findings.iter().map(Finding::to_json).collect::<Vec<_>>(),
+        "upgrades": upgrades(findings).iter().map(UpgradePlan::to_json).collect::<Vec<_>>(),
         "waived": extras.waived,
         "waivers": extras.waivers,
         "warnings": extras.warnings,
@@ -360,6 +453,14 @@ pub fn summary(stacks: &[StackReport], findings: &[Finding], extras: &Extras, to
         let _ = writeln!(out, "modern-tara: 0 findings{waived_text} in {:.1}s", ms_to_s(total_ms));
     } else {
         let _ = writeln!(out, "modern-tara: {} findings ({}){waived_text} in {:.1}s", findings.len(), counts(findings.iter()), ms_to_s(total_ms));
+    }
+    let plans = upgrades(findings);
+    if !plans.is_empty() {
+        out.push_str("upgrades:\n");
+        for p in plans.iter().take(5) {
+            let from = p.from.iter().copied().collect::<Vec<_>>().join(", ");
+            let _ = writeln!(out, "  {} {}: {from} -> {} (unlocks {} findings)", p.stack, p.pin, p.to, p.unlocks);
+        }
     }
     match gate {
         Some(0) => out.push_str("modern-tara: gate passed\n"),
@@ -456,6 +557,98 @@ mod tests {
         assert_eq!(f0["confidence"], "high");
         assert_eq!(doc["findings"][1]["kind"], "needs-newer");
         assert_eq!(doc["findings"][1]["upgrade"]["pin"], "requires-python");
+        assert_eq!(
+            doc["upgrades"],
+            json!([{
+                "stack": "python", "pin": "requires-python", "from": [">=3.8"], "to": "3.9",
+                "findings": 1, "unlocks": 1, "rules": ["UP006"], "files": 1,
+            }])
+        );
+        assert_eq!(document("0", "r", &json!({}), &[], &[], &none)["upgrades"], json!([]));
+    }
+
+    fn upgrade_finding(stack: &'static str, pin: &str, to: &str, file: &str, rule: &str) -> Finding {
+        let mut f = finding(file, 1, Kind::NeedsNewer);
+        f.stack = stack;
+        f.rule = rule.into();
+        f.upgrade = Some(Upgrade { pin: pin.into(), from: "old".into(), to: to.into(), note: String::new() });
+        f
+    }
+
+    #[test]
+    fn upgrades_group_targets_and_count_lower_targets_without_other_pins_or_stacks() {
+        let mut findings = vec![
+            upgrade_finding("python", "requires-python", "3.9", "a.py", "Z"),
+            upgrade_finding("python", "requires-python", "3.12", "a.py", "Z"),
+            upgrade_finding("python", "requires-python", "3.12", "a.py", "A"),
+            upgrade_finding("python", "requires-python", "3.12", "b.py", "A"),
+            upgrade_finding("python", "target-version", "3.9", "c.py", "X"),
+            upgrade_finding("rust", "requires-python", "3.9", "a.rs", "X"),
+            finding("modern.py", 1, Kind::Modern),
+            finding("baseline.py", 1, Kind::Baseline),
+        ];
+        findings[2].upgrade.as_mut().unwrap().from = "another".into();
+        findings[3].confidence = Confidence::Low;
+        let mut missing = finding("missing.py", 1, Kind::NeedsNewer);
+        missing.upgrade = None;
+        findings.push(missing);
+        let none = NoStack::new();
+        let mut extras = extras(0, &[], &none, &none);
+        let waived = vec![upgrade_finding("python", "requires-python", "3.13", "waived.py", "W").to_json()];
+        extras.waived = &waived;
+        let doc = document("0", "r", &json!({}), &[], &findings, &extras);
+        assert_eq!(
+            doc["upgrades"],
+            json!([
+                {"stack": "python", "pin": "requires-python", "from": ["another", "old"], "to": "3.12",
+                 "findings": 3, "unlocks": 4, "rules": ["A", "Z"], "files": 2},
+                {"stack": "python", "pin": "requires-python", "from": ["old"], "to": "3.9",
+                 "findings": 1, "unlocks": 1, "rules": ["Z"], "files": 1},
+                {"stack": "python", "pin": "target-version", "from": ["old"], "to": "3.9",
+                 "findings": 1, "unlocks": 1, "rules": ["X"], "files": 1},
+                {"stack": "rust", "pin": "requires-python", "from": ["old"], "to": "3.9",
+                 "findings": 1, "unlocks": 1, "rules": ["X"], "files": 1},
+            ])
+        );
+        findings.reverse();
+        assert_eq!(document("0", "r", &json!({}), &[], &findings, &extras)["upgrades"], doc["upgrades"]);
+    }
+
+    #[test]
+    fn upgrade_targets_compare_numeric_parts_prefixes_and_editions() {
+        for (lower, higher) in [("3.9", "3.12"), (">=3.9", ">=3.12"), ("1.99.9", "1.100"), ("net9.0", "net10.0"), ("2021", "2024"), ("ES2024", "ESNext")] {
+            let findings = vec![upgrade_finding("test", "pin", higher, "a", "A"), upgrade_finding("test", "pin", lower, "b", "B")];
+            let plans = upgrades(&findings);
+            assert_eq!((plans[0].to, plans[0].unlocks), (higher, 2), "{lower} < {higher}");
+            assert_eq!((plans[1].to, plans[1].unlocks), (lower, 1));
+        }
+        assert_eq!(target_cmp("3.12", "3.12.0"), std::cmp::Ordering::Equal);
+        assert_eq!(target_cmp("net09.00", "net9.0"), std::cmp::Ordering::Equal);
+        assert!(target_covers(">=3.9", "3.12") && target_covers("3.9", ">=3.12"));
+        assert!(target_cmp("1.999999999999999999999999999999", "1.1000000000000000000000000000000").is_lt());
+        for (a, b) in [("net9.0", "netstandard2.1"), ("custom-a", "custom-b"), ("net9.0", "9.0"), ("ES2024", "other")] {
+            assert!(!target_covers(a, b) && !target_covers(b, a), "unrelated targets: {a}, {b}");
+            assert!(target_covers(a, a));
+        }
+    }
+
+    #[test]
+    fn summary_lists_at_most_five_upgrades_by_unlocks_and_keeps_gate_last() {
+        let mut findings = Vec::new();
+        for version in 9..=15 {
+            findings.push(upgrade_finding("python", "requires-python", &format!("3.{version}"), "a.py", "A"));
+        }
+        let none = NoStack::new();
+        let extras = extras(1, &[], &none, &none);
+        let text = summary(&[], &findings, &extras, 0, Some(0));
+        let lines: Vec<_> = text.lines().skip_while(|l| *l != "upgrades:").skip(1).take(5).collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        for (line, version) in lines.iter().zip((11..=15).rev()) {
+            assert_eq!(*line, format!("  python requires-python: old -> 3.{version} (unlocks {} findings)", version - 8));
+        }
+        assert!(!text.contains(" -> 3.10 ") && !text.contains(" -> 3.9 "), "{text}");
+        assert!(text.ends_with("modern-tara: gate passed\n"), "{text}");
+        assert!(!summary(&[], &[], &extras, 0, None).contains("upgrades:"));
     }
 
     fn low(mut f: Finding) -> Finding {
