@@ -253,6 +253,7 @@ fn default_vars(work: &Work, repo: &Path) -> Vec<(String, String)> {
         ("MT_WAIVERS", String::new()),
         ("MT_ALLOW_SKIPPED", String::new()),
         ("MT_ANNOTATIONS", "true".into()),
+        ("MT_SARIF", String::new()),
         ("MT_ALLOW_PRT", "false".into()),
         ("MT_TEST_EVENT", String::new()),
         ("MT_PR_BASE", String::new()),
@@ -1472,6 +1473,49 @@ fn rust_annotations_can_be_disabled_without_changing_the_gate_or_report() {
 }
 
 #[test]
+fn sarif_input_writes_a_file_alongside_annotations_and_json() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let base = commit(&origin, "a");
+    commit_file(&origin, "app.py", RED);
+    let path = origin.join("report with spaces.sarif");
+    for enabled in ["true", "false"] {
+        let run = scan(&work, &origin, &[("MT_BEFORE", &base), ("MT_ANNOTATIONS", enabled), ("MT_SARIF", path.to_str().unwrap())]);
+        assert_eq!(run.code, 1, "{}", run.out);
+        let json = run.report.unwrap();
+        let sarif: Value = serde_json::from_slice(&fs::read(&path).expect("SARIF input must create the file")).unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), json["findings"].as_array().unwrap().len());
+        assert_eq!(run.out.contains("::error file=app.py,"), enabled == "true", "{}", run.out);
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn sarif_input_requires_a_release_that_supports_it() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let legacy = "function Invoke-Old { '  --format json|github'; $global:LASTEXITCODE = 0 }\n";
+    fs::write(origin.join("report.sarif"), "stale report").unwrap();
+    let run = run_steps_with(
+        &work,
+        &[SCAN],
+        &origin,
+        &[("MT_EXE", "Invoke-Old"), ("MT_SCOPE", "HEAD..HEAD"), ("MT_ANNOTATIONS", "false"), ("MT_SARIF", "report.sarif")],
+        legacy,
+    );
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("does not support --sarif"), "{}", run.out);
+    assert!(run.report.is_none());
+    assert!(!origin.join("report.sarif").exists(), "an unsupported scan must not leave an old upload");
+}
+
+#[test]
 fn a_failed_scan_is_exit_2() {
     if !available() {
         return;
@@ -1760,7 +1804,16 @@ fn range_and_json_in_args_are_refused_before_anything_runs() {
     let origin = work.path("origin");
     init(&origin);
     commit(&origin, "a");
-    for args in ["--range a..b", "--stacks rust --range=a..b", "--json out.json", "--json=out.json", "--format github", "--format=github"] {
+    for args in [
+        "--range a..b",
+        "--stacks rust --range=a..b",
+        "--json out.json",
+        "--json=out.json",
+        "--format github",
+        "--format=github",
+        "--sarif report.sarif",
+        "--sarif=report.sarif",
+    ] {
         let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", args)]);
         assert_eq!(run.code, 2, "{args}: {}", run.out);
         assert!(run.out.contains("use the inputs"), "{args}: {}", run.out);

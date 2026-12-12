@@ -59,7 +59,8 @@ How the tools end with the run:
 
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--format json|github|none] [--quiet]
+                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--sarif <out.sarif>]
+                 [--format json|github|sarif|none] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
 modern-tara hook          # a Claude Code PostToolUse hook, see below
@@ -116,10 +117,15 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
 - `--format none` keeps stdout empty, without creating a report file. The
   stderr summary and exit code are unchanged; `--quiet` also suppresses the
   summary. `--json FILE` can still save the complete report with this format.
+- `--format sarif` writes SARIF 2.1.0 to stdout, also with `--json FILE`.
+  `--sarif FILE` saves SARIF independently of the stdout format: JSON,
+  GitHub annotations, SARIF or none. `--quiet` affects only stderr.
+  Both outputs describe the same scan and preserve its exit code; an
+  unwritable output file exits 2. See [SARIF](#sarif).
 - No arguments at all print the usage on stderr and exit 2.
 - The command line is parsed by clap. `--option=value` works as well as
   `--option value`. An option that takes one value (`--repo`, `--range`,
-  `--json`, `--format`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
+  `--json`, `--sarif`, `--format`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
   twice is an error (exit 2), never a silent last-one-wins: the action appends
   the caller's `args` after its own. A switch (`--quiet`, `--gate`, ...)
   given twice means the same as once. `--files` takes paths up to the next
@@ -629,6 +635,52 @@ Confidence:
   `src/stacks/go.rs`.
 
 A missing tool sets the stack to `skipped`, and `message` says what to install.
+
+## SARIF
+
+```sh
+modern-tara scan --range origin/main..HEAD --gate --format sarif --json report.json
+modern-tara scan --range origin/main..HEAD --gate --format github --json report.json --sarif report.sarif
+modern-tara scan --staged --gate --format none --sarif report.sarif
+```
+
+The log follows [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json):
+`$schema`, `version` and one `run`, with the modern-tara driver name, version,
+repository URL and one rule descriptor per reported rule, including waived
+rules. `shortDescription.text` is the stable rule id. Known documentation
+routes supply `helpUri` for Clippy, ESLint (including Unicorn and
+typescript-eslint), stylelint, PSScriptAnalyzer and IDE/CA rules. Ruff's
+known descriptive slugs are mapped explicitly; unknown routes, including
+catalogue rules, have no speculative link.
+
+Results retain the rule, message and repository-relative location. Paths are
+UTF-8 percent-encoded URI paths with `uriBaseId: "%SRCROOT%"`; the run's
+`originalUriBaseIds` maps that base to the absolute source directory URI.
+Line and column are at least 1. High-confidence `modern` results have level `error`; all
+others, including `baseline`, use `warning`, matching GitHub annotations.
+`properties` retain `kind`, `confidence`, `stack`, `source` and, when present,
+the full `upgrade`. Waived findings remain in `results` with
+`suppressions: [{kind: "external", justification: reason}]`; they still do not
+count at the gate.
+
+`partialFingerprints["primaryLocationLineHash"]`, the key
+[GitHub consumes](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support#result-object),
+is a deterministic FNV-1a 64-bit hash
+of length-delimited UTF-8 fields: rule id, repository-relative path and the
+source line with leading/trailing whitespace trimmed (literal contents stay
+intact). The text comes from the scanned revision or index for `--range` or
+`--staged`, respectively. It never includes line/column numbers, so inserting
+lines above a finding keeps its fingerprint. If the file or line cannot be
+read, the diagnostic message replaces the source line. Identical occurrences
+of the same rule on identical lines in one file share this partial fingerprint.
+
+`invocations[0].executionSuccessful` is true when every selected stack
+completed and every touched stack file was covered. Findings, including gate
+errors, do not make execution fail. A failed/skipped stack, an unscanned file
+or a stack excluded by `--stacks` makes it false even when `--allow-skipped`
+accepts the omission. `toolExecutionNotifications` explain failed/skipped
+stacks and each unscanned/excluded file, with locations when available.
+This reports coverage independently of the existing gate policy.
 
 ## Inline suppressions
 
@@ -1510,9 +1562,10 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 |---|---|---|
 | `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.7.0 or newer: older releases do not fail the gate when `--stacks` leaves out a stack the change touches, so a green run would be false; the action refuses an older tag with that reason |
 | `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
-| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `annotations`, `waivers` and `allow-skipped` inputs instead of those options (`--range`, `--json` and `--format` in `args` stop the action with exit 2; so do `-h`, `--help`, `-V` and `--version`, which would scan nothing); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
+| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--sarif`, `--waivers` and `--allow-skipped` itself, so use the `range`, `annotations`, `sarif`, `waivers` and `allow-skipped` inputs instead of those options (`--range`, `--json`, `--format` and `--sarif` in `args` stop the action with exit 2; so do `-h`, `--help`, `-V` and `--version`, which would scan nothing); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
 | `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
 | `annotations` | `true` | emit file and line annotations for active findings; `false` disables them without changing the JSON, job summary or gate |
+| `sarif` | empty | write SARIF 2.1.0 to this path (relative to the scan step's working directory, or absolute), alongside JSON and optional annotations; no upload; the selected CLI release must support `--sarif`, otherwise exit 2 |
 | `allow-skipped` | none, so a skipped stack, an unscanned file or a touched stack `--stacks` leaves out fails the gate | passed as `--allow-skipped` |
 | `allow-pull-request-target` | `false` | `true` lets the action run under `pull_request_target`; read [pull_request_target](#pull_request_target) first |
 | `archive`, `test-event` | none | for testing this action only ([below](#testing-the-action)) |
@@ -1683,6 +1736,45 @@ command is still emitted to the log. The action uses Rust's `--format github`
 when the binary's `scan --help` advertises `--format`; for older supported
 releases it converts the JSON to the same escaped commands in PowerShell,
 without scanning again. The `annotations` input controls both paths.
+
+### Uploading SARIF
+
+The action writes the file only when the `sarif` input names a path; it does
+not upload it or request extra permissions. Use a CLI release that advertises
+`--sarif` in `scan --help` (the published v0.9.1 release does not). Replace `<sarif-release-tag>` below
+with such a release's tag or release commit. Add a separate
+[`upload-sarif` step](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@<sha>
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  - uses: bingoweb/modern-tara@<sarif-release-tag>
+    with:
+      sarif: modern-tara.sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    if: ${{ !cancelled() && hashFiles('modern-tara.sarif') != '' }}
+    with:
+      sarif_file: modern-tara.sarif
+      category: modern-tara
+```
+
+The upload condition also runs after a gate failure when a report exists.
+Keep the SARIF file path distinct from the JSON report path. Missing parent
+directories are not created. The scan step removes an old file at the SARIF
+path before invoking the CLI. If an earlier action step fails before the scan
+starts, a reused working directory must still avoid uploading a stale file.
+
+By default the scan reports changed lines only. Uploading that subset is not
+a whole-repository inventory: a later upload may close alerts outside the
+latest change. For a complete inventory, use `args: --all-lines` with a separate
+category. The action still chooses the event's revision; ensure the tools for
+all relevant stacks are installed (the action installs only the touched ones).
 
 ### Testing the action
 

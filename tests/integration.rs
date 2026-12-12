@@ -2570,6 +2570,97 @@ fn an_unwritable_json_path_is_exit_2() {
     assert!(stdout.is_empty() && stderr.contains("modern-tara:") && stderr.contains("r.json"), "{stdout}{stderr}");
 }
 
+#[test]
+fn sarif_stdout_and_file_preserve_json_waivers_and_the_gate() {
+    let r = python_repo_with(
+        "cli-sarif",
+        ">=3.12",
+        OLD_STR,
+        &[("waived.py", OLD_STR), ("modern-tara.toml", "[[waiver]]\nrule = \"UP018\"\npaths = [\"waived.py\"]\nreason = 'keep \"this\" \\ form'\n")],
+    );
+    let report = r.0.join("report.json").display().to_string();
+    let sarif = r.0.join("report.sarif").display().to_string();
+    for format in ["sarif", "github", "none", "json"] {
+        let (code, stdout, stderr) =
+            scan_raw(&r.0, &["--all-lines", "--stacks", "python", "--gate", "-q", "--format", format, "--json", &report, "--sarif", &sarif]);
+        assert_eq!(code, 1, "{stdout}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        let doc: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        let log: Value = serde_json::from_slice(&fs::read(&sarif).unwrap()).unwrap();
+        assert_eq!(log["version"], "2.1.0");
+        assert!(log["$schema"].as_str().unwrap().starts_with("https://"));
+        assert_eq!(log["runs"].as_array().unwrap().len(), 1);
+        let run = &log["runs"][0];
+        assert_eq!(run["tool"]["driver"]["name"], "modern-tara");
+        assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true, "findings do not mean a failed execution");
+        let results = run["results"].as_array().unwrap();
+        assert_eq!(results.len(), doc["findings"].as_array().unwrap().len() + doc["waived"].as_array().unwrap().len());
+        let active = results.iter().find(|f| f["ruleId"] == "UP018" && f["suppressions"].is_null()).unwrap();
+        assert_eq!(active["level"], "error");
+        assert_eq!(active["locations"][0]["physicalLocation"]["artifactLocation"], serde_json::json!({"uri": "app.py", "uriBaseId": "%SRCROOT%"}));
+        assert_eq!(active["locations"][0]["physicalLocation"]["region"]["startLine"], 3);
+        for key in ["kind", "confidence", "stack", "source"] {
+            assert!(active["properties"][key].is_string(), "{active}");
+        }
+        assert!(!active["partialFingerprints"].as_object().unwrap().is_empty());
+        let waived = results.iter().find(|f| f["suppressions"].is_array()).unwrap();
+        assert_eq!(waived["suppressions"], serde_json::json!([{"kind": "external", "justification": "keep \"this\" \\ form"}]));
+        match format {
+            "sarif" => assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), log),
+            "github" => assert!(stdout.starts_with("::error file=app.py,"), "{stdout}"),
+            _ => assert!(stdout.is_empty(), "{stdout}"),
+        }
+    }
+}
+
+#[test]
+fn sarif_fingerprints_follow_scanned_content_across_line_moves_and_revisions() {
+    let r = python_repo("sarif-fingerprints", ">=3.12", OLD_STR);
+    let read = |args: &[&str]| {
+        let mut flags = vec!["--stacks", "python", "--format", "sarif", "-q"];
+        flags.extend_from_slice(args);
+        let (code, stdout, stderr) = scan_raw(&r.0, &flags);
+        assert_eq!(code, 1, "{stdout}{stderr}");
+        let log: Value = serde_json::from_str(&stdout).unwrap();
+        log["runs"][0]["results"].as_array().unwrap().iter().find(|f| f["ruleId"] == "UP018").unwrap().clone()
+    };
+    let before = read(&["--all-lines"]);
+    let revision = common::git_stdin(&r.0, &["rev-parse", "HEAD"], b"");
+    fs::write(r.0.join("app.py"), format!("# moved\n\n{OLD_STR}")).unwrap();
+    let after = read(&["--all-lines"]);
+    assert_ne!(before["locations"], after["locations"]);
+    assert_eq!(before["partialFingerprints"], after["partialFingerprints"]);
+    git(&r.0, &["add", "app.py"]);
+    fs::write(r.0.join("app.py"), "# a different work tree\nx = 0\n").unwrap();
+    let staged = read(&["--staged", "--all-lines"]);
+    assert_eq!(after["partialFingerprints"], staged["partialFingerprints"]);
+    let from_revision = read(&["--range", &format!("{revision}..{revision}"), "--all-lines"]);
+    assert_eq!(before["partialFingerprints"], from_revision["partialFingerprints"]);
+}
+
+#[test]
+fn an_unwritable_sarif_path_is_exit_2() {
+    let r = notes_repo("cli-sarif-bad");
+    let path = r.0.join("missing/report.sarif").display().to_string();
+    let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", "--quiet", "--format", "none", "--sarif", &path]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty() && stderr.contains("report.sarif"), "{stdout}{stderr}");
+}
+
+#[test]
+fn sarif_file_does_not_redirect_default_json_stdout() {
+    let r = notes_repo("cli-sarif-file");
+    let path = r.0.join("report.sarif").display().to_string();
+    let (code, stdout, stderr) = scan_raw(&r.0, &["--all-lines", "-q", "--sarif", &path]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["tool"], "modern-tara");
+    let sarif: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(sarif["runs"][0]["results"], serde_json::json!([]));
+    assert_eq!(sarif["runs"][0]["invocations"][0]["executionSuccessful"], true);
+}
+
 /// A reader that went away (`modern-tara --version | head -0`) is no panic (exit 101).
 #[test]
 fn a_closed_stdout_or_stderr_is_no_panic() {

@@ -83,6 +83,7 @@ pub enum Format {
     #[default]
     Json,
     Github,
+    Sarif,
     None,
 }
 
@@ -111,10 +112,13 @@ struct ScanArgs {
     /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go
     #[arg(long, value_name = "LIST", value_parser = stacks_arg)]
     stacks: Option<StackList>,
-    /// Write the JSON report to FILE (also with --format github or none)
+    /// Write the JSON report to FILE (also with --format github, sarif or none)
     #[arg(long, value_name = "FILE")]
     json: Option<PathBuf>,
-    /// Stdout format; github emits workflow annotations, none keeps stdout empty (also with --json FILE)
+    /// Write SARIF 2.1.0 to FILE independently of the stdout format
+    #[arg(long, value_name = "FILE")]
+    sarif: Option<PathBuf>,
+    /// Stdout format; github emits annotations, sarif emits SARIF 2.1.0, none keeps stdout empty
     #[arg(long, value_enum, default_value = "json")]
     format: Format,
     /// No summary on stderr
@@ -156,6 +160,7 @@ pub struct Opts {
     pub all_lines: bool,
     pub stacks: Option<Vec<String>>,
     pub json_out: Option<PathBuf>,
+    pub sarif_out: Option<PathBuf>,
     pub format: Format,
     pub quiet: bool,
     pub git_safe: bool,
@@ -188,6 +193,7 @@ impl From<ScanArgs> for Opts {
             all_lines: a.all_lines,
             stacks: a.stacks.map(|l| l.0),
             json_out: a.json,
+            sarif_out: a.sarif,
             format: a.format,
             quiet: a.quiet,
             git_safe: a.git_safe,
@@ -343,6 +349,10 @@ mod tests {
         assert_eq!(scan(&["scan"]).format, Format::Json);
         assert_eq!(scan(&["scan", "--format=json"]).format, Format::Json);
         assert_eq!(scan(&["scan", "--format=none"]).format, Format::None);
+        let sarif = scan(&["scan", "--format=sarif", "--json=report.json", "--sarif=report.sarif"]);
+        assert_eq!(sarif.format, Format::Sarif);
+        assert_eq!(sarif.json_out, Some(PathBuf::from("report.json")));
+        assert_eq!(sarif.sarif_out, Some(PathBuf::from("report.sarif")));
         let o = scan(&["scan", "--format", "github", "--json", "report.json", "--quiet"]);
         assert_eq!(o.format, Format::Github);
         assert_eq!(o.json_out, Some(PathBuf::from("report.json")));
@@ -392,9 +402,10 @@ mod tests {
     /// The action appends the caller's arguments after its own: a second value is an error, never a silent winner.
     #[test]
     fn a_repeated_single_value_option_is_an_error() {
-        let repeated: [&[&str]; 7] = [
+        let repeated: [&[&str]; 8] = [
             &["--repo", "a", "--repo", "b"],
             &["--json", "a", "--json=b"],
+            &["--sarif", "a", "--sarif=b"],
             &["--timeout", "1", "--timeout", "2"],
             &["--stacks", "js", "--stacks", "css"],
             &["--allow-skipped", "js", "--allow-skipped", "css"],
