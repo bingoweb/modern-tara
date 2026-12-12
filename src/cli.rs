@@ -83,6 +83,7 @@ pub enum Format {
     #[default]
     Json,
     Github,
+    None,
 }
 
 #[derive(Debug, Args)]
@@ -110,10 +111,10 @@ struct ScanArgs {
     /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go
     #[arg(long, value_name = "LIST", value_parser = stacks_arg)]
     stacks: Option<StackList>,
-    /// Write the JSON report to FILE (also with --format github)
+    /// Write the JSON report to FILE (also with --format github or none)
     #[arg(long, value_name = "FILE")]
     json: Option<PathBuf>,
-    /// Stdout format; github emits workflow annotations (also with --json FILE)
+    /// Stdout format; github emits workflow annotations, none keeps stdout empty (also with --json FILE)
     #[arg(long, value_enum, default_value = "json")]
     format: Format,
     /// No summary on stderr
@@ -341,6 +342,7 @@ mod tests {
     fn output_formats() {
         assert_eq!(scan(&["scan"]).format, Format::Json);
         assert_eq!(scan(&["scan", "--format=json"]).format, Format::Json);
+        assert_eq!(scan(&["scan", "--format=none"]).format, Format::None);
         let o = scan(&["scan", "--format", "github", "--json", "report.json", "--quiet"]);
         assert_eq!(o.format, Format::Github);
         assert_eq!(o.json_out, Some(PathBuf::from("report.json")));

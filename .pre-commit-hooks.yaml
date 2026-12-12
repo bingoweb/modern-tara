@@ -1,0 +1,26 @@
+- id: modern-tara
+  name: modern-tara (all stacks)
+  description: Scan staged changed lines with the gate; modern-tara and its tools must be installed.
+  language: system
+  entry: modern-tara scan --staged --gate --format none
+  pass_filenames: false
+  always_run: false
+  require_serial: true
+  files: >-
+    (?ix)(\.(cs|rs|py|pyi|pyw|js|mjs|cjs|ts|mts|cts|tsx|jsx|vue|svelte|astro|css|scss|less|ps1|psm1|go|csproj|props|targets|globalconfig)$|
+    (^|/)(Cargo\.(toml|lock)|\.?clippy\.toml|rust-toolchain(\.toml)?|pyproject\.toml|\.?ruff\.toml|setup\.cfg|\.python-version|
+    package(-lock)?\.json|tsconfig[^/]*\.json|jsconfig\.json|\.browserslistrc|browserslist|go\.(mod|sum|work|work\.sum)|
+    Directory\.(Build\.(props|targets|rsp)|Packages\.props)|global\.json|nuget\.config|\.editorconfig|modern-tara\.toml)$)
+
+- id: modern-tara-fast
+  name: modern-tara (Python, JS, CSS, PowerShell)
+  description: Scan staged changed lines without Rust, C# or Go builds; those stacks are allowed to be skipped.
+  language: system
+  entry: modern-tara scan --staged --gate --format none --stacks python,js,css,powershell --allow-skipped rust,csharp,go
+  pass_filenames: false
+  always_run: false
+  require_serial: true
+  files: >-
+    (?ix)(\.(py|pyi|pyw|js|mjs|cjs|ts|mts|cts|tsx|jsx|vue|svelte|astro|css|scss|less|ps1|psm1)$|
+    (^|/)(pyproject\.toml|\.?ruff\.toml|setup\.cfg|\.python-version|package(-lock)?\.json|tsconfig[^/]*\.json|
+    jsconfig\.json|\.browserslistrc|browserslist|modern-tara\.toml)$)

@@ -51,6 +51,18 @@ reason = "ES modül dizisi bitene kadar CommonJS"
 expires = "2027-03-01"
 ```
 
+## Commit öncesi kanca
+
+`scan --staged`, commit'e girecek satırları ve dosya içeriklerini git indeksinden okur; kısmen eklenmiş bir dosyanın çalışma kopyasındaki değişikliklerini taramaya katmaz. pre-commit framework için depoda iki kanca var: `modern-tara` tüm dilleri tarar; `modern-tara-fast`, derleme gerektiren Rust, C# ve Go'yu atlayıp Python, JS/TS, CSS ve PowerShell'i tarar. İkisi de `--gate` kullanır, yalnız ilgili kaynak ya da sürüm/yapılandırma dosyaları değiştiğinde çalışır ve `modern-tara`'nın PATH'te kurulu olduğunu varsayar. Kurulumdaki zip'i ve sabitlenmiş yardımcı araçlarını kullanırlar; kendileri araç kurmazlar.
+
+Doğrudan çalıştırmak için:
+
+```sh
+modern-tara scan --staged --gate --format none
+```
+
+`--format none` stdout'a JSON yazmaz ve rapor dosyası oluşturmaz; stderr özeti ve çıkış kodu korunur (`--quiet` özeti de kapatır). `0` commit'e izin verir, `1` kesin `modern` bulgu nedeniyle, `2` ise hata veya taranamayan dil/dosya nedeniyle commit'i durdurur. Hızlı kanca Rust, C# ve Go'nun atlanmasını `--allow-skipped rust,csharp,go` ile bilerek kabul eder; tam taramayı CI'da tutun. pre-commit, lefthook ve düz git kancası örnekleri: [docs/USAGE.md](docs/USAGE.md#pre-commit-and-lefthook).
+
 ## Claude Code kancası
 
 Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS ya da Python dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# taraması projeyi derlediği için, PowerShell taraması da kesin `modern` bulgu vermediği için (WMI kuralının güven düzeyi düşük, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (deponun dosya listesini yalnız JavaScript/TypeScript ve CSS taramaları, yapılandırma dosyalarını bulmak için okur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.

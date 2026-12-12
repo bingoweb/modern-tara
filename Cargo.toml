@@ -35,3 +35,7 @@ win32job = "2.1.0"
 # needs unsafe code, which this crate keeps out of the tree.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.6"
+
+[dev-dependencies]
+regex = "1.13.2"
+serde_yaml_ng = "0.10.0"
