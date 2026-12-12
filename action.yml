@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   args:
-    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python` or `--repo <dir>`). The action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself; use the range, waivers and allow-skipped inputs instead (`--range` and `--json` in args stop the action with exit 2). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
+    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python` or `--repo <dir>`). The action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--waivers` and `--allow-skipped` itself; use the range, annotations, waivers and allow-skipped inputs instead (`--range`, `--json` and `--format` in args stop the action with exit 2). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
     required: false
     default: ""
   allow-skipped:
@@ -22,6 +22,10 @@ inputs:
     description: Waiver file in the checkout, passed as `--waivers`. Default is the scanned revision's own modern-tara.toml.
     required: false
     default: ""
+  annotations:
+    description: Emit file and line annotations for active findings (errors for high-confidence modern findings, warnings for the rest). Set false to disable; JSON, the job summary and the gate are unchanged.
+    required: false
+    default: "true"
   allow-pull-request-target:
     description: true lets the action run under pull_request_target, where it builds the pull request's code (Rust build.rs, MSBuild targets) inside the base repository's job; read "pull_request_target" in docs/USAGE.md first. Default false, which stops the action with exit 2 under that event.
     required: false
@@ -149,8 +153,8 @@ runs:
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
         # The scan step passes these itself; repeated in args, scan would stop with exit 2 (repeated option).
-        if ($env:MT_ARGS -match '(^|\s)--(range|json)(\s|=|$)') {
-          throw 'modern-tara: the action passes --range, --json, --gate, --waivers and --allow-skipped to scan itself; use the inputs (range, waivers, allow-skipped) instead of putting them in args'
+        if ($env:MT_ARGS -match '(^|\s)--(range|json|format)(\s|=|$)') {
+          throw 'modern-tara: the action passes --range, --json, --gate, --format, --waivers and --allow-skipped to scan itself; use the inputs (range, annotations, waivers, allow-skipped) instead of putting them in args'
         }
         # Scan would print its usage and exit 0 (-h, --help) or stop on an unknown option (-V, --version): no scan, or a red one for the wrong reason.
         if ($env:MT_ARGS -match '(^|\s)(-h|-V|--help|--version)(\s|=|$)') {
@@ -414,6 +418,7 @@ runs:
         MT_ARGS: ${{ inputs.args }}
         MT_WAIVERS: ${{ inputs.waivers }}
         MT_ALLOW_SKIPPED: ${{ inputs.allow-skipped }}
+        MT_ANNOTATIONS: ${{ inputs.annotations }}
       run: |
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -430,6 +435,15 @@ runs:
           $extra += @('--waivers', $env:MT_WAIVERS)
         }
         if ($env:MT_ALLOW_SKIPPED) { $extra += @('--allow-skipped', $env:MT_ALLOW_SKIPPED) }
+        $annotations = $env:MT_ANNOTATIONS -ne 'false'
+        # Older supported releases have no --format: keep their JSON/gate behaviour,
+        # and render their annotations from the report below instead of scanning twice.
+        $githubFormat = $false
+        if ($annotations) {
+          $help = (& $env:MT_EXE scan --help 2>$null) -join "`n"
+          $githubFormat = $LASTEXITCODE -eq 0 -and $help -match '(?m)^\s+--format\b'
+          if ($githubFormat) { $extra = @('--format', 'github') + $extra }
+        }
         # A report left by an earlier run of this step (a re-run on the same runner) must not stand in for this scan's.
         Remove-Item -LiteralPath $report -ErrorAction Ignore
         & $env:MT_EXE scan @scope --gate --json $report @extra 2> $summary
@@ -437,6 +451,36 @@ runs:
         $text = Get-Content -LiteralPath $summary -Raw -Encoding utf8
         if ($null -eq $text) { $text = '' }
         [Console]::Error.Write($text)
+        if (Test-Path -LiteralPath $report -PathType Leaf) {
+          $doc = Get-Content -LiteralPath $report -Raw -Encoding utf8 | ConvertFrom-Json
+          $findings = @($doc.findings | Where-Object { $null -ne $_ })
+          $errors = @($findings | Where-Object { $_.kind -eq 'modern' -and $_.confidence -eq 'high' }).Count
+          $warnings = $findings.Count - $errors
+          # Match actions/toolkit's escapeData / escapeProperty, percent first.
+          function Escape-Command([string]$Value, [switch]$Property) {
+            $value = $Value.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            if ($Property) { $value = $value.Replace(':', '%3A').Replace(',', '%2C') }
+            $value
+          }
+          if ($annotations -and -not $githubFormat) {
+            foreach ($f in $findings) {
+              $level = if ($f.kind -eq 'modern' -and $f.confidence -eq 'high') { 'error' } else { 'warning' }
+              $file = Escape-Command $f.file -Property
+              $title = Escape-Command "modern-tara: $($f.rule)" -Property
+              $message = Escape-Command $f.message
+              Write-Output "::$level file=$file,line=$($f.line),col=$($f.column),title=${title}::$message"
+            }
+          }
+          # The code fence below also covers file names, messages and waiver reasons.
+          $details = @(
+            foreach ($f in $findings) { "$($f.file):$($f.line):$($f.column) [$($f.kind) $($f.confidence)] $($f.rule): $($f.message)" }
+            foreach ($f in $doc.waived) { "$($f.file):$($f.line):$($f.column) [waived] $($f.rule): $($f.message) (reason: $($f.waiver.reason))" }
+          )
+          if ($details.Count -gt 0) { $text += "`n" + ($details -join "`n") + "`n" }
+          if ($annotations -and ($errors -gt 10 -or $warnings -gt 10)) {
+            $text += "`nGitHub displays at most 10 error and 10 warning annotations per step; this report has $errors errors and $warnings warnings. All findings are listed above and in the JSON report.`n"
+          }
+        }
         # A fence longer than any backtick run in the text (a file name may hold ```).
         $longest = (@([regex]::Matches($text, '`+')) | ForEach-Object Length | Measure-Object -Maximum).Maximum
         $fence = '`' * [Math]::Max(3, 1 + [int]$longest)

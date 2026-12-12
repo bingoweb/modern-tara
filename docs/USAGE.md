@@ -59,7 +59,7 @@ How the tools end with the run:
 
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--quiet]
+                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--format json|github] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
 modern-tara hook          # a Claude Code PostToolUse hook, see below
@@ -96,10 +96,26 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
 
 - stdout: JSON (or `--json FILE`); stderr: one line per stack, a total line,
   and with `--gate` a final gate line. `--quiet` drops all of stderr.
+- `--format github` writes GitHub workflow commands to stdout instead of JSON:
+  one `::error` for each high-confidence `modern` finding, `::warning` for
+  every other active finding, none for `waived`. Each command has `file`,
+  `line`, `col` and `title` (`modern-tara: <rule>`) and the finding's message.
+  Percent signs, CR and LF are escaped in messages and properties; properties
+  also escape colons and commas, following
+  [actions/toolkit](https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts).
+  `--json FILE` still writes the complete JSON report alongside these
+  commands. Without `--format`, stdout and `--json` behave as before;
+  `--format json` explicitly selects that default. Summary and exit codes are
+  unchanged; `--quiet` does not suppress annotations. All commands are emitted,
+  even when GitHub's display limit is exceeded. For example:
+
+  ```sh
+  modern-tara scan --range origin/main..HEAD --gate --format github --json report.json
+  ```
 - No arguments at all print the usage on stderr and exit 2.
 - The command line is parsed by clap. `--option=value` works as well as
   `--option value`. An option that takes one value (`--repo`, `--range`,
-  `--json`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
+  `--json`, `--format`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
   twice is an error (exit 2), never a silent last-one-wins: the action appends
   the caller's `args` after its own. A switch (`--quiet`, `--gate`, ...)
   given twice means the same as once. `--files` takes paths up to the next
@@ -1337,8 +1353,9 @@ there with exit 2. Any other ref (`@main`) needs the `version` input.
 |---|---|---|
 | `version` | the release of the tag or commit the action is used at | a release tag (`v<major>.<minor>.<patch>`, with an optional `-<pre-release>`), v0.7.0 or newer: older releases do not fail the gate when `--stacks` leaves out a stack the change touches, so a green run would be false; the action refuses an older tag with that reason |
 | `range` | chosen from the event ([below](#which-commits-are-scanned)) | `a..b` or `a...b`, used as given; a value that starts with `-`, holds a space or has no `..` is refused |
-| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `waivers` and `allow-skipped` inputs instead of those options (`--range` and `--json` in `args` stop the action with exit 2, because scan refuses a repeated option; so do `-h`, `--help`, `-V` and `--version`, which would scan nothing); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
+| `args` | none | more `scan` arguments, split on spaces (`--repo <dir>` is one: the action itself passes no `--repo`, and `.` is scan's default); the action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--waivers` and `--allow-skipped` itself, so use the `range`, `annotations`, `waivers` and `allow-skipped` inputs instead of those options (`--range`, `--json` and `--format` in `args` stop the action with exit 2; so do `-h`, `--help`, `-V` and `--version`, which would scan nothing); with `--stacks`, a change that touches a stack the list leaves out fails the gate (exit 2) unless `allow-skipped` names that stack |
 | `waivers` | the scanned revision's own `modern-tara.toml` | a waiver file in the checkout, passed as `--waivers`; most repositories leave it empty |
+| `annotations` | `true` | emit file and line annotations for active findings; `false` disables them without changing the JSON, job summary or gate |
 | `allow-skipped` | none, so a skipped stack, an unscanned file or a touched stack `--stacks` leaves out fails the gate | passed as `--allow-skipped` |
 | `allow-pull-request-target` | `false` | `true` lets the action run under `pull_request_target`; read [pull_request_target](#pull_request_target) first |
 | `archive`, `test-event` | none | for testing this action only ([below](#testing-the-action)) |
@@ -1489,8 +1506,26 @@ windows-2025 and ubuntu-24.04 images have 7.6). The Go stack needs `actions/setu
 this step (as above); a runner's preinstalled older Go makes the stack
 `skipped`.
 
-The stderr summary goes to the job summary, in a code fence longer than any
-run of backticks in it (a file name may hold three).
+The stderr summary goes to the job summary, followed by every finding's
+file, line, column, kind, confidence, rule and message. Waived findings are
+also listed, marked `waived`, with their reasons. A code fence longer than
+any run of backticks covers the whole text (a file name may hold three).
+
+By default, the scan step also emits an annotation for every active finding:
+high-confidence `modern` findings use `::error`, all others use `::warning`.
+Waived findings emit no command. Annotations name the file, line and column
+and have the title `modern-tara: <rule>`, so GitHub can display them on the
+pull request's **Files changed** tab. Set `annotations: 'false'` under
+`with` to disable them. The gate still uses scan's exit code; annotation
+commands themselves do not change it.
+
+GitHub displays at most 10 error and 10 warning annotations per step. If
+either count exceeds its limit, the job summary says so and gives both
+counts; all findings remain listed in the summary and JSON, and every
+command is still emitted to the log. The action uses Rust's `--format github`
+when the binary's `scan --help` advertises `--format`; for older supported
+releases it converts the JSON to the same escaped commands in PowerShell,
+without scanning again. The `annotations` input controls both paths.
 
 ### Testing the action
 

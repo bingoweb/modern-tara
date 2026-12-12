@@ -252,6 +252,7 @@ fn default_vars(work: &Work, repo: &Path) -> Vec<(String, String)> {
         ("MT_ARGS", "--stacks python".into()),
         ("MT_WAIVERS", String::new()),
         ("MT_ALLOW_SKIPPED", String::new()),
+        ("MT_ANNOTATIONS", "true".into()),
         ("MT_ALLOW_PRT", "false".into()),
         ("MT_TEST_EVENT", String::new()),
         ("MT_PR_BASE", String::new()),
@@ -1333,6 +1334,96 @@ fn job_summary_fence_is_longer_than_any_backtick_run_in_the_text() {
     assert!(text.contains("a```b.py"), "{text}");
 }
 
+/// Older releases still get annotations from JSON; the display limit never
+/// truncates the commands, the JSON or the summary (including waivers).
+#[test]
+fn annotations_from_older_releases_and_summary_limits() {
+    assert!(available(), "these action tests need pwsh and git");
+    let action = action_text();
+    let mut input = action.lines().skip_while(|l| *l != "  annotations:").skip(1).take_while(|l| l.starts_with("    "));
+    assert!(input.any(|l| l.trim() == "default: \"true\""));
+    for (errors, warnings, enabled) in [(10, 10, true), (11, 10, true), (10, 11, true), (11, 11, false)] {
+        let work = Work::new();
+        let origin = work.path("origin");
+        init(&origin);
+        commit(&origin, "a");
+        let mut findings = Vec::new();
+        for i in 0..errors + warnings {
+            let (kind, confidence) = if i < errors {
+                ("modern", "high")
+            } else {
+                [("modern", "low"), ("needs-newer", "high"), ("baseline", "high"), ("needs-newer", "low"), ("baseline", "low")][(i - errors) % 5]
+            };
+            findings.push(serde_json::json!({
+                "file": "src/a:%0A,b\r\n.py", "line": i + 1, "column": 9,
+                "rule": "rule:%,\r\nname", "message": format!("finding {i}: 100%,\r\n::error::injected ```"),
+                "kind": kind, "confidence": confidence,
+            }));
+        }
+        let mut waived = findings[0].clone();
+        waived["message"] = "waived only".into();
+        waived["waiver"] = serde_json::json!({"reason": "keep ``` this"});
+        let fixture = serde_json::json!({"findings": findings, "waived": [waived]});
+        fs::write(origin.join("fixture.json"), fixture.to_string()).unwrap();
+        let legacy = r"function Invoke-Legacy {
+          if ($args -contains '--help') { 'legacy scan help'; $global:LASTEXITCODE = 0; return }
+          if ($args -contains '--format') { throw 'legacy binary has no --format' }
+          $at = [Array]::IndexOf($args, '--json')
+          Copy-Item -LiteralPath 'fixture.json' -Destination $args[$at + 1]
+          Write-Error -Message 'legacy summary' -ErrorAction Continue
+          $global:LASTEXITCODE = 1
+        }
+";
+        let run = run_steps_with(
+            &work,
+            &[SCAN],
+            &origin,
+            &[("MT_EXE", "Invoke-Legacy"), ("MT_SCOPE", "HEAD..HEAD"), ("MT_ANNOTATIONS", if enabled { "true" } else { "false" })],
+            legacy,
+        );
+        assert_eq!(run.code, 1, "{}", run.out);
+        assert_eq!(run.report, Some(fixture));
+        assert_eq!(run.out.matches("::error file=").count(), if enabled { errors } else { 0 }, "{}", run.out);
+        assert_eq!(run.out.matches("::warning file=").count(), if enabled { warnings } else { 0 }, "{}", run.out);
+        assert!(!run.out.contains("waived only"), "{}", run.out);
+        if enabled {
+            assert!(
+                run.out.contains(
+                    "file=src/a%3A%250A%2Cb%0D%0A.py,line=1,col=9,title=modern-tara%3A rule%3A%25%2C%0D%0Aname::finding 0: 100%25,%0D%0A::error::injected ```"
+                ),
+                "{}",
+                run.out
+            );
+        }
+        let text = fs::read_to_string(work.path("runner/job-summary.md")).unwrap().replace("\r\n", "\n");
+        assert!(text.starts_with("````text\n") && text.contains("legacy summary"), "{text}");
+        assert!(text.contains(&format!("finding {}:", errors + warnings - 1)), "{text}");
+        assert!(text.contains("[waived]") && text.contains("waived only") && text.contains("keep ``` this"), "{text}");
+        assert_eq!(text.contains("at most 10 error and 10 warning"), enabled && (errors > 10 || warnings > 10), "{text}");
+    }
+}
+
+#[test]
+fn rust_annotations_can_be_disabled_without_changing_the_gate_or_report() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    let a = commit(&origin, "a");
+    commit_file(&origin, "app.py", RED);
+    for enabled in ["true", "false"] {
+        let run = scan(&work, &origin, &[("MT_BEFORE", &a), ("MT_ANNOTATIONS", enabled)]);
+        assert_eq!(run.code, 1, "{}", run.out);
+        let doc = run.report.unwrap();
+        assert_eq!(doc["stacks"][0]["status"], "ok", "the python tools are needed: {doc}");
+        let high = doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "modern" && f["confidence"] == "high").count();
+        assert!(high > 0, "{doc}");
+        assert_eq!(run.out.matches("::error file=app.py,").count(), if enabled == "true" { high } else { 0 }, "{}", run.out);
+        let summary = fs::read_to_string(work.path("runner/job-summary.md")).unwrap();
+        assert!(summary.contains("app.py:3:") && summary.contains("UP018"), "{summary}");
+    }
+}
+
 #[test]
 fn a_failed_scan_is_exit_2() {
     if !available() {
@@ -1520,15 +1611,20 @@ fn install_tools_sh_runs_only_the_parts_asked_for() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown part: nope"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// A stand-in for `modern-tara` that writes its arguments, space-separated, to `args.txt` next to it.
+/// A stand-in with --format support that writes its arguments, space-separated,
+/// to `args.txt` next to it.
 fn echo_stub(work: &Work) -> PathBuf {
     if cfg!(windows) {
         let path = work.path("echo.cmd");
-        fs::write(&path, format!("@echo %* > \"%~dp0args.txt\"\r\n{}", stub_tail(0))).unwrap();
+        fs::write(&path, format!("@echo %* > \"%~dp0args.txt\"\r\n@if \"%~2\"==\"--help\" echo   --format\r\n{}", stub_tail(0))).unwrap();
         path
     } else {
         let path = work.path("echo.sh");
-        fs::write(&path, format!("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\n{}", stub_tail(0))).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\nif [ \"$2\" = --help ]; then echo '  --format'; fi\n{}", stub_tail(0)),
+        )
+        .unwrap();
         assert!(Command::new("chmod").arg("0755").arg(&path).status().expect("chmod").success());
         path
     }
@@ -1568,6 +1664,7 @@ fn inputs_reach_the_command_line_and_the_report_output_is_set() {
     assert!(has(&got, &["--waivers", "waivers.toml"]), "{got:?}");
     assert!(has(&got, &["--allow-skipped", "js,rust"]), "{got:?}");
     assert!(has(&got, &["--json", &report]), "{got:?}");
+    assert!(has(&got, &["--format", "github"]), "a capable binary renders annotations in Rust: {got:?}");
     assert!(got.iter().any(|a| a == "--gate"), "{got:?}");
     let output = fs::read_to_string(work.path("runner").join("output.txt")).unwrap();
     assert!(output.lines().any(|l| l == format!("report={report}")), "{output}");
@@ -1616,7 +1713,7 @@ fn range_and_json_in_args_are_refused_before_anything_runs() {
     let origin = work.path("origin");
     init(&origin);
     commit(&origin, "a");
-    for args in ["--range a..b", "--stacks rust --range=a..b", "--json out.json", "--json=out.json"] {
+    for args in ["--range a..b", "--stacks rust --range=a..b", "--json out.json", "--json=out.json", "--format github", "--format=github"] {
         let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", args)]);
         assert_eq!(run.code, 2, "{args}: {}", run.out);
         assert!(run.out.contains("use the inputs"), "{args}: {}", run.out);

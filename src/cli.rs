@@ -1,7 +1,7 @@
 //! Command-line options.
 
 use crate::hook::{COOLDOWN, DEFAULT_BUDGET_SECS, DEFAULT_SLOW_SECS};
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -54,7 +54,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Sub {
-    /// Scan the changed lines of a repository and print a JSON report
+    /// Scan the changed lines of a repository and print a report
     Scan(Box<ScanArgs>),
     #[command(about = "A Claude Code PostToolUse hook (see `modern-tara help hook`)", long_about = hook_help(), disable_help_flag = true)]
     Hook {
@@ -76,6 +76,13 @@ struct RangeSpec {
     from: String,
     to: String,
     merge_base: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    #[default]
+    Json,
+    Github,
 }
 
 #[derive(Debug, Args)]
@@ -103,9 +110,12 @@ struct ScanArgs {
     /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go
     #[arg(long, value_name = "LIST", value_parser = stacks_arg)]
     stacks: Option<StackList>,
-    /// Write the JSON report to FILE instead of stdout
+    /// Write the JSON report to FILE (also with --format github)
     #[arg(long, value_name = "FILE")]
     json: Option<PathBuf>,
+    /// Stdout format; github emits workflow annotations (also with --json FILE)
+    #[arg(long, value_enum, default_value = "json")]
+    format: Format,
     /// No summary on stderr
     #[arg(short, long, overrides_with = "quiet")]
     quiet: bool,
@@ -145,6 +155,7 @@ pub struct Opts {
     pub all_lines: bool,
     pub stacks: Option<Vec<String>>,
     pub json_out: Option<PathBuf>,
+    pub format: Format,
     pub quiet: bool,
     pub git_safe: bool,
     pub timeout: Option<Duration>,
@@ -176,6 +187,7 @@ impl From<ScanArgs> for Opts {
             all_lines: a.all_lines,
             stacks: a.stacks.map(|l| l.0),
             json_out: a.json,
+            format: a.format,
             quiet: a.quiet,
             git_safe: a.git_safe,
             timeout: a.timeout,
@@ -323,6 +335,20 @@ mod tests {
         assert!(parsed(&["scan", "--no-waivers", "--waivers", "a.toml"]).is_err());
         let (help, _, _) = refused(&["scan", "--help"]);
         assert!(help.contains("--waivers") && help.contains("--no-waivers"));
+    }
+
+    #[test]
+    fn output_formats() {
+        assert_eq!(scan(&["scan"]).format, Format::Json);
+        assert_eq!(scan(&["scan", "--format=json"]).format, Format::Json);
+        let o = scan(&["scan", "--format", "github", "--json", "report.json", "--quiet"]);
+        assert_eq!(o.format, Format::Github);
+        assert_eq!(o.json_out, Some(PathBuf::from("report.json")));
+        assert!(o.quiet);
+        for args in [&["scan", "--format", "text"][..], &["scan", "--format"], &["scan", "--format", "json", "--format=github"]] {
+            let (_, stdout, code) = refused(args);
+            assert!(!stdout && code == 2, "{args:?}");
+        }
     }
 
     #[test]

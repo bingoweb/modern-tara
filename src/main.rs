@@ -5,7 +5,8 @@
 //!
 //! Detects each stack the change touches and its version pins, runs that
 //! stack's modernizer rules on a temp copy (never in the repository), keeps
-//! findings on changed lines and prints JSON (stdout) plus a summary (stderr).
+//! findings on changed lines and prints JSON or GitHub annotations (stdout)
+//! plus a summary (stderr).
 //! Findings that need a newer toolchain or pin are `needs-newer`, with the
 //! upgrade that unlocks them.
 
@@ -121,8 +122,11 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(path) = &o.json_out {
         std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
-    } else {
+    } else if o.format == cli::Format::Json {
         write_stdout(&format!("{text}\n"))?;
+    }
+    if o.format == cli::Format::Github {
+        write_stdout(&report::github_annotations(&scanned.findings))?;
     }
     let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let code = report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate);
