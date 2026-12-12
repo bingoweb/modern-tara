@@ -35,11 +35,15 @@ modern-tara scan --repo . --range origin/main..HEAD
 modern-tara scan --repo . --range origin/main..HEAD --gate
 modern-tara scan --repo . --files src/app.py --all-lines
 modern-tara scan --repo . --range origin/main..HEAD --format github --json report.json
+modern-tara scan --repo . --range origin/main..HEAD --format sarif --json report.json
+modern-tara scan --repo . --range origin/main..HEAD --format github --sarif report.sarif
 ```
 
 `--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
 
 Kısa yazılışlar: `-q` (`--quiet`), `-V` ve `version` (`--version`), `-h` ve `help` (`--help`). Değer alan bir seçenek iki kez verilirse komut 2 ile çıkar; `--seçenek=değer` biçimi de kabul edilir.
+
+`--format sarif`, SARIF 2.1.0 raporunu stdout'a yazar; `--json FILE` aynı anda JSON'u dosyaya kaydedebilir. `--sarif FILE` ise stdout biçiminden bağımsız olarak SARIF'i dosyaya yazar; böylece `github` ek açıklamaları veya `none` ile de kullanılabilir. Kesin `modern` bulgular `error`, diğerleri (`baseline` dahil) `warning` olur. İstisnalar gerekçeleriyle `external` suppression olarak rapora katılır. Parmak izi kural, göreli dosya yolu ve taranan satırın başındaki/sonundaki boşluklar ayıklanmış içeriğinden üretilir; satır numarası değişince aynı kalır. İçerik okunamazsa mesaj kullanılır. Taranamayan dosyalar ayrıca bildirilir; eksik tarama, `--allow-skipped` verilse bile SARIF'te `executionSuccessful: false` olarak görünür. Ayrıntılar: [SARIF](docs/USAGE.md#sarif).
 
 Bazen eski biçim bilerek kalır: bir modül dizisi bitene kadar CommonJS, açılışı bekletmemesi gereken bir `.catch()` zinciri gibi. Bunları deponun kökündeki `modern-tara.toml` dosyasına kural, yol ve gerekçeyle yazıyorum (`# noqa`, `eslint-disable`, `#[allow]` gibi satır içi susturmalar bulguyu gizlemez); istenirse bir bitiş tarihi de veriliyor. Bu bulgular raporda `waived` olarak görünür ve kapıyı durdurmaz; süresi dolan istisnanın bulguları ise kendiliğinden yeniden sayılır.
 
@@ -119,6 +123,31 @@ Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket
 `pull_request_target` altında eylem çalışmaz, 2 ile çıkar: bu olay temel deponun yazma yetkili anahtarı ve sırlarıyla çalışır, eylem ise pull request'in kodunu derler (Rust `build.rs`, MSBuild hedefleri). Bilerek açmak için `allow-pull-request-target: true` verilir; o zaman da işin yalnız okuma yetkisi olmalı, hiçbir sır kullanılmamalı ve `actions/checkout` `persist-credentials: false` ile çalışmalı. Riskin tamamı: [docs/USAGE.md](docs/USAGE.md#pull_request_target).
 
 Eylem her etkin bulgu için dosya, satır ve sütun belirten bir GitHub ek açıklaması da üretir; PR'ın **Files changed** sekmesinde ilgili satırda görünür. Kesin `modern` bulgu `error`, diğer bulgular `warning` olur; `waived` bulgular için ek açıklama üretilmez. `with: { annotations: 'false' }` ile kapatılır; JSON raporu, iş özeti ve kapının çıkış kodu aynı kalır. GitHub bir adımda en çok 10 hata ve 10 uyarı ek açıklaması gösterir; sınır aşılırsa özet bunu söyler ve tüm bulguları (istisnalar dahil) yine listeler. CLI'de `--format github` ek açıklamaları stdout'a yazar; `--json report.json` ile JSON ayrıca dosyaya kaydedilir. Eylem bu biçimi destekleyen CLI'de Rust çıktısını kullanır, eski desteklenen sürümlerde aynı komutları JSON'dan üretir.
+
+### SARIF yükleme
+
+Eylemin `sarif` girdisi varsayılan olarak boştur; bir dosya yolu verilirse o dosyaya SARIF yazar, kendisi yükleme yapmaz. CLI sürümünün `--sarif` seçeneğini desteklemesi gerekir (yayımlanmış v0.9.1 paketi bu seçeneği içermez). Code scanning'e yüklemeyi ayrı bir adım yapar; `<sarif-release-tag>` yerine bu desteği içeren sürümün etiketini veya sürüm commit'ini koyun:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  - uses: bingoweb/modern-tara@<sarif-release-tag>
+    with:
+      sarif: modern-tara.sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    if: ${{ !cancelled() && hashFiles('modern-tara.sarif') != '' }}
+    with:
+      sarif_file: modern-tara.sarif
+      category: modern-tara
+```
+
+Yükleme koşulu, kapı bulgu nedeniyle adımı durdursa da üretilen raporu gönderir. modern-tara yalnız değişen satırları raporladığı için bu rapor tüm deponun taraması sayılmaz; değişiklikte görünmeyen bulgular sonraki yüklemede kapanabilir. Tam depo görünümü için ayrı bir kategoriyle `args: --all-lines` kullanın. [Yükleme örneği ve ayrıntılar](docs/USAGE.md#uploading-sarif).
 
 ## Bilmeniz gerekenler
 

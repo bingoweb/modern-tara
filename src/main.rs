@@ -18,6 +18,7 @@ mod hook;
 mod pins;
 mod proc;
 mod report;
+mod sarif;
 mod stacks;
 mod toolset;
 mod waiver;
@@ -128,6 +129,15 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     if o.format == cli::Format::Github {
         write_stdout(&report::github_annotations(&scanned.findings))?;
     }
+    if let Some(doc) = &scanned.sarif {
+        let text = format!("{}\n", serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?);
+        if let Some(path) = &o.sarif_out {
+            std::fs::write(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        if o.format == cli::Format::Sarif {
+            write_stdout(&text)?;
+        }
+    }
     let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let code = report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate);
     if !o.quiet {
@@ -142,6 +152,7 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
 /// findings on changed lines that no waiver covers, and what the report adds
 /// next to them.
 struct Scanned {
+    sarif: Option<serde_json::Value>,
     /// The top level (or folder), with `/`.
     repo: String,
     /// The report's `change` object.
@@ -241,10 +252,11 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     warnings.extend(reports.iter().flat_map(|r| r.warnings.iter().cloned()));
     warnings.extend(waivers.warnings(today, o.all_lines));
 
-    Ok(Scanned {
+    let mut scanned = Scanned {
+        sarif: None,
         repo: change.root.to_string_lossy().replace('\\', "/"),
         waivers: waivers.to_json(today),
-        describe: change.describe,
+        describe: change.describe.clone(),
         reports,
         findings,
         waived,
@@ -252,7 +264,11 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         no_stack,
         excluded,
         left_out,
-    })
+    };
+    if o.format == cli::Format::Sarif || o.sarif_out.is_some() {
+        scanned.sarif = Some(sarif::document(VERSION, &change, &scanned.reports, &scanned.findings, &scanned.extras()));
+    }
+    Ok(scanned)
 }
 
 /// Touched files no stack could copy are unscanned everywhere: a name or a

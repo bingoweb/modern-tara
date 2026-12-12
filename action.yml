@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   args:
-    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python` or `--repo <dir>`). The action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--waivers` and `--allow-skipped` itself; use the range, annotations, waivers and allow-skipped inputs instead (`--range`, `--json` and `--format` in args stop the action with exit 2). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
+    description: More arguments for `modern-tara scan`, split on spaces (for example `--stacks rust,python` or `--repo <dir>`). The action passes `--range`, `--json`, `--gate`, optionally `--format` and, from their inputs, `--sarif`, `--waivers` and `--allow-skipped` itself; use the range, annotations, sarif, waivers and allow-skipped inputs instead (`--range`, `--json`, `--format` and `--sarif` in args stop the action with exit 2). With `--stacks`, a change that touches a stack the list leaves out fails the gate with exit 2 unless the allow-skipped input names that stack.
     required: false
     default: ""
   allow-skipped:
@@ -26,6 +26,10 @@ inputs:
     description: Emit file and line annotations for active findings (errors for high-confidence modern findings, warnings for the rest). Set false to disable; JSON, the job summary and the gate are unchanged.
     required: false
     default: "true"
+  sarif:
+    description: Write SARIF 2.1.0 to this path, alongside JSON and optional annotations. Empty disables it; requires a CLI release supporting --sarif. Does not upload the file.
+    required: false
+    default: ""
   allow-pull-request-target:
     description: true lets the action run under pull_request_target, where it builds the pull request's code (Rust build.rs, MSBuild targets) inside the base repository's job; read "pull_request_target" in docs/USAGE.md first. Default false, which stops the action with exit 2 under that event.
     required: false
@@ -153,8 +157,8 @@ runs:
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
         # The scan step passes these itself; repeated in args, scan would stop with exit 2 (repeated option).
-        if ($env:MT_ARGS -match '(^|\s)--(range|json|format)(\s|=|$)') {
-          throw 'modern-tara: the action passes --range, --json, --gate, --format, --waivers and --allow-skipped to scan itself; use the inputs (range, annotations, waivers, allow-skipped) instead of putting them in args'
+        if ($env:MT_ARGS -match '(^|\s)--(range|json|format|sarif)(\s|=|$)') {
+          throw 'modern-tara: the action passes --range, --json, --gate, --format, --sarif, --waivers and --allow-skipped to scan itself; use the inputs (range, annotations, sarif, waivers, allow-skipped) instead of putting them in args'
         }
         # Scan would print its usage and exit 0 (-h, --help) or stop on an unknown option (-V, --version): no scan, or a red one for the wrong reason.
         if ($env:MT_ARGS -match '(^|\s)(-h|-V|--help|--version)(\s|=|$)') {
@@ -419,11 +423,14 @@ runs:
         MT_WAIVERS: ${{ inputs.waivers }}
         MT_ALLOW_SKIPPED: ${{ inputs.allow-skipped }}
         MT_ANNOTATIONS: ${{ inputs.annotations }}
+        MT_SARIF: ${{ inputs.sarif }}
       run: |
         $ErrorActionPreference = 'Stop'
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
         if (-not $env:MT_SCOPE) { throw 'modern-tara: the range step chose no range' }
+        # Do not let a failed scan leave an older file for upload-sarif.
+        if ($env:MT_SARIF -and (Test-Path -LiteralPath $env:MT_SARIF -PathType Leaf)) { Remove-Item -LiteralPath $env:MT_SARIF }
         # The pinned ruff and ast-grep before any other on the runner's PATH, for this step only.
         $env:PATH = (Join-Path $HOME '.local' 'bin') + [IO.Path]::PathSeparator + $env:PATH
         $scope = @('--range', $env:MT_SCOPE) + @(if ($env:MT_ALL_LINES -eq 'true') { '--all-lines' })
@@ -439,9 +446,14 @@ runs:
         # Older supported releases have no --format: keep their JSON/gate behaviour,
         # and render their annotations from the report below instead of scanning twice.
         $githubFormat = $false
-        if ($annotations) {
+        if ($annotations -or $env:MT_SARIF) {
           $help = (& $env:MT_EXE scan --help 2>$null) -join "`n"
-          $githubFormat = $LASTEXITCODE -eq 0 -and $help -match '(?m)^\s+--format\b'
+          $helpOk = $LASTEXITCODE -eq 0
+          if ($env:MT_SARIF) {
+            if (-not $helpOk -or $help -notmatch '(?m)^\s+--sarif\b') { throw 'modern-tara: this CLI release does not support --sarif; select a release that supports SARIF or clear the sarif input' }
+            $extra += @('--sarif', $env:MT_SARIF)
+          }
+          $githubFormat = $annotations -and $helpOk -and $help -match '(?m)^\s+--format\b'
           if ($githubFormat) { $extra = @('--format', 'github') + $extra }
         }
         # A report left by an earlier run of this step (a re-run on the same runner) must not stand in for this scan's.
