@@ -2443,6 +2443,42 @@ fn json_goes_to_the_file_and_stdout_stays_empty() {
 }
 
 #[test]
+fn github_output_keeps_json_summary_gate_and_waivers() {
+    let r = python_repo("cli-github", ">=3.12", OLD_STR);
+    fs::write(r.0.join("waived.py"), OLD_STR).unwrap();
+    fs::write(r.0.join("modern-tara.toml"), "[[waiver]]\nrule = \"UP018\"\npaths = [\"waived.py\"]\nreason = \"keep\"\n").unwrap();
+    let (code, reference) = scan(&r.0, &["--all-lines", "--stacks", "python", "--gate"]);
+    assert_eq!(reference["stacks"][0]["status"], "ok", "the python tools are needed: {reference}");
+    assert_eq!(code, 1, "{reference}");
+    assert!(!reference["waived"].as_array().unwrap().is_empty(), "{reference}");
+    let report = r.0.join("report.json");
+    let path = report.to_string_lossy().into_owned();
+    for (file, quiet) in [(false, false), (true, false), (true, true)] {
+        let mut args = vec!["--all-lines", "--stacks", "python", "--gate", "--format", "github"];
+        if file {
+            args.extend(["--json", path.as_str()]);
+        }
+        if quiet {
+            args.push("--quiet");
+        }
+        let (got, stdout, stderr) = scan_raw(&r.0, &args);
+        assert_eq!(got, code, "{stdout}{stderr}");
+        assert!(stdout.starts_with("::error file=app.py,line=3,col="), "{stdout}");
+        assert_eq!(stdout.lines().count(), reference["findings"].as_array().unwrap().len(), "{stdout}");
+        assert!(!stdout.contains("file=waived.py,"), "{stdout}");
+        assert_eq!(stderr.is_empty(), quiet, "{stderr}");
+        if !quiet {
+            assert!(stderr.contains("gate stopped") && stderr.contains("waived"), "{stderr}");
+        }
+        if file {
+            let doc: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            assert_eq!(doc["findings"], reference["findings"]);
+            assert_eq!(doc["waived"], reference["waived"]);
+        }
+    }
+}
+
+#[test]
 fn an_unwritable_json_path_is_exit_2() {
     let r = notes_repo("cli-json-bad");
     let path = r.0.join("no-such-folder").join("r.json").to_string_lossy().into_owned();

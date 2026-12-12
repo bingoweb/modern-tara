@@ -32,6 +32,7 @@ Her bulgunun bir de güven düzeyi var. Yalnızca düzeltmesi birebir, mekanik v
 modern-tara scan --repo . --range origin/main..HEAD
 modern-tara scan --repo . --range origin/main..HEAD --gate
 modern-tara scan --repo . --files src/app.py --all-lines
+modern-tara scan --repo . --range origin/main..HEAD --format github --json report.json
 ```
 
 `--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
@@ -102,6 +103,8 @@ Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler eti
 Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket için ve GitHub'ın kendi çalıştırıcısında üretildiğini (attestation) ve SHA256'sını doğrular. Yalnız değişikliğin dokunduğu dillerin araçlarını kurar, olaya göre seçtiği aralığı `--gate` ile tarar ve özeti iş akışı sayfasına yazar. Varsayılan dala yapılan push `before..sha` ile, zorla yapılan (force) push ortak atadan bu yana taranır; başka bir dala ya da etikete yapılan push, o dalın varsayılan dala eklediği her şeyle taranır. Eylem bir sürüm etiketinin commit'ine de sabitlenebilir (`@<commit>`): sürüm o commit'in `Cargo.toml`'undan okunur ve zip'in tam o commit'ten üretildiği de denetlenir. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#github-action).
 
 `pull_request_target` altında eylem çalışmaz, 2 ile çıkar: bu olay temel deponun yazma yetkili anahtarı ve sırlarıyla çalışır, eylem ise pull request'in kodunu derler (Rust `build.rs`, MSBuild hedefleri). Bilerek açmak için `allow-pull-request-target: true` verilir; o zaman da işin yalnız okuma yetkisi olmalı, hiçbir sır kullanılmamalı ve `actions/checkout` `persist-credentials: false` ile çalışmalı. Riskin tamamı: [docs/USAGE.md](docs/USAGE.md#pull_request_target).
+
+Eylem her etkin bulgu için dosya, satır ve sütun belirten bir GitHub ek açıklaması da üretir; PR'ın **Files changed** sekmesinde ilgili satırda görünür. Kesin `modern` bulgu `error`, diğer bulgular `warning` olur; `waived` bulgular için ek açıklama üretilmez. `with: { annotations: 'false' }` ile kapatılır; JSON raporu, iş özeti ve kapının çıkış kodu aynı kalır. GitHub bir adımda en çok 10 hata ve 10 uyarı ek açıklaması gösterir; sınır aşılırsa özet bunu söyler ve tüm bulguları (istisnalar dahil) yine listeler. CLI'de `--format github` ek açıklamaları stdout'a yazar; `--json report.json` ile JSON ayrıca dosyaya kaydedilir. Eylem bu biçimi destekleyen CLI'de Rust çıktısını kullanır, eski desteklenen sürümlerde aynı komutları JSON'dan üretir.
 
 ## Bilmeniz gerekenler
 

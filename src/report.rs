@@ -1,4 +1,4 @@
-//! Findings, per-stack results, the JSON report and the stderr summary.
+//! Findings, per-stack results, JSON, GitHub annotations and the stderr summary.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -94,6 +94,28 @@ impl Finding {
     pub fn stops_gate(&self) -> bool {
         self.kind == Kind::Modern && self.confidence == Confidence::High
     }
+}
+
+/// GitHub workflow commands for every active finding, in report order.
+/// Waived findings live separately and never reach this list. GitHub limits
+/// displayed annotations, but the log still gets every command.
+pub fn github_annotations(findings: &[Finding]) -> String {
+    let mut out = String::new();
+    for f in findings {
+        let level = if f.stops_gate() { "error" } else { "warning" };
+        let file = github_escape(&f.file, true);
+        let title = github_escape(&format!("modern-tara: {}", f.rule), true);
+        let message = github_escape(&f.message, false);
+        let _ = writeln!(out, "::{level} file={file},line={},col={},title={title}::{message}", f.line, f.column);
+    }
+    out
+}
+
+/// actions/toolkit's escapeData / escapeProperty: escape percent first so
+/// literal encoded sequences cannot become command separators on decoding.
+fn github_escape(text: &str, property: bool) -> String {
+    let escaped = text.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    if property { escaped.replace(':', "%3A").replace(',', "%2C") } else { escaped }
 }
 
 /// The exit code: `1` when a finding counts (with `gate`, only high-confidence
@@ -439,6 +461,42 @@ mod tests {
     fn low(mut f: Finding) -> Finding {
         f.confidence = Confidence::Low;
         f
+    }
+
+    #[test]
+    fn github_levels_follow_the_gate_for_every_kind_and_confidence() {
+        let mut findings = Vec::new();
+        for kind in [Kind::Modern, Kind::NeedsNewer, Kind::Baseline] {
+            findings.push(finding("src/app.py", 7, kind));
+            findings.push(low(finding("src/app.py", 8, kind)));
+        }
+        let text = github_annotations(&findings);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "::error file=src/app.py,line=7,col=1,title=modern-tara%3A UP006::m");
+        assert!(lines[1..].iter().all(|l| l.starts_with("::warning file=src/app.py,")), "{text}");
+        assert_eq!(github_annotations(&[]), "");
+    }
+
+    #[test]
+    fn github_escapes_data_and_properties_without_double_decoding() {
+        let mut f = finding("src/a:%0A,b\r\n.py", 12, Kind::Modern);
+        f.column = 9;
+        f.rule = "rule:%,\r\nname".into();
+        f.message = "100%: yes,no\r\n::error::injected %0A".into();
+        assert_eq!(
+            github_annotations(&[f]),
+            "::error file=src/a%3A%250A%2Cb%0D%0A.py,line=12,col=9,title=modern-tara%3A rule%3A%25%2C%0D%0Aname::100%25: yes,no%0D%0A::error::injected %250A\n"
+        );
+    }
+
+    #[test]
+    fn github_emits_every_finding_even_above_the_display_limit() {
+        let findings: Vec<_> = (1..=24).map(|line| finding("a.py", line, if line <= 12 { Kind::Modern } else { Kind::Baseline })).collect();
+        let text = github_annotations(&findings);
+        assert_eq!(text.lines().filter(|l| l.starts_with("::error ")).count(), 12);
+        assert_eq!(text.lines().filter(|l| l.starts_with("::warning ")).count(), 12);
+        assert!(text.contains(",line=24,"), "{text}");
     }
 
     /// Placeholder waived findings: `summary` only counts them.
