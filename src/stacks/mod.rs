@@ -311,6 +311,92 @@ pub fn prune_cache(base: &Path, now: SystemTime) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Parse real YAML and exercise its filters against the stack registry,
+    /// so a new scanner extension cannot silently bypass the commit hook.
+    #[test]
+    fn pre_commit_hooks_cover_supported_extensions_and_pins() {
+        use crate::cli::{self, Command, Format};
+        use serde_yaml_ng::Value;
+
+        let hooks: Vec<Value> = serde_yaml_ng::from_str(include_str!("../../.pre-commit-hooks.yaml")).unwrap();
+        assert_eq!(hooks.len(), 2);
+        for (hook, id) in hooks.iter().zip(["modern-tara", "modern-tara-fast"]) {
+            let fast = id.ends_with("-fast");
+            assert_eq!(hook["id"].as_str(), Some(id));
+            assert_eq!(hook["language"].as_str(), Some("system"));
+            assert_eq!(hook["pass_filenames"].as_bool(), Some(false));
+            assert_eq!(hook["always_run"].as_bool(), Some(false));
+            assert_eq!(hook["require_serial"].as_bool(), Some(true));
+            let entry: Vec<String> = hook["entry"].as_str().unwrap().split_whitespace().map(str::to_string).collect();
+            assert_eq!(entry[0], "modern-tara");
+            let Command::Scan(opts) = cli::parse(&entry[1..]).unwrap() else { panic!("not a scan") };
+            assert!(opts.staged && opts.gate && opts.files.is_empty());
+            assert_eq!(opts.format, Format::None);
+            assert!(opts.json_out.is_none());
+            if fast {
+                assert_eq!(opts.stacks, Some(vec!["python".into(), "js".into(), "css".into(), "powershell".into()]));
+                assert_eq!(opts.allow_skipped, ["rust", "csharp", "go"]);
+            } else {
+                assert!(opts.stacks.is_none() && opts.allow_skipped.is_empty());
+            }
+            let filter = regex::Regex::new(hook["files"].as_str().unwrap()).unwrap();
+            for stack in ALL {
+                let expected = !fast || !["rust", "csharp", "go"].contains(&stack);
+                for ext in extensions(stack) {
+                    for path in [format!("file.{ext}"), format!("src/sub/FILE.{}", ext.to_ascii_uppercase())] {
+                        assert_eq!(filter.is_match(&path), expected, "{id}: {path} ({stack})");
+                    }
+                }
+            }
+            let shared = [
+                "pyproject.toml",
+                "ruff.toml",
+                ".ruff.toml",
+                "setup.cfg",
+                ".python-version",
+                "package.json",
+                "package-lock.json",
+                "tsconfig.json",
+                "tsconfig.base.json",
+                "jsconfig.json",
+                ".browserslistrc",
+                "browserslist",
+                "modern-tara.toml",
+            ];
+            let build = [
+                "Cargo.toml",
+                "Cargo.lock",
+                "clippy.toml",
+                ".clippy.toml",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+                "go.mod",
+                "go.sum",
+                "go.work",
+                "go.work.sum",
+                "App.csproj",
+                "Directory.Build.props",
+                "Directory.Build.targets",
+                "Directory.Build.rsp",
+                "Directory.Packages.props",
+                "global.json",
+                "nuget.config",
+                ".editorconfig",
+                "app.globalconfig",
+            ];
+            for (files, expected) in [(shared.as_slice(), true), (build.as_slice(), !fast)] {
+                for file in files {
+                    for path in [(*file).to_string(), format!("nested/{file}")] {
+                        assert_eq!(filter.is_match(&path), expected, "{id}: {path}");
+                    }
+                }
+            }
+            for path in ["README.md", "docs/USAGE.md", "app.html", "style.sass", "module.psd1", "app.py.bak", "notpackage.json", "src/Cargo.toml.bak"] {
+                assert!(!filter.is_match(path), "{id}: unrelated {path}");
+            }
+        }
+    }
+
     #[test]
     fn rel_to_strips_copy_prefix() {
         let copy = Path::new(r"C:\Temp\modern-tara-1-0\rust");

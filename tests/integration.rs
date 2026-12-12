@@ -2443,6 +2443,44 @@ fn json_goes_to_the_file_and_stdout_stays_empty() {
 }
 
 #[test]
+fn no_stdout_format_preserves_staged_gate_summary_and_optional_json() {
+    let r = python_repo("cli-none", ">=3.12", "x = 'clean'\n");
+    // The index is red, the work tree green: a commit hook must read the index.
+    fs::write(r.0.join("app.py"), OLD_STR).unwrap();
+    git(&r.0, &["add", "app.py", "pyproject.toml"]);
+    fs::write(r.0.join("app.py"), "x = 'clean'\n").unwrap();
+    let report = r.0.join("report.json").display().to_string();
+    let base = ["--staged", "--gate", "--format", "none", "--stacks", "python"];
+    for extra in [vec![], vec!["--quiet"], vec!["--json", report.as_str()]] {
+        let (code, stdout, stderr) = scan_raw(&r.0, &[base.as_slice(), extra.as_slice()].concat());
+        assert_eq!(code, 1, "the staged Python finding must stop the gate: {stdout}{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert_eq!(stderr.is_empty(), extra.contains(&"--quiet"), "{stderr}");
+        if extra.contains(&"--json") {
+            let doc: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            assert_eq!(doc["change"]["mode"], "staged");
+            assert!(!doc["findings"].as_array().unwrap().is_empty(), "{doc}");
+        }
+    }
+    git(&r.0, &["add", "app.py"]);
+    let (code, stdout, stderr) = scan_raw(&r.0, &base);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty() && stderr.contains("gate passed"), "{stdout}{stderr}");
+    fs::write(r.0.join("loose.rs"), "fn main() {}\n").unwrap();
+    git(&r.0, &["add", "loose.rs"]);
+    let (code, stdout, stderr) = scan_raw(&r.0, &base);
+    assert_eq!(code, 2, "an excluded stack must still fail: {stderr}");
+    assert!(stdout.is_empty() && stderr.contains("left out"), "{stdout}{stderr}");
+    let (code, stdout, stderr) = scan_raw(&r.0, &[base.as_slice(), &["--allow-skipped", "rust,csharp,go"]].concat());
+    assert_eq!(code, 0, "the fast hook explicitly allows build stacks: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let missing = r.0.join("missing").join("report.json").display().to_string();
+    let (code, stdout, stderr) = scan_raw(&r.0, &["--staged", "--stacks", "python", "--format", "none", "--json", &missing]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty() && stderr.contains("report.json"), "{stdout}{stderr}");
+}
+
+#[test]
 fn github_output_keeps_json_summary_gate_and_waivers() {
     let r = python_repo("cli-github", ">=3.12", OLD_STR);
     fs::write(r.0.join("waived.py"), OLD_STR).unwrap();

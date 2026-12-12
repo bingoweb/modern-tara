@@ -59,7 +59,7 @@ How the tools end with the run:
 
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--format json|github] [--quiet]
+                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--format json|github|none] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
 modern-tara hook          # a Claude Code PostToolUse hook, see below
@@ -113,6 +113,9 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
   ```sh
   modern-tara scan --range origin/main..HEAD --gate --format github --json report.json
   ```
+- `--format none` keeps stdout empty, without creating a report file. The
+  stderr summary and exit code are unchanged; `--quiet` also suppresses the
+  summary. `--json FILE` can still save the complete report with this format.
 - No arguments at all print the usage on stderr and exit 2.
 - The command line is parsed by clap. `--option=value` works as well as
   `--option value`. An option that takes one value (`--repo`, `--range`,
@@ -272,6 +275,114 @@ The `upgrades:` section lists at most five targets, by descending `unlocks`
 it on stderr. The GitHub action includes it in the job summary even with `-q`,
 using the JSON report if necessary; the same dynamically sized code fence
 protects pin names and versions as well as finding text.
+
+## pre-commit and lefthook
+
+Install the release zip and its pinned tools as described in the README,
+and put `modern-tara` on PATH (also for the process running `git commit`).
+These hooks use the installed executable and tools; `language: system`
+does not download or build them. They run from the repository root and scan
+the index with `--staged`: partially staged files are read as committed,
+including staged pins and waivers, independently of their work tree contents.
+They do not change the index or fix source files.
+
+### pre-commit
+
+In the consuming repository's `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/bingoweb/modern-tara
+    rev: <release-tag>
+    hooks:
+      - id: modern-tara
+```
+
+Replace `<release-tag>` with a published version tag that contains these
+hooks and supports `--format none`, and install the matching zip. `v0.9.1`
+predates these hooks; it is not a usable revision for this configuration.
+Then run `uvx pre-commit install` (or `pre-commit install` if already
+installed). Update the tag periodically: only the newest five stable
+releases and their tags are retained.
+
+Choose **one** hook. `modern-tara` scans all seven stacks. To avoid the
+Rust/C#/Go build and type-check passes, replace its id with
+`modern-tara-fast`, which runs:
+
+```sh
+modern-tara scan --staged --gate --format none --stacks python,js,css,powershell --allow-skipped rust,csharp,go
+```
+
+The fast hook explicitly accepts excluded Rust, C# and Go files, even in a
+mixed-language commit. Missing tools or unscanned files in the four selected
+stacks still fail the gate. Keep the full scan in CI.
+
+Both hooks set `pass_filenames: false` and `require_serial: true`: modern-tara
+reads the staged diff itself, once, instead of receiving batches of paths.
+`always_run: false` and the `files` filters trigger only on supported source
+extensions (case-insensitive, components included), pins and configuration
+files: Cargo/clippy manifests, Python/ruff configs, package/TypeScript/
+browserslist configs, Go module/workspace files, .NET project/build files,
+and `modern-tara.toml`. The fast filter covers its four stacks' files and
+the shared waiver file. An unrelated documentation-only commit runs neither.
+The filters only decide when to start: a pin-only commit does not rescan
+unchanged source lines. For that audit use `scan --staged --all-lines`.
+Custom ruff `extend` or TypeScript `extends` filenames may need an expanded
+`files` filter in the consuming configuration.
+
+### lefthook
+
+In `lefthook.yml`, then run `lefthook install`:
+
+```yaml
+pre-commit:
+  commands:
+    modern-tara:
+      run: modern-tara scan --staged --gate --format none
+```
+
+No `{staged_files}` argument is needed. To use the fast scan, replace `run`
+with the full fast command above. This minimal lefthook example runs on every
+commit; modern-tara ignores files no stack supports.
+
+### Plain git hook
+
+Save this as `.git/hooks/pre-commit` (or in `core.hooksPath` if configured),
+with LF line endings; on Unix, make it executable with
+`chmod +x .git/hooks/pre-commit`:
+
+```sh
+#!/bin/sh
+exec modern-tara scan --staged --gate --format none
+```
+
+For PowerShell, save `.git/hooks/pre-commit.ps1`:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+& modern-tara scan --staged --gate --format none
+exit $LASTEXITCODE
+```
+
+Git does not run a `.ps1` hook by itself. Use this executable, LF-terminated
+`.git/hooks/pre-commit` launcher (Git for Windows supplies `sh`):
+
+```sh
+#!/bin/sh
+exec pwsh -NoProfile -NonInteractive -File "$(dirname "$0")/pre-commit.ps1"
+```
+
+With `--gate`, exit **0** allows the commit (including only `needs-newer`,
+`baseline`, low-confidence or waived findings). Exit **1** blocks it for at
+least one high-confidence `modern` finding. Exit **2** blocks it for a bad
+command, a tool error or incomplete coverage, unless `--allow-skipped`
+explicitly accepts that stack. If both a blocking finding and incomplete
+coverage exist, the scan returns 1. The launchers preserve the exit code;
+pre-commit and lefthook also stop the commit on either nonzero result.
+`--format none` keeps JSON off stdout without leaving report files in the
+repository. The stderr counts and gate reason remain visible; add `--quiet`
+to hide that summary. To investigate individual findings, rerun without
+`--format none` or add `--json <report-path-outside-the-repository>`.
 
 ## Claude Code hook
 
