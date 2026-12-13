@@ -258,6 +258,8 @@ pub struct StackReport {
     pub warnings: Vec<String>,
     pub duration_ms: u64,
     pub findings: Vec<Finding>,
+    /// Tool-owned edits, internal only; the patch pipeline filters and rechecks them.
+    pub fixes: Vec<crate::patch::Fix>,
     /// Touched files the stack could not scan, with the reason.
     pub unscanned: BTreeMap<String, String>,
     /// The rule ids that ran (tool rules and catalogue rules).
@@ -279,6 +281,7 @@ impl StackReport {
             warnings: Vec::new(),
             duration_ms: 0,
             findings: Vec::new(),
+            fixes: Vec::new(),
             unscanned: BTreeMap::new(),
             rules: Vec::new(),
             allowed: false,

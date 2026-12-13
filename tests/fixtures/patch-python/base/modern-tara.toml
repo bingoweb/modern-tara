@@ -1,0 +1,4 @@
+[[waiver]]
+rule = "UP018"
+paths = ["waived.py"]
+reason = "keep this fixture"

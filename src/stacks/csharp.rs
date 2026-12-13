@@ -391,6 +391,9 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         Ok(Some(matches)) => {
             report.ran(catalogue);
             for m in matches.into_iter().filter(|m| m.gate == "TargetFramework") {
+                if ctx.patch {
+                    astgrep::record_fix(&mut report, &m);
+                }
                 let project = projects.iter().find(|(_, fs)| fs.contains(&m.file)).map(|(p, _)| p.clone());
                 let tfm = project.as_ref().and_then(|p| proj_info.get(p)).and_then(|p| p.tfm.clone());
                 let need = pins::parse_tfm(&m.min);
@@ -1070,6 +1073,49 @@ fn parse_report(copy: &Path, v: &Value) -> Vec<(Finding, usize)> {
         }
     }
     found.into_values().map(|(f, projects)| (f, projects.len())).collect()
+}
+
+/// Apply one definite diagnostic at a time in its already-restored scratch
+/// solution. Formatting unrelated lines is separated by the patch hunk filter.
+pub fn patch_fixes(ctx: &Ctx, active: &[&Finding], before: &[Finding], patch: &mut crate::patch::Patch) -> Result<Vec<crate::patch::Fix>, String> {
+    let mut fixes = Vec::new();
+    let Some(dotnet) = &ctx.tools.dotnet else { return Ok(fixes) };
+    let mut groups = BTreeMap::new();
+    for f in active.iter().filter(|f| f.stack == "csharp" && f.source == "tool") {
+        groups.entry((f.file.clone(), f.rule.clone())).or_insert_with(Vec::new).push(*f);
+    }
+    for ((file, rule), findings) in groups {
+        let sub = if STYLE.iter().any(|(id, ..)| *id == rule) { "style" } else { "analyzers" };
+        let copy = ctx.temp.path().join(format!("csharp-{sub}"));
+        if !copy.join("modern-tara.slnx").is_file() {
+            continue;
+        }
+        let original = ctx.change.read(std::slice::from_ref(&file))?.remove(&file).ok_or("cannot read C# patch source")?;
+        crate::patch::write_under(&copy, &file, &original)?;
+        let out = dotnet_cmd(dotnet, &copy)
+            .args(["format", sub, "modern-tara.slnx", "--no-restore", "--verbosity", "quiet", "--severity", "info", "--diagnostics"])
+            .arg(&rule)
+            .arg("--include")
+            .arg(&file)
+            .timeout(ctx.timeout_or(600))
+            .run();
+        let bytes = fs::read(copy.join(&file));
+        crate::patch::write_under(&copy, &file, &original)?;
+        match out {
+            Ok(out) if out.ok() && !out.timed_out => {
+                if let Ok(bytes) = bytes {
+                    for f in findings {
+                        let edits = crate::patch::formatted(ctx, f, before, active, &bytes, patch)?;
+                        if !edits.is_empty() {
+                            fixes.push(crate::patch::Fix { finding: f.clone(), edits });
+                        }
+                    }
+                }
+            }
+            _ => patch.skip(&file, format!("{rule}: dotnet format fix failed or timed out")),
+        }
+    }
+    Ok(fixes)
 }
 
 /// Whether `dotnet --list-sdks` names an SDK of this major version or newer.

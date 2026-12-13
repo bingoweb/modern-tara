@@ -15,6 +15,7 @@ mod cli;
 mod copy;
 mod git;
 mod hook;
+mod patch;
 mod pins;
 mod proc;
 mod report;
@@ -119,7 +120,15 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     let started = Instant::now();
     let scanned = run_scan(o)?;
     let extras = scanned.extras();
-    let doc = report::document(VERSION, &scanned.repo, &scanned.describe, &scanned.reports, &scanned.findings, &extras);
+    let mut doc = report::document(VERSION, &scanned.repo, &scanned.describe, &scanned.reports, &scanned.findings, &extras);
+    if let (Some(path), Some(patch)) = (&o.patch_out, &scanned.patch) {
+        doc["patch"] = patch.summary(path);
+        if path == Path::new("-") {
+            write_stdout(&patch.diff)?;
+        } else {
+            std::fs::write(path, &patch.diff).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(path) = &o.json_out {
         std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -153,6 +162,7 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
 /// next to them.
 struct Scanned {
     sarif: Option<serde_json::Value>,
+    patch: Option<patch::Patch>,
     /// The top level (or folder), with `/`.
     repo: String,
     /// The report's `change` object.
@@ -189,6 +199,7 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         return Err(format!("{}: not a folder", dir.display()));
     }
     let mut change = build_change(o, &dir)?;
+    validate_patch_output(o, &change)?;
     let config = load_config(o, &change)?;
     let mut waivers = config.waivers;
     let temp = copy::TempRoot::create()?;
@@ -206,6 +217,7 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         timeout: o.timeout,
         classic_scripts: &config.classic_scripts,
         type_info: o.hook.is_none(),
+        patch: o.patch_out.is_some() || o.hook.is_some(),
     };
 
     let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| l.iter().any(|x| x == s))).collect();
@@ -242,17 +254,22 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     let mut all: Vec<Finding> = reports.iter_mut().flat_map(|r| r.findings.drain(..)).collect();
     to_git_lines(&change, &mut all)?;
     // A file that was not copied has no findings of its own (a case twin's text may stand in for it).
+    let before = all.clone();
     let mut findings: Vec<Finding> =
         all.into_iter().filter(|f| !not_copied.contains_key(&f.file) && change.files.get(&f.file).is_some_and(|l| l.contains(f.line))).collect();
     report::tidy(&mut findings);
-    drop(temp);
     let today = waiver::today_utc();
     let (findings, waived) = waivers.apply(findings, today);
     let mut warnings = unmatched_warnings(&change);
     warnings.extend(reports.iter().flat_map(|r| r.warnings.iter().cloned()));
     warnings.extend(waivers.warnings(today, o.all_lines));
 
+    let patch = if ctx.patch { Some(patch::generate(&ctx, &findings, &before, &reports)?) } else { None };
+    if let Some(patch) = &patch {
+        warnings.extend(patch.warnings());
+    }
     let mut scanned = Scanned {
+        patch,
         sarif: None,
         repo: change.root.to_string_lossy().replace('\\', "/"),
         waivers: waivers.to_json(today),
@@ -269,6 +286,32 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         scanned.sarif = Some(sarif::document(VERSION, &change, &scanned.reports, &scanned.findings, &scanned.extras()));
     }
     Ok(scanned)
+}
+
+/// Explicit outputs may not alias one another; the patch must never replace
+/// an existing file in the scanned repository, including through a symlink.
+fn validate_patch_output(o: &cli::Opts, change: &Change) -> Result<(), String> {
+    let Some(patch) = &o.patch_out else { return Ok(()) };
+    let absolute = |path: &Path| std::path::absolute(path).map(|p| copy::real_path(&p)).map_err(|e| format!("{}: {e}", path.display()));
+    let paths = [&o.json_out, &o.sarif_out, &o.patch_out];
+    let mut seen = BTreeSet::new();
+    for path in paths.into_iter().flatten().filter(|p| p.as_path() != Path::new("-")) {
+        let resolved = absolute(path)?;
+        let parent = resolved.parent().map(copy::real_path);
+        let normalized = parent.as_ref().zip(resolved.file_name()).map_or_else(|| resolved.clone(), |(parent, name)| parent.join(name));
+        let key = normalized.to_string_lossy().into_owned();
+        if !seen.insert(if cfg!(windows) { change::fold_case(&key) } else { key }) {
+            return Err("--json, --sarif and --patch must use distinct paths".into());
+        }
+    }
+    if patch != Path::new("-") {
+        let destination = absolute(patch)?;
+        let root = copy::real_path(&change.root);
+        if destination.starts_with(root) && destination.exists() {
+            return Err(format!("{}: patch output would overwrite an existing repository file; choose a separate output path", patch.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Touched files no stack could copy are unscanned everywhere: a name or a
@@ -899,6 +942,7 @@ mod tests {
             timeout: None,
             classic_scripts: &[],
             type_info: true,
+            patch: false,
         };
         let r = run_stack(&ctx, "cobol", &pats(&["a.cbl"]));
         assert_eq!(r.status, report::Status::Error);

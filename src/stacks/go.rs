@@ -545,6 +545,9 @@ fn catalogue(ctx: &Ctx, report: &mut StackReport, modules: &[Module], newest: &s
         Ok(Some(matches)) => {
             report.ran(astgrep::rule_ids(&ctx.home, "go"));
             for m in matches.into_iter().filter(|m| m.gate == "go") {
+                if ctx.patch {
+                    astgrep::record_fix(report, &m);
+                }
                 let module = modules.iter().find(|md| md.wanted.contains(&m.file));
                 let have = module.and_then(|md| md.version).map(|v| (v.major, v.minor));
                 let below = matches!((have, pins::go_version(&m.min)), (Some(h), Some(need)) if h < (need.major, need.minor));
@@ -836,6 +839,7 @@ struct Diag {
 #[derive(Debug, Default)]
 struct VetJson {
     diags: Vec<Diag>,
+    fixes: Vec<(String, u32, u32, String, Value)>,
     /// `<package> <analyzer>: <error>` for analyzers that reported an error.
     errors: Vec<String>,
     /// Package ids with an entry, as [`package_id`] reads them: `pkg`, and
@@ -904,6 +908,9 @@ fn parse_vet(stdout: &[u8]) -> VetJson {
                 }
                 for d in result.as_array().into_iter().flatten() {
                     let Some((path, line, column)) = d.get("posn").and_then(Value::as_str).and_then(parse_posn) else { continue };
+                    if let Some(fix) = d.pointer("/suggested_fixes/0") {
+                        out.fixes.push((path.clone(), line, column, analyzer.clone(), fix.clone()));
+                    }
                     out.diags.push(Diag {
                         path,
                         line,
@@ -1308,6 +1315,7 @@ fn pass_label(goos: &str, arch: &str, tags: &str) -> String {
 #[derive(Default)]
 struct VetRun {
     hits: Vec<Hit>,
+    fixes: Vec<crate::patch::Fix>,
     /// "cannot inline … into a file using goX" diagnostics.
     blocked: Vec<Refusal>,
     notes: Vec<String>,
@@ -1350,6 +1358,37 @@ fn vet(go: &Go, site: &Site, pass: &Pass, mod_mod: bool, listed: &BTreeMap<Strin
         }
         run.errors.extend(parsed.errors.iter().map(|e| format!("{}: go fix analyzer error: {e}", pass.label())));
         run.notes.extend(parsed.errors.into_iter().map(|e| format!("go fix analyzer error: {e}")));
+        for (path, line, column, analyzer, fix) in parsed.fixes {
+            let Some(file) = super::rel_to(&site.copy, &path) else { continue };
+            let edits: Option<Vec<_>> = fix.get("edits").and_then(Value::as_array).map_or_default(|edits| {
+                edits
+                    .iter()
+                    .map(|e| {
+                        Some(crate::patch::Edit {
+                            file: super::rel_to(&site.copy, e.get("filename")?.as_str()?)?,
+                            start: usize::try_from(e.get("start")?.as_u64()?).ok()?,
+                            end: usize::try_from(e.get("end")?.as_u64()?).ok()?,
+                            text: e.get("new")?.as_str()?.into(),
+                        })
+                    })
+                    .collect()
+            });
+            if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+                let finding = Finding {
+                    stack: "go",
+                    file,
+                    line,
+                    column,
+                    rule: format!("go/{analyzer}"),
+                    message: String::new(),
+                    kind: Kind::Modern,
+                    confidence: confidence(&analyzer),
+                    source: "tool",
+                    upgrade: None,
+                };
+                run.fixes.push(crate::patch::Fix { finding, edits });
+            }
+        }
         for d in parsed.diags {
             // An inline diagnostic without a fix is the inliner giving up, not a finding.
             if d.analyzer == "inline" && !d.has_fix {
@@ -1397,6 +1436,7 @@ fn list(go: &Go, site: &Site, (goos, arch, tags): (&str, &str, &str), patterns: 
 /// What the base copy showed.
 struct Base {
     hits: Vec<Hit>,
+    fixes: Vec<crate::patch::Fix>,
     passes: Vec<Pass>,
     blocked: Vec<Refusal>,
     uncovered: BTreeSet<String>,
@@ -1664,6 +1704,7 @@ fn plan_extras(go: &Go, m: &Module, base: &mut Base) -> Vec<Round> {
 fn base_passes(go: &Go, m: &Module, site: &Site, notes: &mut Vec<String>) -> Result<Base, String> {
     let mut base = Base {
         hits: Vec::new(),
+        fixes: Vec::new(),
         passes: Vec::new(),
         blocked: Vec::new(),
         uncovered: m.wanted.clone(),
@@ -1760,6 +1801,7 @@ fn base_passes(go: &Go, m: &Module, site: &Site, notes: &mut Vec<String>) -> Res
         if !first && newly > 0 {
             notes.push(format!("{}: {label} pass analysed {newly} file(s) the host build leaves out.", m.label()));
         }
+        base.fixes.extend(run.fixes);
         base.blocked.extend(run.blocked);
         base.hits.extend(run.hits.into_iter().filter(|h| m.wanted.contains(&h.file)));
         // The raised copy reruns only the packages this pass analysed.
@@ -1847,6 +1889,9 @@ fn run_module(ctx: &Ctx, report: &mut StackReport, go: &Go, m: &Module, index: u
             return None;
         }
     };
+    if ctx.patch {
+        report.fixes.extend(base.fixes.iter().cloned());
+    }
     report.findings.extend(base_findings(&base.hits, catalogue, &m.generated));
     for (f, why) in &base.unloadable {
         report.unscanned(f.clone(), why.clone());

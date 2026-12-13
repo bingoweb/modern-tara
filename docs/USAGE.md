@@ -60,7 +60,7 @@ How the tools end with the run:
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
                  [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--sarif <out.sarif>]
-                 [--format json|github|sarif|none] [--quiet]
+                 [--format json|github|sarif|none] [--patch <FILE|->] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
 modern-tara hook          # a Claude Code PostToolUse hook, see below
@@ -125,7 +125,7 @@ diff.mnemonicPrefix=false -c core.quotepath=false`. The changed lines are the
 - No arguments at all print the usage on stderr and exit 2.
 - The command line is parsed by clap. `--option=value` works as well as
   `--option value`. An option that takes one value (`--repo`, `--range`,
-  `--json`, `--sarif`, `--format`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
+  `--json`, `--sarif`, `--patch`, `--format`, `--stacks`, `--timeout`, `--allow-skipped`, `--waivers`) given
   twice is an error (exit 2), never a silent last-one-wins: the action appends
   the caller's `args` after its own. A switch (`--quiet`, `--gate`, ...)
   given twice means the same as once. `--files` takes paths up to the next
@@ -281,6 +281,82 @@ The `upgrades:` section lists at most five targets, by descending `unlocks`
 it on stderr. The GitHub action includes it in the job summary even with `-q`,
 using the JSON report if necessary; the same dynamically sized code fence
 protects pin names and versions as well as finding text.
+
+## Suggested patches
+
+`--patch FILE` writes a unified diff of safe fixes without applying anything
+to the scanned repository. For example:
+
+```sh
+modern-tara scan --range origin/main..HEAD --gate --patch ../modern-tara.patch --json ../report.json
+git apply --check ../modern-tara.patch
+git apply ../modern-tara.patch
+modern-tara scan --gate
+```
+
+The gate and findings still describe the original scan; generating a patch
+does not make the gate pass. The explicit patch/report outputs are the only
+files written at the requested paths. A patch output cannot overwrite an
+existing file inside the repository. JSON, SARIF and patch paths must be
+distinct, including aliases. Missing parent directories are not created.
+
+`--patch - --format none` writes only the diff to stdout. Save JSON separately
+with `--json FILE`; other stdout formats with `--patch -` are a command-line
+error. A file output works with any stdout format. Without `--patch` the JSON
+`patch` field is absent. With it, the field is:
+
+```json
+{"patch":{"file":"../modern-tara.patch","files":1,"hunks":2,"skipped":[{"file":"src/other.py","reason":"..."}]}}
+```
+
+`files` and `hunks` count the checked diff; `skipped` lists omissions with
+reasons (a file can have both an emitted fix and an omitted rule). These
+reasons also appear in `warnings` and on stderr unless `--quiet` is set.
+No applicable fixes produce an empty patch file, with both counts zero;
+there is then no diff to apply. An unwritable output or a failed final
+`git apply --check` exits 2.
+
+Only active, high-confidence `modern` findings on the selected changed
+lines qualify, exactly as for `--gate`. Waived, low-confidence,
+`needs-newer` and `baseline` findings never supply edits. Fixes use the
+tools' own replacements, rather than modern-tara rewriting constructs:
+
+| stack | native fix source |
+|---|---|
+| Python | ruff's `safe` JSON edits, the edits used by `ruff --fix` without `--unsafe-fixes` |
+| Rust | Clippy JSON suggestion spans, every part `MachineApplicable` |
+| JS/TS | ESLint autofix ranges, restricted to findings the existing confidence and pin checks consider definite |
+| CSS | stylelint's own computed edit info (the replacements used by `--fix`), with the same confidence checks |
+| C# | `dotnet format` in the restored temporary solution, restricted to the eligible diagnostic and file |
+| Go | cmd/fix's native `suggested_fixes` from the base pass, subject to the existing analyzer confidence and Go pin checks |
+| catalogue | ast-grep's expanded `fix:` replacement and byte range, only for definite findings |
+
+An exact catalogue pattern without `fix:`, a suggestion without an
+autofix, a Go replacement only available after raising the copy's pin, or
+any stack without safe native edits is omitted with a reason. PowerShell
+currently has no gate-stopping modern findings and supplies no patch.
+
+Atomic edits are selected before applying them to temporary copies. Native
+edits outside the changed lines, cross-file or overlapping edits exclude
+the entire file with a warning. Formatter hunks wholly outside eligible
+findings are discarded; a hunk mixing eligible and unchanged/non-definite
+lines excludes the entire file, since partial hunk trimming would lose the
+native fix's guarantees. Context lines in the final diff may be unchanged;
+only its actual additions/deletions make edits. UTF-8 source (including
+CRLF) is supported; other encodings and work-tree paths through symlinks
+are omitted.
+
+The patched copy is scanned again with the same pins and source revision.
+The same rule must disappear from the fixed location and its occurrence
+count must decrease; an incomplete recheck or a remaining diagnostic
+excludes that file. After exclusions, remaining files are rechecked together.
+The final diff has repository-relative `a/` and `b/` paths and is checked
+by `git apply --check` against the original bytes in a temporary directory.
+
+Apply against the source actually scanned: `--range a..b` targets revision
+`b`, not a different work tree. A `--staged` patch targets the index;
+use `git apply --cached --check FILE` and `git apply --cached FILE` when
+the work tree differs. Review the patch and rerun modern-tara after applying.
 
 ## pre-commit and lefthook
 
@@ -459,7 +535,14 @@ one JSON object:
 {"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"modern-tara: 2 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:\nsrc/app.py:6 UP018: Unnecessary `str` call (rewrite as a literal)\nsrc/app.py:7 UP018: Unnecessary `str` call (rewrite as a literal)\nAlso on changed lines, not listed: 1 low-confidence finding(s)."}}
 ```
 
-At most ten findings are listed, then `… and <k> more`. The last line counts
+A verified suggested diff is appended when it has at most 40 lines and
+16 KiB, including diff headers and context. These are the `PATCH_LINES`
+and `PATCH_BYTES` constants in `src/hook.rs`. Larger diffs are omitted whole,
+never truncated. Patch generation and rechecking run inside the same total
+time budget (15 seconds by default), under the same worker and process-tree
+timeout. No patch file is written by the hook.
+
+At most ten findings are listed, then `… and <k> more`. The last finding-summary line counts
 the `low` findings (`baseline` ones included) and the `needs-newer` ones, and
 is left out when there are none. Without a high-confidence `modern` finding
 nothing is printed; `baseline` findings with `high` confidence are not
@@ -531,6 +614,9 @@ cooldown at once.
   "no_stack": { "files": 3, "extensions": { "html": 2, "(none)": 1 } },
   "excluded": { "files": 2, "stacks": { "rust": 2 }, "left_out": [ "rust" ] } }
 ```
+
+`patch` is present only with `--patch`: `{file, files, hunks, skipped}`;
+see [Suggested patches](#suggested-patches) for counts and omissions.
 
 `upgrades` is always an array (`[]` without eligible findings). Each entry
 groups active `needs-newer` findings with an `upgrade` by the exact
@@ -1832,7 +1918,8 @@ The ast-grep pass adds up to 60 s on every stack.
 ## Building and testing
 
 `cargo build --release`; `cargo test` runs unit tests, fixture repositories
-built from `tests/fixtures/` (stacks whose tool is missing are skipped) and
+built from `tests/fixtures/` (most stack tests skip a missing tool; the patch
+fixtures require the native tools, so they cannot pass without checking a patch) and
 `tests/action.rs`, which runs the action's steps under pwsh, the way a
 runner does, on repositories built at test time. CI
 (`.github/workflows/ci.yml`) runs `cargo fmt --check`,

@@ -10,6 +10,7 @@ use crate::report::{Confidence, Finding, Kind, Upgrade};
 use serde_json::Value;
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct Match {
     pub file: String,
     pub line: u32,
@@ -19,6 +20,7 @@ pub struct Match {
     pub gate: String,
     pub min: String,
     pub confidence: Confidence,
+    pub edits: Vec<crate::patch::Edit>,
 }
 
 /// Runs every rule over `files` (relative to `copy`; files the copy lacks
@@ -103,7 +105,21 @@ fn parse_match(v: &Value) -> Option<Match> {
     let start = v.pointer("/range/start")?;
     let meta = v.get("metadata");
     let text = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_str).unwrap_or("").to_string();
+    let edits = v
+        .get("replacement")
+        .and_then(Value::as_str)
+        .zip(v.get("replacementOffsets"))
+        .and_then(|(text, offsets)| {
+            Some(vec![crate::patch::Edit {
+                file: file.clone(),
+                start: usize::try_from(offsets.get("start")?.as_u64()?).ok()?,
+                end: usize::try_from(offsets.get("end")?.as_u64()?).ok()?,
+                text: text.into(),
+            }])
+        })
+        .unwrap_or_default();
     Some(Match {
+        edits,
         file,
         line: u32::try_from(start.get("line")?.as_u64()? + 1).ok()?,
         column: u32::try_from(start.get("column")?.as_u64()? + 1).ok()?,
@@ -113,6 +129,13 @@ fn parse_match(v: &Value) -> Option<Match> {
         min: text("min"),
         confidence: Confidence::parse(&text("confidence")),
     })
+}
+
+/// Save the catalogue's own fix before the caller classifies its pin.
+pub fn record_fix(report: &mut crate::report::StackReport, m: &Match) {
+    if !m.edits.is_empty() {
+        report.fixes.push(crate::patch::Fix { finding: to_finding(report.stack, m.clone(), None, false, ""), edits: m.edits.clone() });
+    }
 }
 
 /// A match as a finding: `needs-newer` when `below_min` says the pin is
