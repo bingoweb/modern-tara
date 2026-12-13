@@ -16,6 +16,7 @@ mod cli;
 mod copy;
 mod git;
 mod hook;
+mod init;
 mod mcp;
 mod patch;
 mod pins;
@@ -47,6 +48,13 @@ fn main() {
         // Always 0: a hook that exits 2 blocks Claude Code. `hook::run` also catches its own panics.
         Ok(cli::Command::Hook(extra)) => hook::run(&extra),
         Ok(cli::Command::Mcp) => mcp::run(),
+        Ok(cli::Command::Init { repo, force }) => match init::run(&repo, force) {
+            Ok(code) => code,
+            Err(e) => {
+                note(&format!("modern-tara: {e}\n"));
+                2
+            }
+        },
         Ok(cli::Command::Scan(opts)) => match scan(&opts) {
             Ok(code) => code,
             Err(e) => {

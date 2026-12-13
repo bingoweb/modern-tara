@@ -2261,6 +2261,31 @@ Two inputs exist for this repository's CI (the `action` job in
   `head`, which replaces the workflow's own event when the range is chosen.
   The `pull_request_target` check always reads the real event.
 
+## init
+
+Run `modern-tara init` in your repository (or `modern-tara init --repo PATH`)
+to write `.github/workflows/modern-tara.yml` with this release's action:
+
+```yaml
+name: modern-tara
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  modern-tara:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: bingoweb/modern-tara@v0.10.0
+```
+
+If the file already exists, the command exits 2 without changing it; use
+`--force` to overwrite it.
+
 ## Timings
 
 Release build on Windows 11, stacks in parallel threads. "Cold" is the first

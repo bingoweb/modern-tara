@@ -269,6 +269,8 @@ Araç sürümleri `tools.toml` içinde tek yerde durur. git 2.30 ya da daha yeni
 
 ## GitHub Actions
 
+Başlangıç iş akışını oluşturmak için deponuzda `modern-tara init` komutunu çalıştırabilirsiniz.
+
 Eylem `runner.os` ve `runner.arch` değerlerine göre Windows/Linux X64 veya macOS ARM64/X64 zip'ini seçer; desteklenmeyen birleşimler 2 ile çıkar. macOS desteği v0.10.0 ve sonrası eylem ve CLI sürümlerinde kullanılabilir. Her platformun paketi aynı SHA256 ve build provenance denetiminden geçer.
 
 ```yaml

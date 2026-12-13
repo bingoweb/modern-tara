@@ -59,6 +59,15 @@ struct Cli {
 enum Sub {
     /// Scan the changed lines of a repository and print a report
     Scan(Box<ScanArgs>),
+    /// Write .github/workflows/modern-tara.yml, a pull-request workflow that runs this release's action with the gate.
+    Init {
+        /// The repository in which to write the workflow
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo: PathBuf,
+        /// Overwrite an existing workflow
+        #[arg(long)]
+        force: bool,
+    },
     /// Serve read-only scan tools over MCP stdio (`MODERN_TARA_MCP_TIMEOUT`: seconds, default 120)
     Mcp,
     #[command(about = "A Claude Code PostToolUse hook (see `modern-tara help hook`)", long_about = hook_help(), disable_help_flag = true)]
@@ -233,6 +242,10 @@ impl From<ScanArgs> for Opts {
 #[derive(Debug)]
 pub enum Command {
     Scan(Box<Opts>),
+    Init {
+        repo: PathBuf,
+        force: bool,
+    },
     Mcp,
     /// `hook`, with any arguments after it (ignored, and logged).
     Hook(Vec<String>),
@@ -309,6 +322,7 @@ pub fn parse(args: &[String]) -> Result<Command, clap::Error> {
             }
             Ok(Command::Scan(Box::new((*scan).into())))
         }
+        Some(Sub::Init { repo, force }) => Ok(Command::Init { repo, force }),
         Some(Sub::Mcp) => Ok(Command::Mcp),
         Some(Sub::Hook { ignored }) => Ok(Command::Hook(ignored)),
         Some(Sub::Version) => Ok(Command::Version),

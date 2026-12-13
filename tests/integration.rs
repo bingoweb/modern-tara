@@ -34,6 +34,19 @@ impl Drop for TempRepo {
     }
 }
 
+#[test]
+fn init_writes_starter_workflow() {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mt-test-init-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let guard = TempRepo(dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(["init", "--repo"]).arg(&guard.0).output().expect("modern-tara");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let workflow = fs::read_to_string(guard.0.join(".github/workflows/modern-tara.yml")).unwrap();
+    assert!(workflow.ends_with(&format!("      - uses: bingoweb/modern-tara@v{}\n", env!("CARGO_PKG_VERSION"))));
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap().flatten() {
         let target = to.join(entry.file_name());
