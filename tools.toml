@@ -9,6 +9,8 @@
 ruff = "0.17.6"
 ast-grep = "0.51.3"
 PSScriptAnalyzer = "1.25.0"
+# LLVM upstream latest stable, verified 2026-12-13; see docs/USAGE.md.
+clang-tidy = "23.1.7"
 
 # SHA-256 of every download the install scripts verify, by file name:
 # ruff and ast-grep release assets (github.com/astral-sh/ruff/releases/tag/0.17.6,
@@ -16,6 +18,9 @@ PSScriptAnalyzer = "1.25.0"
 # package (www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.25.0).
 # Moving a version above means new hashes here.
 [sha256]
+# Complete official LLVM release archives, downloaded and hashed locally.
+"LLVM-23.1.7-Linux-X64.tar.xz" = "18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78"
+"clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz" = "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0"
 "ruff-x86_64-pc-windows-msvc.zip" = "00c5d5793d308e8575b16b7303527110dd49bd02d46db0a8668b0eefdca14c2e"
 "ruff-x86_64-unknown-linux-gnu.tar.gz" = "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3"
 "app-x86_64-pc-windows-msvc.zip" = "1f27ff60ee033bdfe5d7ea781a869e410b2d882d6c84a6afea8280fc4bbf0716"

@@ -7,6 +7,7 @@
 #   ruff, ast-grep    GitHub release archive for this platform, the executable
 #                     copied to $MODERN_TARA_BIN (default ~/.local/bin)
 #   PSScriptAnalyzer  only when pwsh exists: install-tools.ps1 -Only PSScriptAnalyzer
+#   clang-tidy        official LLVM x64 Linux archive; otherwise PATH only
 #   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json), when
 #                     js/node_modules differs from that lock
 #
@@ -22,7 +23,7 @@ fail() {
   exit 1
 }
 
-only="ruff,ast-grep,PSScriptAnalyzer,npm"
+only="ruff,ast-grep,PSScriptAnalyzer,npm,clang-tidy"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --only)
@@ -34,15 +35,15 @@ while [ "$#" -gt 0 ]; do
       only="${1#--only=}"
       shift
       ;;
-    *) fail "unknown argument: $1 (usage: install-tools.sh [--only ruff,ast-grep,PSScriptAnalyzer,npm])" ;;
+    *) fail "unknown argument: $1 (usage: install-tools.sh [--only ruff,ast-grep,PSScriptAnalyzer,npm,clang-tidy])" ;;
   esac
 done
 IFS=, read -r -a parts <<<"$only"
 [ "${#parts[@]}" -gt 0 ] || fail "--only needs a list of parts"
 for part in "${parts[@]}"; do
   case "$part" in
-    ruff | ast-grep | PSScriptAnalyzer | npm) ;;
-    *) fail "unknown part: $part (parts: ruff, ast-grep, PSScriptAnalyzer, npm)" ;;
+    ruff | ast-grep | PSScriptAnalyzer | npm | clang-tidy) ;;
+    *) fail "unknown part: $part (parts: ruff, ast-grep, PSScriptAnalyzer, npm, clang-tidy)" ;;
   esac
 done
 
@@ -140,6 +141,54 @@ fi
 if wanted ast-grep; then
   sg_asset="app-$arch-$platform.zip"
   install_release ast-grep "$sg_v" "https://github.com/ast-grep/ast-grep/releases/download/$sg_v/$sg_asset" "$sg_asset"
+fi
+
+
+# Retain LLVM's layout: resource headers and shared libraries are required.
+# macOS has no official 23.1.7 binary asset, so it uses only PATH.
+if wanted clang-tidy; then
+  llvm_v="$(value tools clang-tidy)"
+  if [ "$platform" = unknown-linux-gnu ] && [ "$arch" = x86_64 ]; then
+    llvm_asset="LLVM-$llvm_v-Linux-X64.tar.xz"
+    llvm_dir="$bin_dir/llvm-$llvm_v"
+    llvm_exe="$llvm_dir/bin/clang-tidy"
+    installed_llvm=""
+    if [ -x "$llvm_exe" ]; then
+      installed_llvm="$("$llvm_exe" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
+    if [ "$installed_llvm" = "$llvm_v" ]; then
+      echo "clang-tidy $llvm_v: already installed"
+    else
+      want="$(value sha256 "$llvm_asset")"
+      [ -n "$want" ] || fail "tools.toml: [sha256] has no entry for $llvm_asset"
+      curl -fsSL --retry 3 --connect-timeout 30 --max-time 1200 -o "$tmp/$llvm_asset" \
+        "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvm_v/$llvm_asset"
+      if command -v sha256sum >/dev/null 2>&1; then
+        got="$(sha256sum "$tmp/$llvm_asset" | cut -d ' ' -f 1)"
+      elif command -v shasum >/dev/null 2>&1; then
+        got="$(shasum -a 256 "$tmp/$llvm_asset" | cut -d ' ' -f 1)"
+      else
+        fail "sha256sum or shasum is required to verify LLVM"
+      fi
+      [ "$got" = "$want" ] || fail "$llvm_asset: SHA-256 is $got, tools.toml expects $want"
+      mkdir -p "$tmp/llvm" "$bin_dir"
+      tar -xJf "$tmp/$llvm_asset" -C "$tmp/llvm"
+      native="$(find "$tmp/llvm" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+      [ -x "$native/bin/clang-tidy" ] || fail "$llvm_asset: no clang-tidy inside"
+      actual="$("$native/bin/clang-tidy" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+      [ "$actual" = "$llvm_v" ] || fail "LLVM archive has the wrong clang-tidy version or cannot run"
+      # The owned version folder is the only target replaced.
+      case "$llvm_v" in *[!0-9.]* | "") fail "invalid clang-tidy version" ;; esac
+      rm -rf "$llvm_dir"
+      mv "$native" "$llvm_dir"
+      echo "clang-tidy $llvm_v: installed with its libraries and headers to $llvm_dir"
+    fi
+    ln -sf "$llvm_dir/bin/clang-tidy" "$bin_dir/clang-tidy"
+  elif command -v clang-tidy >/dev/null 2>&1; then
+    echo "clang-tidy: using PATH; tools.toml pins $llvm_v"
+  else
+    echo "clang-tidy: PATH-only on this platform (no verified official LLVM $llvm_v asset); cpp will be skipped"
+  fi
 fi
 
 # PSScriptAnalyzer, only where PowerShell 7 exists.

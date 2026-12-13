@@ -569,6 +569,7 @@ fn powershell_and_other_files_say_nothing() {
         ("main.go", "package main\n\nfunc main() {}\n"),
         ("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n"),
         ("Program.cs", "class P { static void Main() { } }\n"),
+        ("main.cpp", "int *p = 0;\n"),
         ("notes.md", "# a\n"),
         ("page.html", "<p>a</p>\n"),
     ];
@@ -585,7 +586,7 @@ fn powershell_and_other_files_say_nothing() {
             ("Tools.psm1", "function Get-A { 'a' }\nfunction Get-B { Get-WmiObject Win32_BIOS }\n"),
         ],
     );
-    for rel in ["job.ps1", "Tools.psm1", "notes.md", "page.html"] {
+    for rel in ["job.ps1", "Tools.psm1", "main.cpp", "notes.md", "page.html"] {
         s.edit("Edit", rel).assert_silent();
     }
     assert_eq!(s.log(), "", "a scan would have logged the broken modern-tara.toml: {}", s.log());

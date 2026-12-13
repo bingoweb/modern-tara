@@ -2,6 +2,7 @@
 //! with findings; the caller filters them to changed lines.
 
 pub mod astgrep;
+pub mod cpp;
 pub mod csharp;
 pub mod go;
 pub mod js;
@@ -17,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const ALL: [&str; 7] = ["csharp", "rust", "python", "js", "css", "powershell", "go"];
+pub const ALL: [&str; 8] = ["csharp", "rust", "python", "js", "css", "powershell", "go", "cpp"];
 
 pub fn extensions(stack: &str) -> &'static [&'static str] {
     match stack {
@@ -29,6 +30,7 @@ pub fn extensions(stack: &str) -> &'static [&'static str] {
         "css" => &["css", "scss", "less", "vue", "svelte", "astro"],
         "powershell" => &["ps1", "psm1"],
         "go" => &["go"],
+        "cpp" => &["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx"],
         _ => &[],
     }
 }
@@ -79,6 +81,7 @@ pub struct Tools {
     pub pwsh: Option<PathBuf>,
     pub ast_grep: Option<PathBuf>,
     pub go: Option<PathBuf>,
+    pub clang_tidy: Option<PathBuf>,
 }
 
 impl Tools {
@@ -96,8 +99,17 @@ impl Tools {
             pwsh: proc::which("pwsh", &fallbacks("pwsh")),
             ast_grep: proc::which("ast-grep", &installed("ast-grep", &[local_bin, cargo_bin])),
             go: proc::which("go", &fallbacks("go")),
+            clang_tidy: installed_clang_tidy(local_bin).or_else(|| proc::which("clang-tidy", &[])),
         }
     }
+}
+
+/// The installed LLVM tree retains resource headers and runtime libraries.
+fn installed_clang_tidy(bin: Option<&Path>) -> Option<PathBuf> {
+    let tools = crate::toolset::load(&crate::home()).ok()?;
+    let pin = tools.tools.get("clang-tidy")?;
+    let exe = exe_in(&bin?.join(format!("llvm-{pin}")).join("bin"), "clang-tidy");
+    exe.is_file().then_some(exe)
 }
 
 /// `(cargo's bin folder, ~/.local/bin)` for this user's home and `CARGO_HOME`
@@ -337,13 +349,13 @@ mod tests {
             assert!(opts.json_out.is_none());
             if fast {
                 assert_eq!(opts.stacks, Some(vec!["python".into(), "js".into(), "css".into(), "powershell".into()]));
-                assert_eq!(opts.allow_skipped, ["rust", "csharp", "go"]);
+                assert_eq!(opts.allow_skipped, ["rust", "csharp", "go", "cpp"]);
             } else {
                 assert!(opts.stacks.is_none() && opts.allow_skipped.is_empty());
             }
             let filter = regex::Regex::new(hook["files"].as_str().unwrap()).unwrap();
             for stack in ALL {
-                let expected = !fast || !["rust", "csharp", "go"].contains(&stack);
+                let expected = !fast || !["rust", "csharp", "go", "cpp"].contains(&stack);
                 for ext in extensions(stack) {
                     for path in [format!("file.{ext}"), format!("src/sub/FILE.{}", ext.to_ascii_uppercase())] {
                         assert_eq!(filter.is_match(&path), expected, "{id}: {path} ({stack})");
@@ -376,6 +388,9 @@ mod tests {
                 "go.sum",
                 "go.work",
                 "go.work.sum",
+                "compile_commands.json",
+                "CMakeLists.txt",
+                "meson.build",
                 "App.csproj",
                 "Directory.Build.props",
                 "Directory.Build.targets",

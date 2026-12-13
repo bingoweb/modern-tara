@@ -430,6 +430,7 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
         "css" => stacks::js::run_css(ctx, files),
         "powershell" => stacks::powershell::run(ctx, files),
         "go" => stacks::go::run(ctx, files),
+        "cpp" => stacks::cpp::run(ctx, files),
         _ => {
             let mut r = StackReport::new(stack, files.to_vec());
             r.fail(format!("internal error: no stack named {stack}"));
@@ -755,6 +756,7 @@ fn versions() -> String {
             ("PSScriptAnalyzer", s.spawn(|| run(&tools.pwsh, &["-NoProfile", "-NonInteractive", "-Command", pssa_query]))),
             ("ast-grep", s.spawn(|| run(&tools.ast_grep, &["--version"]))),
             ("go", s.spawn(|| run(&tools.go, &["version"]))),
+            ("clang-tidy", s.spawn(|| stacks::cpp::version(tools.clang_tidy.as_deref()))),
         ];
         jobs.into_iter().map(|(n, h)| (n, h.join().unwrap_or_else(|_| "failed".into()))).collect()
     });

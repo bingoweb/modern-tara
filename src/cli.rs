@@ -112,7 +112,7 @@ struct ScanArgs {
     /// file but dependency and build folders)
     #[arg(long, overrides_with = "all_lines")]
     all_lines: bool,
-    /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go
+    /// Only these stacks, comma-separated: csharp,rust,python,js,css,powershell,go,cpp
     #[arg(long, value_name = "LIST", value_parser = stacks_arg)]
     stacks: Option<StackList>,
     /// Write the JSON report to FILE (also with --format github, sarif or none)

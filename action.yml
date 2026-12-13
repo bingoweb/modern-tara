@@ -281,7 +281,7 @@ runs:
         $touches = { param([string[]]$Wanted) $every -or @($exts | Where-Object { $_ -in $Wanted }).Count -gt 0 }
         # The extensions of each stack (src/stacks/mod.rs `extensions`); tests/action.rs checks both ways.
         $npm = & $touches '.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.css', '.scss', '.less', '.vue', '.svelte', '.astro'
-        $parts = @('ast-grep') + @(if (& $touches '.py', '.pyi', '.pyw') { 'ruff' }) + @(if (& $touches '.ps1', '.psm1') { 'PSScriptAnalyzer' }) + @(if ($npm) { 'npm' })
+        $parts = @('ast-grep') + @(if (& $touches '.c', '.h', '.cc', '.cpp', '.cxx', '.hh', '.hpp', '.hxx') { 'clang-tidy' }) + @(if (& $touches '.py', '.pyi', '.pyw') { 'ruff' }) + @(if (& $touches '.ps1', '.psm1') { 'PSScriptAnalyzer' }) + @(if ($npm) { 'npm' })
         "range=$scope" >> $env:GITHUB_OUTPUT
         "all-lines=$("$all".ToLowerInvariant())" >> $env:GITHUB_OUTPUT
         "parts=$($parts -join ',')" >> $env:GITHUB_OUTPUT

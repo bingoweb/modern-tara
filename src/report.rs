@@ -119,7 +119,9 @@ fn target_parts(value: &str) -> Option<(&str, Vec<&str>)> {
     let start = value.find(|c: char| c.is_ascii_digit())?;
     let (prefix, number) = value.split_at(start);
     let parts: Vec<_> = number.split('.').collect();
-    (prefix.bytes().all(|b| b.is_ascii_alphabetic()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some((prefix, parts))
+    ((prefix.bytes().all(|b| b.is_ascii_alphabetic()) || matches!(prefix, "c++" | "gnu++" | "cxx_std_" | "c_std_"))
+        && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+    .then_some((prefix, parts))
 }
 
 /// Numeric parts compare by magnitude, with absent trailing parts as zero.
@@ -626,6 +628,10 @@ mod tests {
             assert_eq!((plans[1].to, plans[1].unlocks), (lower, 1));
         }
         assert_eq!(target_cmp("3.12", "3.12.0"), std::cmp::Ordering::Equal);
+        assert!(target_covers("c++20", "c++23"));
+        assert!(target_covers("gnu++20", "gnu++23"));
+        assert!(target_covers("cxx_std_20", "cxx_std_23"));
+        assert!(!target_covers("c++23", "c++20"));
         assert_eq!(target_cmp("net09.00", "net9.0"), std::cmp::Ordering::Equal);
         assert!(target_covers(">=3.9", "3.12") && target_covers("3.9", ">=3.12"));
         assert!(target_cmp("1.999999999999999999999999999999", "1.1000000000000000000000000000000").is_lt());
