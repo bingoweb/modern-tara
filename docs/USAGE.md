@@ -1937,6 +1937,9 @@ machine (`go fix`'s cmd/fix ships with the Go toolchain, so there is no
 x/tools pin). git must be 2.30 or newer (`rev-parse --end-of-options`): a
 scan in a git repository with an older git stops with exit 2 and says so.
 
+The freshness workflow checks these pins every Monday at 05:17 UTC against the latest upstream versions without changing any files.
+When a pin is outdated, it opens or updates the issue `Araç sürümleri güncel değil` with the outdated versions.
+
 Install or repair the set for the current user (both scripts read
 `tools.toml` and leave a tool alone when it is already at its version):
 
