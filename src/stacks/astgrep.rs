@@ -135,13 +135,19 @@ fn hook_below(change: &crate::change::Change, stack: &str, m: &Match) -> Option<
         ("csharp", "TargetFramework" | "LangVersion") => {
             // Ambiguous projects require MSBuild; leave gated rules out instead.
             let projects = paths::ancestors(dir).into_iter().find_map(|d| {
-                let projects: Vec<_> = std::fs::read_dir(change.root.join(&d))
-                    .ok()?
-                    .flatten()
-                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                    .filter(|n| n.ends_with(".csproj"))
-                    .map(|n| paths::join(&d, &n))
-                    .collect();
+                let projects: Vec<_> = if change.on_disk {
+                    std::fs::read_dir(change.root.join(&d))
+                        .ok()?
+                        .flatten()
+                        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                        .filter(|n| n.ends_with(".csproj"))
+                        .map(|n| paths::join(&d, &n))
+                        .collect()
+                } else {
+                    // MCP may scan a revision or the index: project names, as
+                    // well as their property values, must come from that source.
+                    change.listing().ok()?.iter().filter(|p| paths::parent(p) == d && p.ends_with(".csproj")).cloned().collect()
+                };
                 (!projects.is_empty()).then_some(projects)
             })?;
             let [project] = projects.as_slice() else { return None };

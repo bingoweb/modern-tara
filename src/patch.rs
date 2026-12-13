@@ -279,6 +279,7 @@ fn clone_ctx<'a>(ctx: &'a Ctx<'a>) -> Ctx<'a> {
         classic_scripts: ctx.classic_scripts,
         type_info: ctx.type_info,
         patch: false,
+        catalog_only: ctx.catalog_only,
     }
 }
 
@@ -431,6 +432,7 @@ mod tests {
             classic_scripts: &[],
             type_info: true,
             patch: false,
+            catalog_only: false,
         }
     }
 

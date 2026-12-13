@@ -177,6 +177,8 @@ pub struct Ctx<'a> {
     pub type_info: bool,
     /// Collect native fixes for --patch or the hook; disabled during rechecking.
     pub patch: bool,
+    /// MCP's default uses only catalogue rules for Rust, Go and C#.
+    pub catalog_only: bool,
 }
 
 impl Ctx<'_> {
