@@ -70,8 +70,8 @@ finding independently of the baseline gate decision.
 For the composite action, set `baseline: debt.json` under `with` and checkout with
 `fetch-depth: 0`. The action installs tools for all stacks, compares against the
 event range's target revision and never refreshes the inventory. It rejects
-`--baseline` and `--baseline-write` in `args`; use the input. The selected CLI
-release must advertise `--baseline`; published v0.9.1 does not support it.
+`--baseline` and `--baseline-write` in `args`; use the input. This feature is
+available in v0.10.0 and newer.
 
 ## What it runs, with your rights
 
@@ -442,15 +442,13 @@ In the consuming repository's `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/bingoweb/modern-tara
-    rev: <release-tag>
+    rev: v0.10.0
     hooks:
       - id: modern-tara
 ```
 
-Replace `<release-tag>` with a published version tag that contains these
-hooks and supports `--format none`, and install the matching zip. `v0.9.1`
-predates these hooks; it is not a usable revision for this configuration.
-Then run `uvx pre-commit install` (or `pre-commit install` if already
+These hooks and `--format none` are available in v0.10.0 and newer.
+Install the matching zip, then run `uvx pre-commit install` (or `pre-commit install` if already
 installed). Update the tag periodically: only the newest five stable
 releases and their tags are retained.
 
@@ -819,7 +817,7 @@ listener, MCP SDK or new runtime dependency is used.
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.9.1", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.10.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -1729,8 +1727,8 @@ toolchain's minor and `NEWEST_GO` (1.27); an older toolchain adds a note.
 
 
 **C/C++** (`.c .h .cc .cpp .cxx .hh .hpp .hxx`, stack `cpp`).
-This stack needs a CLI/action release containing this change (published
-v0.9.1 lacks it) and clang-tidy with the checks in `src/stacks/cpp.rs` (LLVM
+This stack is available in v0.10.0 and newer and needs clang-tidy with the
+checks in `src/stacks/cpp.rs` (LLVM
 23.1.7 is pinned). A missing tool is `skipped`; an older tool that lacks a
 selected check is also `skipped`, with its missing checks listed. Both
 leave touched files unscanned, so `--gate` exits 2 unless `--allow-skipped
@@ -1965,8 +1963,7 @@ The release workflow builds `modern-tara-<target>.zip` for
 `aarch64-apple-darwin` (Apple Silicon, `macos-15`) and
 `x86_64-apple-darwin` (Intel, `macos-15-intel`). See the
 [GitHub runner labels](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
-macOS packages start with the first release containing this change;
-v0.9.1 has only Windows/Linux packages. Keep the whole unpacked folder
+macOS packages are available in v0.10.0 and newer. Keep the whole unpacked folder
 together and put a symlink to `modern-tara` in `~/.local/bin` on macOS,
 with that directory on PATH. The default build cache is
 `~/Library/Caches/modern-tara/cache` and the hook log is
@@ -2006,8 +2003,7 @@ Native Linux/macOS execution still needs verification on those systems.
 `runner.os` and `runner.arch` select the zip: Windows/Linux X64 or macOS
 ARM64/X64. Unsupported combinations stop with exit 2 before downloading.
 Every zip uses the same SHA-256 and build provenance verification. macOS
-needs an action and CLI release containing this change; the v0.9.1 example
-below applies to Windows/Linux only.
+support is available in v0.10.0 and newer action and CLI releases.
 
 ```yaml
 permissions:
@@ -2022,10 +2018,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.9.1
+  - uses: bingoweb/modern-tara@v0.10.0
 ```
 
-`@v0.9.1` runs release v0.9.1. `@<sha>`, the full 40-character id of a
+`@v0.10.0` runs release v0.10.0. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -2137,7 +2133,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.9.1
+      - uses: bingoweb/modern-tara@v0.10.0
         with:
           allow-pull-request-target: true
 ```
@@ -2214,9 +2210,8 @@ without scanning again. The `annotations` input controls both paths.
 ### Uploading SARIF
 
 The action writes the file only when the `sarif` input names a path; it does
-not upload it or request extra permissions. Use a CLI release that advertises
-`--sarif` in `scan --help` (the published v0.9.1 release does not). Replace `<sarif-release-tag>` below
-with such a release's tag or release commit. Add a separate
+not upload it or request extra permissions. The CLI's `--sarif` option is
+available in v0.10.0 and newer. Add a separate
 [`upload-sarif` step](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file):
 
 ```yaml
@@ -2228,7 +2223,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: bingoweb/modern-tara@<sarif-release-tag>
+  - uses: bingoweb/modern-tara@v0.10.0
     with:
       sarif: modern-tara.sarif
   - uses: github/codeql-action/upload-sarif@v4

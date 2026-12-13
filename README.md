@@ -105,8 +105,8 @@ alanı karşılaştırmayı, stderr'deki `debt: 12 → 9 (−3)` satırı toplam
 gösterir (`-q` ile kapanır). JSON/SARIF/GitHub biçimlerinde bütün etkin bulgular
 görünmeye devam eder; ek açıklama seviyeleri kapı kararından bağımsızdır.
 GitHub eylemine `with: { baseline: 'debt.json' }` verilebilir: tüm dillerin
-yardımcı araçlarını kurar ve yalnız karşılaştırır. Bu seçenekleri destekleyen
-CLI sürümü gerekir; yayımlanmış v0.9.1 paketi bunları içermez.
+yardımcı araçlarını kurar ve yalnız karşılaştırır. Bu seçenekler
+v0.10.0 ve sonrası CLI sürümlerinde kullanılabilir.
 
 ## Düzeltme yaması
 
@@ -238,7 +238,7 @@ Araç girdileri, iptal ve kurulum ayrıntıları: [MCP server](docs/USAGE.md#mcp
 
 ## Kurulum
 
-[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Sürüm iş akışı Windows x64 (`x86_64-pc-windows-msvc`), Linux x64 (`x86_64-unknown-linux-gnu`), Apple Silicon (`aarch64-apple-darwin`) ve Intel macOS (`x86_64-apple-darwin`) için `modern-tara-<hedef>.zip` üretir. macOS paketleri bu değişikliği içeren ilk sürümle gelir; v0.9.1'de yoktur. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.6 LTS ya da daha yenisi, Linux ve macOS'ta bash; tüm sistemlerde, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:
+[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Sürüm iş akışı Windows x64 (`x86_64-pc-windows-msvc`), Linux x64 (`x86_64-unknown-linux-gnu`), Apple Silicon (`aarch64-apple-darwin`) ve Intel macOS (`x86_64-apple-darwin`) için `modern-tara-<hedef>.zip` üretir. macOS paketleri v0.10.0 ve sonrası sürümlerde kullanılabilir. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.6 LTS ya da daha yenisi, Linux ve macOS'ta bash; tüm sistemlerde, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:
 
 ```
 scripts/install-tools.ps1   # Windows
@@ -269,7 +269,7 @@ Araç sürümleri `tools.toml` içinde tek yerde durur. git 2.30 ya da daha yeni
 
 ## GitHub Actions
 
-Eylem `runner.os` ve `runner.arch` değerlerine göre Windows/Linux X64 veya macOS ARM64/X64 zip'ini seçer; desteklenmeyen birleşimler 2 ile çıkar. macOS için bu değişikliği içeren bir eylem ve CLI sürümü gerekir; aşağıdaki v0.9.1 örneği yalnız Windows/Linux içindir. Her platformun paketi aynı SHA256 ve build provenance denetiminden geçer.
+Eylem `runner.os` ve `runner.arch` değerlerine göre Windows/Linux X64 veya macOS ARM64/X64 zip'ini seçer; desteklenmeyen birleşimler 2 ile çıkar. macOS desteği v0.10.0 ve sonrası eylem ve CLI sürümlerinde kullanılabilir. Her platformun paketi aynı SHA256 ve build provenance denetiminden geçer.
 
 ```yaml
 permissions:
@@ -278,10 +278,10 @@ steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.9.1
+  - uses: bingoweb/modern-tara@v0.10.0
 ```
 
-Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.9.1` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
+Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.10.0` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
 
 Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket için ve GitHub'ın kendi çalıştırıcısında üretildiğini (attestation) ve SHA256'sını doğrular. Yalnız değişikliğin dokunduğu dillerin araçlarını kurar, olaya göre seçtiği aralığı `--gate` ile tarar ve özeti iş akışı sayfasına yazar. Varsayılan dala yapılan push `before..sha` ile, zorla yapılan (force) push ortak atadan bu yana taranır; başka bir dala ya da etikete yapılan push, o dalın varsayılan dala eklediği her şeyle taranır. Eylem bir sürüm etiketinin commit'ine de sabitlenebilir (`@<commit>`): sürüm o commit'in `Cargo.toml`'undan okunur ve zip'in tam o commit'ten üretildiği de denetlenir. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#github-action).
 
@@ -291,7 +291,7 @@ Eylem her etkin bulgu için dosya, satır ve sütun belirten bir GitHub ek açı
 
 ### SARIF yükleme
 
-Eylemin `sarif` girdisi varsayılan olarak boştur; bir dosya yolu verilirse o dosyaya SARIF yazar, kendisi yükleme yapmaz. CLI sürümünün `--sarif` seçeneğini desteklemesi gerekir (yayımlanmış v0.9.1 paketi bu seçeneği içermez). Code scanning'e yüklemeyi ayrı bir adım yapar; `<sarif-release-tag>` yerine bu desteği içeren sürümün etiketini veya sürüm commit'ini koyun:
+Eylemin `sarif` girdisi varsayılan olarak boştur; bir dosya yolu verilirse o dosyaya SARIF yazar, kendisi yükleme yapmaz. CLI'nin `--sarif` seçeneği v0.10.0 ve sonrası sürümlerde kullanılabilir. Code scanning'e yüklemeyi ayrı bir adım yapar:
 
 ```yaml
 permissions:
@@ -302,7 +302,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: bingoweb/modern-tara@<sarif-release-tag>
+  - uses: bingoweb/modern-tara@v0.10.0
     with:
       sarif: modern-tara.sarif
   - uses: github/codeql-action/upload-sarif@v4
