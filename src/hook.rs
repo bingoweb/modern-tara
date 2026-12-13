@@ -82,6 +82,11 @@ const LISTED: usize = 10;
 /// Longest finding message in the context, in characters.
 const MESSAGE_CHARS: usize = 400;
 
+/// Total unified-diff lines allowed in additionalContext, including headers.
+pub(crate) const PATCH_LINES: usize = 40;
+/// Also cap a single long line, in UTF-8 bytes.
+pub(crate) const PATCH_BYTES: usize = 16 * 1024;
+
 /// Longest stdin read: a Write of a large file carries its text in the payload.
 const STDIN_LIMIT: u64 = 64 << 20;
 
@@ -349,7 +354,11 @@ fn scan(edited: &Edited, deadline: Option<Instant>, started: Instant, locate_too
         }
     }
     let findings: Vec<&Finding> = scanned.findings.iter().filter(|f| f.file == edited.rel).collect();
-    Ok(context(&edited.rel, &findings))
+    let mut text = context(&edited.rel, &findings);
+    if let (Some(text), Some(patch)) = (&mut text, &scanned.patch) {
+        append_patch(text, &patch.diff);
+    }
+    Ok(text)
 }
 
 /// The `additionalContext` text: the high-confidence `modern` findings, at
@@ -385,6 +394,14 @@ fn context(rel: &str, findings: &[&Finding]) -> Option<String> {
         let _ = write!(text, "\nAlso on changed lines, not listed: {}.", also.join(", "));
     }
     Some(text)
+}
+
+/// Keep the diff whole: never emit a truncated, inapplicable patch.
+fn append_patch(text: &mut String, diff: &str) {
+    if !diff.is_empty() && diff.lines().count() <= PATCH_LINES && diff.len() <= PATCH_BYTES {
+        text.push_str("\nSuggested patch (review and apply from the repository root):\n");
+        text.push_str(diff);
+    }
 }
 
 /// The one JSON object Claude Code reads from a `PostToolUse` hook.
@@ -553,6 +570,25 @@ fn clip(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_context_limit_includes_headers_and_never_truncates() {
+        let diff = "line\n".repeat(PATCH_LINES);
+        let mut text = String::from("findings");
+        append_patch(&mut text, &diff);
+        assert!(text.ends_with(&diff) && text.contains("Suggested patch"));
+        let mut too_large = String::from("findings");
+        append_patch(&mut too_large, &(diff + "extra\n"));
+        assert_eq!(too_large, "findings");
+        append_patch(&mut too_large, &"x".repeat(PATCH_BYTES + 1));
+        assert_eq!(too_large, "findings");
+        let exact_bytes = "x".repeat(PATCH_BYTES);
+        let mut at_limit = String::new();
+        append_patch(&mut at_limit, &exact_bytes);
+        assert!(at_limit.ends_with(&exact_bytes));
+        append_patch(&mut too_large, "");
+        assert_eq!(too_large, "findings");
+    }
 
     fn payload(v: &Value) -> Result<Option<PathBuf>, String> {
         edited_file(v.to_string().as_bytes(), Path::new("/fallback"))

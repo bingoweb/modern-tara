@@ -1,0 +1,508 @@
+//! Checked, tool-owned fixes. Only active gate findings enter this pipeline.
+//! Edits are atomic: an import or a second span outside the changed lines
+//! excludes the whole file. Rechecking always uses the original source's pins.
+
+use crate::change::Lines;
+use crate::copy::TempRoot;
+use crate::proc::Cmd;
+use crate::report::{Finding, StackReport, Status};
+use crate::stacks::Ctx;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edit {
+    pub file: String,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+impl Edit {
+    pub fn json(file: &str, v: &Value) -> Option<Edit> {
+        Some(Edit {
+            file: file.into(),
+            start: usize::try_from(v.get("start")?.as_u64()?).ok()?,
+            end: usize::try_from(v.get("end")?.as_u64()?).ok()?,
+            text: v.get("text")?.as_str()?.into(),
+        })
+    }
+
+    /// Trim unchanged edges on character boundaries; a compiler may suggest
+    /// replacing a whole expression while changing just one token.
+    fn trimmed(&self, old: &str) -> Option<Edit> {
+        let part = old.get(self.start..self.end)?;
+        let head = part.chars().zip(self.text.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+        let tail = part[head..].chars().rev().zip(self.text[head..].chars().rev()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+        Some(Edit { start: self.start + head, end: self.end - tail, text: self.text[head..self.text.len() - tail].into(), ..self.clone() })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Fix {
+    pub finding: Finding,
+    pub edits: Vec<Edit>,
+}
+
+impl Fix {
+    pub fn driver(finding: &Finding, value: &Value) -> Option<Fix> {
+        let edits: Option<Vec<_>> = value.get("edits")?.as_array()?.iter().map(|e| Edit::json(&finding.file, e)).collect();
+        Some(Fix { finding: finding.clone(), edits: edits? })
+    }
+}
+
+#[derive(Default)]
+pub struct Patch {
+    pub diff: String,
+    pub files: usize,
+    pub hunks: usize,
+    pub skipped: BTreeSet<(String, String)>,
+    excluded: BTreeSet<String>,
+}
+
+impl Patch {
+    pub fn summary(&self, file: &Path) -> Value {
+        json!({
+            "file": file.to_string_lossy(), "files": self.files, "hunks": self.hunks,
+            "skipped": self.skipped.iter().map(|(file, reason)| json!({"file": file, "reason": reason})).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.skipped.iter().map(|(f, why)| format!("patch: {f}: {why}")).collect()
+    }
+
+    fn exclude(&mut self, file: &str, reason: impl Into<String>) {
+        self.excluded.insert(file.into());
+        self.skip(file, reason);
+    }
+
+    pub fn skip(&mut self, file: &str, reason: impl Into<String>) {
+        self.skipped.insert((file.into(), reason.into()));
+    }
+}
+
+fn key(f: &Finding) -> (&str, &str, &str, u32, u32) {
+    (&f.file, f.source, &f.rule, f.line, f.column)
+}
+
+/// Byte offset of a ruff position (Unicode scalar columns, CR/LF lines).
+pub fn ruff_offset(text: &str, row: u64, column: u64) -> Option<usize> {
+    let mut line = 1;
+    let mut col = 1;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if line == row && col == column {
+            return Some(i);
+        }
+        if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                chars.next();
+            }
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line == row && col == column).then_some(text.len())
+}
+
+fn line_at(text: &str, byte: usize) -> u32 {
+    u32::try_from(text.as_bytes()[..byte].split(|b| *b == b'\n').count()).unwrap_or(u32::MAX)
+}
+
+fn allowed(edit: &Edit, text: &str, lines: &Lines) -> bool {
+    if edit.start > edit.end || edit.end > text.len() {
+        return false;
+    }
+    let start = line_at(text, edit.start);
+    let end = line_at(text, edit.end.saturating_sub(usize::from(edit.end > edit.start)));
+    (start..=end).all(|line| lines.contains(line))
+}
+
+fn apply(text: &str, edits: &[Edit]) -> String {
+    let mut out = text.to_string();
+    for e in edits.iter().rev() {
+        out.replace_range(e.start..e.end, &e.text);
+    }
+    out
+}
+
+/// Prepare the combined patch, recheck until every remaining file passes,
+/// and ask git to check the exact final bytes against the scanned originals.
+#[expect(clippy::too_many_lines, reason = "one pipeline: select, edit, recheck, diff, apply check")]
+pub fn generate(ctx: &Ctx, findings: &[Finding], before: &[Finding], reports: &[StackReport]) -> Result<Patch, String> {
+    let mut patch = Patch::default();
+    let active: Vec<_> = findings.iter().filter(|f| f.stops_gate()).collect();
+    if active.is_empty() {
+        return Ok(patch);
+    }
+    let mut candidates: Vec<_> = reports.iter().flat_map(|r| r.fixes.iter().cloned()).collect();
+    for fix in &mut candidates {
+        crate::to_git_lines(ctx.change, std::slice::from_mut(&mut fix.finding))?;
+    }
+    candidates.extend(crate::stacks::csharp::patch_fixes(ctx, &active, before, &mut patch)?);
+    let mut selected: BTreeMap<String, Vec<Fix>> = BTreeMap::new();
+    for f in active {
+        if patch.excluded.contains(&f.file) {
+            continue;
+        }
+        let complete = reports.iter().filter(|r| r.stack == f.stack).all(|r| r.status == Status::Ok && !r.unscanned.contains_key(&f.file));
+        if !complete {
+            patch.skip(&f.file, "the original scan was incomplete; no verified fix");
+            continue;
+        }
+        if let Some(fix) = candidates.iter().find(|fix| key(&fix.finding) == key(f) && !fix.edits.is_empty()) {
+            selected.entry(f.file.clone()).or_default().push(fix.clone());
+        } else {
+            patch.skip(&f.file, format!("{}: no safe native edit available (suggestions without an autofix are skipped)", f.rule));
+        }
+    }
+    let paths: Vec<_> = selected.keys().cloned().collect();
+    let originals = ctx.change.read(&paths)?;
+    let mut edits_by_file = BTreeMap::new();
+    let mut patched = HashMap::new();
+    for (file, fixes) in &selected {
+        if matches!(&ctx.change.source, crate::change::Source::WorkTree(_) | crate::change::Source::Dir)
+            && ctx
+                .change
+                .root
+                .join(file)
+                .ancestors()
+                .take_while(|p| *p != ctx.change.root)
+                .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            patch.skip(file, "source path crosses a symlink; a text patch would not apply to that path");
+            continue;
+        }
+        let Some(text) = originals.get(file).and_then(|b| std::str::from_utf8(b).ok()).filter(|t| !t.contains('\0')) else {
+            patch.skip(file, "patches require readable UTF-8 text");
+            continue;
+        };
+        let raw: Vec<_> = fixes.iter().flat_map(|f| &f.edits).collect();
+        let edits: Option<Vec<_>> = raw.iter().map(|e| e.trimmed(text)).collect();
+        let Some(mut edits) = edits.filter(|_| raw.iter().all(|e| e.file == *file)) else {
+            patch.skip(file, "invalid or cross-file native edit; the whole file was excluded");
+            continue;
+        };
+        edits.retain(|e| e.start != e.end || !e.text.is_empty());
+        edits.sort();
+        edits.dedup();
+        let lines = &ctx.change.files[file];
+        if edits.iter().any(|e| !allowed(e, text, lines)) {
+            patch.skip(file, "a native fix touches unchanged lines; cannot trim an atomic fix, so the whole file was excluded");
+            continue;
+        }
+        if edits.windows(2).any(|w| w[0].end > w[1].start || w[0].start == w[1].start) {
+            patch.skip(file, "overlapping native fixes; the whole file was excluded");
+            continue;
+        }
+        if edits.is_empty() {
+            patch.skip(file, "the native fix made no change");
+            continue;
+        }
+        patched.insert(file.clone(), apply(text, &edits).into_bytes());
+        edits_by_file.insert(file.clone(), edits);
+    }
+    while !patched.is_empty() {
+        let change = ctx.change.patched(patched.clone());
+        let temp = TempRoot::create()?;
+        let check = Ctx { change: &change, temp: &temp, patch: false, ..clone_ctx(ctx) };
+        let mut rejected = BTreeMap::new();
+        let stacks: BTreeSet<_> = selected.values().flatten().filter(|f| patched.contains_key(&f.finding.file)).map(|f| f.finding.stack).collect();
+        for stack in stacks {
+            let files: Vec<_> = patched.keys().filter(|f| crate::stacks::stacks_of(f).contains(&stack)).cloned().collect();
+            let mut report = crate::run_stack(&check, stack, &files);
+            crate::to_git_lines(&change, &mut report.findings)?;
+            crate::report::tidy(&mut report.findings);
+            for file in &files {
+                let applied_fixes: Vec<_> = selected[file].iter().filter(|f| f.finding.stack == stack).collect();
+                if report.status != Status::Ok || report.unscanned.contains_key(file) {
+                    rejected.insert(file.clone(), "patched copy could not be fully rechecked".to_string());
+                    continue;
+                }
+                let old = std::str::from_utf8(&originals[file]).map_err(|e| e.to_string())?;
+                let new = std::str::from_utf8(&patched[file]).map_err(|e| e.to_string())?;
+                for fix in &applied_fixes {
+                    let f = &fix.finding;
+                    let same_rule = |other: &&Finding| other.file == *file && other.rule == f.rule && other.source == f.source;
+                    let count_before = before.iter().filter(same_rule).count();
+                    let count_after = report.findings.iter().filter(same_rule).count();
+                    let applied = applied_fixes.iter().filter(|other| other.finding.rule == f.rule && other.finding.source == f.source).count();
+                    let line = moved_line(old, new, &edits_by_file[file], f.line);
+                    if count_after > count_before.saturating_sub(applied)
+                        || report.findings.iter().any(|other| other.file == *file && other.rule == f.rule && other.source == f.source && other.line == line)
+                    {
+                        rejected.insert(
+                            file.clone(),
+                            format!("{} still appears at the fixed location or did not decrease after rechecking; the whole file was excluded", f.rule),
+                        );
+                    }
+                }
+            }
+        }
+        if rejected.is_empty() {
+            break;
+        }
+        for (file, reason) in rejected {
+            patched.remove(&file);
+            patch.skip(&file, reason);
+        }
+    }
+    let diff_root = ctx.temp.sub("patch-diff")?;
+    for file in patched.keys().collect::<BTreeSet<_>>() {
+        write_under(&diff_root.join("a"), file, &originals[file])?;
+        write_under(&diff_root.join("b"), file, &patched[file])?;
+        patch.diff.push_str(&diff(&diff_root, file, 3)?);
+    }
+    if !patch.diff.is_empty() {
+        let out = git(&diff_root.join("a"))?.args(["apply", "--check", "--whitespace=nowarn", "-"]).stdin(patch.diff.as_bytes().to_vec()).run()?;
+        if !out.ok() {
+            return Err(format!("generated patch failed git apply --check: {}", out.tail(3)));
+        }
+    }
+    patch.files = patched.len();
+    patch.hunks = patch.diff.lines().filter(|l| l.starts_with("@@ ")).count();
+    Ok(patch)
+}
+
+fn clone_ctx<'a>(ctx: &'a Ctx<'a>) -> Ctx<'a> {
+    Ctx {
+        change: ctx.change,
+        temp: ctx.temp,
+        home: ctx.home.clone(),
+        tools: ctx.tools.clone(),
+        timeout: ctx.timeout,
+        classic_scripts: ctx.classic_scripts,
+        type_info: ctx.type_info,
+        patch: false,
+    }
+}
+
+fn moved_line(old: &str, new: &str, edits: &[Edit], line: u32) -> u32 {
+    let at = old.split_inclusive('\n').take(line.saturating_sub(1) as usize).map(str::len).sum::<usize>();
+    let mut moved = at;
+    for e in edits {
+        if e.end <= at {
+            moved = moved.saturating_add(e.text.len()).saturating_sub(e.end - e.start);
+        } else if e.start <= at {
+            moved = moved.saturating_sub(at - e.start);
+            break;
+        }
+    }
+    line_at(new, moved.min(new.len()))
+}
+
+fn git(cwd: &Path) -> Result<Cmd, String> {
+    Ok(Cmd::new(crate::git_exe().ok_or("git not found: patch generation requires git")?)
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "-c",
+            "core.quotepath=true",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+        ])
+        .cwd(cwd)
+        .env_remove("GIT_DIFF_OPTS")
+        .env_remove("GIT_EXTERNAL_DIFF"))
+}
+
+pub fn write_under(root: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = crate::change::safe_join(root, file).ok_or_else(|| format!("invalid patch path: {file}"))?;
+    fs::create_dir_all(path.parent().ok_or("patch path has no parent")?).and_then(|()| fs::write(&path, bytes)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn diff(root: &Path, file: &str, context: u32) -> Result<String, String> {
+    let out = git(root)?
+        .args([
+            "diff",
+            "--no-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-relative",
+            "--src-prefix=",
+            "--dst-prefix=",
+            "--inter-hunk-context=0",
+        ])
+        .arg(format!("--unified={context}"))
+        .arg("--")
+        .arg(format!("a/{file}"))
+        .arg(format!("b/{file}"))
+        .run()?;
+    if out.timed_out || !matches!(out.code, Some(0 | 1)) {
+        return Err(format!("patch diff failed: {}", out.tail(3)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+
+/// dotnet format exposes changed files, rather than atomic edit spans.
+/// Isolate zero-context hunks. Mixed hunks cannot be safely trimmed.
+pub fn formatted(ctx: &Ctx, f: &Finding, before: &[Finding], active: &[&Finding], bytes: &[u8], patch: &mut Patch) -> Result<Vec<Edit>, String> {
+    let original = ctx.change.read(std::slice::from_ref(&f.file))?.remove(&f.file).ok_or("cannot read original for format patch")?;
+    let root = ctx.temp.sub("format-diff")?;
+    write_under(&root.join("a"), &f.file, &original)?;
+    write_under(&root.join("b"), &f.file, bytes)?;
+    let text = diff(&root, &f.file, 0)?;
+    let Ok(old) = std::str::from_utf8(&original) else {
+        patch.exclude(&f.file, "format patches require UTF-8 source");
+        return Ok(Vec::new());
+    };
+    let mut edits = Vec::new();
+    for hunk in text.split("\n@@ ").skip(1) {
+        let Some((header, body)) = hunk.split_once('\n') else { continue };
+        let span = header.split_whitespace().next().unwrap_or("").trim_start_matches('-');
+        let mut parts = span.split(',');
+        let start: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("invalid format diff hunk")?;
+        let count: u32 = parts.next().map_or(Some(1), |s| s.parse().ok()).ok_or("invalid format diff count")?;
+        if count == 0 {
+            patch.skip(&f.file, "discarded a format insertion without a diagnostic span");
+            continue;
+        }
+        let end = start.saturating_add(count.saturating_sub(1));
+        let target =
+            before.iter().filter(|other| other.file == f.file && other.rule == f.rule && other.source == f.source && (start..=end).contains(&other.line));
+        let eligible: Vec<_> = target.collect();
+        if eligible.is_empty() || !eligible.iter().any(|other| active.iter().any(|a| key(a) == key(other))) {
+            patch.skip(&f.file, "discarded a format hunk outside active changed-line findings");
+            continue;
+        }
+        if !(start..=end).all(|line| ctx.change.files[&f.file].contains(line)) || eligible.iter().any(|other| !active.iter().any(|a| key(a) == key(other))) {
+            patch.exclude(&f.file, "mixed format hunk touches unchanged or non-definite lines; the whole file was excluded");
+            return Ok(Vec::new());
+        }
+        // Only the requested occurrence: other active occurrences get their own Fix.
+        if !(start..=end).contains(&f.line) {
+            continue;
+        }
+        let at = old.split_inclusive('\n').take(start.saturating_sub(1) as usize).map(str::len).sum();
+        let len: usize = old.split_inclusive('\n').skip(start.saturating_sub(1) as usize).take(count as usize).map(str::len).sum();
+        let mut replacement = String::new();
+        for line in body.split_inclusive('\n') {
+            if let Some(added) = line.strip_prefix('+') {
+                replacement.push_str(added);
+            } else if line.starts_with("\\ No newline") && replacement.ends_with('\n') {
+                replacement.pop();
+            }
+        }
+        edits.push(Edit { file: f.file.clone(), start: at, end: at + len, text: replacement });
+    }
+    Ok(edits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::change::{Change, Source};
+    use crate::report::{Confidence, Kind};
+
+    fn finding(line: u32) -> Finding {
+        Finding {
+            stack: "python",
+            file: "app.py".into(),
+            line,
+            column: 1,
+            rule: "UP018".into(),
+            message: String::new(),
+            kind: Kind::Modern,
+            confidence: Confidence::High,
+            source: "tool",
+            upgrade: None,
+        }
+    }
+
+    fn context<'a>(change: &'a Change, temp: &'a TempRoot) -> Ctx<'a> {
+        Ctx {
+            change,
+            temp,
+            home: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            tools: crate::stacks::Tools::find(),
+            timeout: None,
+            classic_scripts: &[],
+            type_info: true,
+            patch: false,
+        }
+    }
+
+    #[test]
+    fn atomic_multispan_fix_cannot_touch_an_unchanged_line() {
+        let temp = TempRoot::create().unwrap();
+        let root = temp.sub("source").unwrap();
+        let text = "a = str(\"a\")\nb = str(\"b\")\n";
+        fs::write(root.join("app.py"), text).unwrap();
+        let change = Change::new(root, Source::Dir, BTreeMap::from([("app.py".into(), Lines::Ranges(vec![(2, 2)]))]), json!({}));
+        let f = finding(2);
+        let mut report = StackReport::new("python", vec!["app.py".into()]);
+        report
+            .fixes
+            .push(Fix { finding: f.clone(), edits: vec![Edit { file: f.file.clone(), start: 0, end: text.len(), text: "a = \"a\"\nb = \"b\"\n".into() }] });
+        let patch = generate(&context(&change, &temp), std::slice::from_ref(&f), &[finding(1), f.clone()], &[report]).unwrap();
+        assert_eq!(patch.files, 0);
+        assert_eq!(patch.diff, "");
+        assert!(patch.skipped.iter().any(|(_, why)| why.contains("unchanged lines")));
+    }
+
+    #[test]
+    fn a_native_edit_that_leaves_the_same_rule_is_rejected() {
+        let temp = TempRoot::create().unwrap();
+        let root = temp.sub("source").unwrap();
+        let text = "a = str(\"a\")\n";
+        fs::write(root.join("app.py"), text).unwrap();
+        let change = Change::new(root, Source::Dir, BTreeMap::from([("app.py".into(), Lines::All)]), json!({}));
+        let ctx = context(&change, &temp);
+        assert!(ctx.tools.ruff.is_some() && ctx.tools.ast_grep.is_some(), "native recheck tools required");
+        let f = finding(1);
+        let mut report = StackReport::new("python", vec!["app.py".into()]);
+        report.fixes.push(Fix { finding: f.clone(), edits: vec![Edit { file: f.file.clone(), start: 0, end: text.len(), text: "a = str(\"b\")\n".into() }] });
+        let patch = generate(&ctx, std::slice::from_ref(&f), std::slice::from_ref(&f), &[report]).unwrap();
+        assert_eq!(patch.files, 0);
+        assert_eq!(patch.diff, "");
+        assert!(patch.skipped.iter().any(|(_, why)| why.contains("still appears")), "{:?}", patch.skipped);
+    }
+
+    #[test]
+    fn formatter_hunks_outside_changed_lines_are_discarded_and_mixed_hunks_exclude_the_file() {
+        let temp = TempRoot::create().unwrap();
+        let root = temp.sub("source").unwrap();
+        let text = "old first\ngap\ngap\ngap\ngap\nold changed\n";
+        fs::write(root.join("app.py"), text).unwrap();
+        let change = Change::new(root, Source::Dir, BTreeMap::from([("app.py".into(), Lines::Ranges(vec![(6, 6)]))]), json!({}));
+        let ctx = context(&change, &temp);
+        let first = finding(1);
+        let changed = finding(6);
+        let mut patch = Patch::default();
+        let edits = formatted(&ctx, &changed, &[first, changed.clone()], &[&changed], b"new first\ngap\ngap\ngap\ngap\nnew changed\n", &mut patch).unwrap();
+        assert_eq!(apply(text, &edits), "old first\ngap\ngap\ngap\ngap\nnew changed\n");
+        assert!(patch.skipped.iter().any(|(_, why)| why.contains("discarded")));
+        let mixed =
+            formatted(&ctx, &changed, std::slice::from_ref(&changed), &[&changed], b"old first\ngap\ngap\ngap\nnew gap\nnew changed\n", &mut patch).unwrap();
+        assert_eq!(mixed, Vec::<Edit>::new());
+        assert!(patch.excluded.contains("app.py"));
+    }
+
+    #[test]
+    fn offsets_and_ranges_keep_unicode_crlf_and_insertion_boundaries() {
+        let text = "ç\r\na = \"ü\"\r\nb = 1\r\n";
+        assert_eq!(ruff_offset(text, 2, 1), Some(4));
+        let at = text.find('ü').unwrap();
+        let edit = Edit { file: "app.py".into(), start: at, end: at + 'ü'.len_utf8(), text: "x".into() };
+        assert!(allowed(&edit, text, &Lines::Ranges(vec![(2, 2)])));
+        assert!(!allowed(&edit, text, &Lines::Ranges(vec![(1, 1)])));
+        let insert = Edit { start: text.find("b =").unwrap(), end: text.find("b =").unwrap(), ..edit };
+        assert!(!allowed(&insert, text, &Lines::Ranges(vec![(2, 2)])));
+        let old = "ç = 1\n";
+        let whole = Edit { file: "app.py".into(), start: 0, end: old.len(), text: "ç = 2\n".into() };
+        let trimmed = whole.trimmed(old).unwrap();
+        assert_eq!(&old[trimmed.start..trimmed.end], "1");
+    }
+}

@@ -295,6 +295,9 @@ fn catalogue(ctx: &Ctx, report: &mut StackReport, files: &[String], workspaces: 
         Ok(Some(matches)) => {
             report.ran(rule_ids);
             for m in matches.into_iter().filter(|m| m.gate == "rust-version") {
+                if ctx.patch {
+                    astgrep::record_fix(report, &m);
+                }
                 // The pin of the crate that holds the file, not the workspace's oldest.
                 let rv = workspaces.iter().find(|w| w.files.contains(&m.file)).and_then(|w| w.crate_pins(&m.file).rust_version);
                 let below = matches!((rv.as_deref().and_then(pins::rust_version), pins::rust_version(&m.min)), (Some(have), Some(need)) if have < need);
@@ -344,6 +347,13 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
     if let Some(err) = &base.error {
         unscanned(report, err);
         report.fail(format!("{label}: clippy did not finish: {err}"));
+    }
+    for mut fix in base.fixes {
+        fix.finding.file = change::join(&ws.root, &fix.finding.file);
+        for edit in &mut fix.edits {
+            edit.file = change::join(&ws.root, &edit.file);
+        }
+        report.fixes.push(fix);
     }
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
     let confs = clippy_confs(&base_copy, &sources);
@@ -493,6 +503,7 @@ impl Hit {
 
 struct ClippyRun {
     hits: Vec<Hit>,
+    fixes: Vec<crate::patch::Fix>,
     /// First compile error, if the build did not succeed.
     error: Option<String>,
 }
@@ -538,6 +549,7 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
         return Err(format!("cargo clippy timed out after {}s (raise --timeout)", out.ms / 1000));
     }
     let mut hits = Vec::new();
+    let mut fixes = Vec::new();
     let mut error: Option<String> = None;
     let mut finished_ok = None;
     for line in out.stdout_text().lines().filter(|l| l.starts_with('{')) {
@@ -569,7 +581,28 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
                 if let Some((file, line, column)) = place {
                     let machine_applicable = machine_applicable(msg);
                     let let_chain = raised_only(code) && suggests_let_chain(msg);
-                    hits.push(Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable, let_chain });
+                    let hit = Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable, let_chain };
+                    if ctx.patch && hit.confidence() == Confidence::High {
+                        let spans = msg.get("children").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("spans")?.as_array()).flatten();
+                        let edits: Option<Vec<_>> = spans
+                            .filter(|s| s.get("suggested_replacement").is_some_and(|v| !v.is_null()))
+                            .map(|s| {
+                                if s.get("suggestion_applicability")?.as_str()? != "MachineApplicable" {
+                                    return None;
+                                }
+                                Some(crate::patch::Edit {
+                                    file: super::rel_to(cwd, s.get("file_name")?.as_str()?)?,
+                                    start: usize::try_from(s.get("byte_start")?.as_u64()?).ok()?,
+                                    end: usize::try_from(s.get("byte_end")?.as_u64()?).ok()?,
+                                    text: s.get("suggested_replacement")?.as_str()?.into(),
+                                })
+                            })
+                            .collect();
+                        if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+                            fixes.push(crate::patch::Fix { finding: hit.finding(hit.file.clone(), Kind::Modern, None), edits });
+                        }
+                    }
+                    hits.push(hit);
                 }
             }
             _ => {}
@@ -581,7 +614,7 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
     if finished_ok.is_none() && !out.ok() {
         error = Some(out.tail(3));
     }
-    Ok(ClippyRun { hits, error })
+    Ok(ClippyRun { hits, fixes, error })
 }
 
 /// Whether a clippy message carries a suggestion and every part of it is

@@ -499,6 +499,25 @@ fn run_driver(ctx: &Ctx, node: &Path, job: &Value, name: &str, default_timeout: 
 /// The driver's `unscanned` files, `rules`, `notes` and `warnings`, and its
 /// per-file `pins` merged into `pins` (`browserslist`, `ts`, `available`).
 fn driver_lists(report: &mut StackReport, out: &Value, pins: &mut serde_json::Map<String, Value>) {
+    for r in out.get("results").and_then(Value::as_array).into_iter().flatten() {
+        let Some(file) = r.get("file").and_then(Value::as_str).and_then(change::normalize) else { continue };
+        let num = |k: &str| r.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let finding = Finding {
+            stack: report.stack,
+            file,
+            line: num("line"),
+            column: num("column"),
+            rule: r.get("rule").and_then(Value::as_str).unwrap_or("").into(),
+            message: String::new(),
+            kind: Kind::Modern,
+            confidence: Confidence::High,
+            source: "tool",
+            upgrade: None,
+        };
+        if let Some(fix) = crate::patch::Fix::driver(&finding, r) {
+            report.fixes.push(fix);
+        }
+    }
     for u in out.get("unscanned").and_then(Value::as_array).into_iter().flatten() {
         if let (Some(file), Some(why)) = (u.get("file").and_then(Value::as_str).and_then(change::normalize), u.get("reason").and_then(Value::as_str)) {
             report.unscanned(file, why);
@@ -745,6 +764,7 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
     let node_min: serde_json::Map<String, Value> = RULES.iter().map(|r| (r.id.to_string(), json!(format!("{}.{}", r.node.0, r.node.1)))).collect();
     let job = json!({
         "mode": "eslint",
+        "patch": ctx.patch,
         "root": dir.to_string_lossy(),
         "repo": change.root.to_string_lossy(),
         "files": entries,
@@ -836,6 +856,9 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
         Ok(Some(matches)) => {
             report.ran(astgrep::rule_ids(&ctx.home, "engines.node"));
             for m in matches.into_iter().filter(|m| m.gate == "engines.node") {
+                if ctx.patch {
+                    astgrep::record_fix(&mut report, &m);
+                }
                 let info = infos.iter().find(|(f, ..)| *f == m.file).map(|(_, _, i, ..)| i);
                 let engines = info.and_then(|i| i.engines.clone());
                 let floor = engines.as_deref().and_then(pins::node_min);
@@ -916,7 +939,8 @@ pub fn run_css(ctx: &Ctx, files: &[String]) -> StackReport {
         report.pin("files", Value::Object(pins_json));
         return report;
     }
-    let job = json!({"mode": "stylelint", "root": dir.to_string_lossy(), "files": entries, "logicalProperties": LOGICAL_PROPERTIES});
+    let job = json!({"mode": "stylelint",
+        "patch": ctx.patch, "root": dir.to_string_lossy(), "files": entries, "logicalProperties": LOGICAL_PROPERTIES});
     let out = match run_driver(ctx, &node, &job, "stylelint", 120) {
         Ok(v) => v,
         Err(e) => {

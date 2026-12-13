@@ -1,0 +1,4 @@
+[[waiver]]
+rule = "unicorn/prefer-node-protocol"
+paths = ["waived.cjs"]
+reason = "keep this fixture"

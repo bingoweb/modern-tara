@@ -1,0 +1,11 @@
+id: python-low-two
+language: python
+severity: info
+message: review this example
+metadata:
+  gate: requires-python
+  min: "3.7"
+  confidence: low
+rule:
+  pattern: 2 + 0
+fix: "2"

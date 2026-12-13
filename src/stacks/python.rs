@@ -109,7 +109,11 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         };
         let base_keys: HashSet<(String, u32, String)> = base_hits.iter().map(Hit::key).collect();
         for h in &base_hits {
-            report.findings.push(h.finding(Kind::Modern, None));
+            let finding = h.finding(Kind::Modern, None);
+            if ctx.patch && finding.stops_gate() && !h.edits.is_empty() {
+                report.fixes.push(crate::patch::Fix { finding: finding.clone(), edits: h.edits.clone() });
+            }
+            report.findings.push(finding);
         }
         if base < NEWEST_PYTHON {
             let newest_hits = match ruff_run(ctx, &ruff, &copy, members, NEWEST_PYTHON) {
@@ -158,6 +162,9 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         Ok(Some(matches)) => {
             report.ran(rule_ids);
             for m in matches.into_iter().filter(|m| m.gate == "requires-python") {
+                if ctx.patch {
+                    astgrep::record_fix(&mut report, &m);
+                }
                 let pin = pin_for(ctx.change, &m.file);
                 let min = pins::major_minor(&m.min);
                 let below = matches!((pin.min, min), (Some(have), Some(need)) if have < need);
@@ -183,6 +190,7 @@ struct Hit {
     code: String,
     message: String,
     confidence: Confidence,
+    edits: Vec<crate::patch::Edit>,
 }
 
 impl Hit {
@@ -230,7 +238,7 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
             broken.entry(file).or_insert_with(|| format!("ruff could not read it: {why}"));
         }
         let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ruff output: {e}"))?;
-        let (h, b) = parse_ruff(copy, &v);
+        let (h, b) = parse_ruff(copy, &v, ctx.patch);
         hits.extend(h);
         for (file, why) in b {
             broken.entry(file).or_insert(why);
@@ -243,9 +251,10 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
 /// the reason): a parse error, an E902 read error, or a record with no rule
 /// code (`null` or missing), which is no finding and must not pass for a
 /// clean file.
-fn parse_ruff(copy: &Path, v: &Value) -> (Vec<Hit>, BTreeMap<String, String>) {
+fn parse_ruff(copy: &Path, v: &Value, collect_fixes: bool) -> (Vec<Hit>, BTreeMap<String, String>) {
     let mut hits = Vec::new();
     let mut broken = BTreeMap::new();
+    let mut texts: HashMap<String, Option<String>> = HashMap::new();
     for item in v.as_array().into_iter().flatten() {
         let Some(file) = item.get("filename").and_then(Value::as_str).and_then(|p| super::rel_to(copy, p)) else { continue };
         let num = |ptr: &str| item.pointer(ptr).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
@@ -263,7 +272,14 @@ fn parse_ruff(copy: &Path, v: &Value) -> (Vec<Hit>, BTreeMap<String, String>) {
             continue;
         }
         let safe_fix = item.pointer("/fix/applicability").and_then(Value::as_str) == Some("safe");
+        let edits = if safe_fix && collect_fixes {
+            let text = texts.entry(file.clone()).or_insert_with(|| std::fs::read_to_string(copy.join(&file)).ok());
+            text.as_deref().and_then(|text| ruff_edits(text, &file, item)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         hits.push(Hit {
+            edits,
             file,
             line: num("/location/row"),
             column: num("/location/column"),
@@ -273,6 +289,21 @@ fn parse_ruff(copy: &Path, v: &Value) -> (Vec<Hit>, BTreeMap<String, String>) {
         });
     }
     (hits, broken)
+}
+
+/// The same atomic edits ruff --fix applies without --unsafe-fixes.
+fn ruff_edits(text: &str, file: &str, item: &Value) -> Option<Vec<crate::patch::Edit>> {
+    item.pointer("/fix/edits")?
+        .as_array()?
+        .iter()
+        .map(|e| {
+            let at = |key: &str| {
+                let p = e.get(key)?;
+                crate::patch::ruff_offset(text, p.get("row")?.as_u64()?, p.get("column")?.as_u64()?)
+            };
+            Some(crate::patch::Edit { file: file.into(), start: at("location")?, end: at("end_location")?, text: e.get("content")?.as_str()?.into() })
+        })
+        .collect()
 }
 
 /// `high` only when ruff's own fix is `safe` (mechanical and
@@ -409,7 +440,7 @@ mod tests {
 
     fn ruff_json(items: &[&str]) -> (Vec<Hit>, BTreeMap<String, String>) {
         let v: Value = serde_json::from_str(&format!("[{}]", items.join(","))).unwrap();
-        parse_ruff(Path::new("/copy"), &v)
+        parse_ruff(Path::new("/copy"), &v, false)
     }
 
     /// A ruff record without a rule code (`null` or missing) is no finding but

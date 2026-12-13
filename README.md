@@ -57,6 +57,38 @@ expires = "2027-03-01"
 
 SARIF parmak izi modern-tara'ya özgü sürümlü `partialFingerprints["modernTara/v1"]` alanındadır; GitHub'ın kendi hesapladığı `primaryLocationLineHash` alanını kullanmaz.
 
+## Düzeltme yaması
+
+`--patch FILE`, yalnız değişen satırlardaki kesin ve istisna kapsamı dışındaki
+`modern` bulguların güvenli düzeltmelerini geçici kopyada uygular; depodaki
+kaynak dosyalarını değiştirmez. Araçların kendi düzeltmelerinden oluşan yamayı
+yeniden tarar ve `git apply --check` ile doğrular:
+
+```sh
+modern-tara scan --range origin/main..HEAD --gate --patch ../modern-tara.patch --json ../report.json
+git apply --check ../modern-tara.patch
+git apply ../modern-tara.patch
+```
+
+`--patch - --format none` yalnız diff'i stdout'a yazar; JSON ayrıca
+`--json FILE` ile kaydedilir. JSON'daki `patch: {file, files, hunks, skipped}`
+özeti hangi dosya ve hunk'ların verildiğini, atlananların gerekçesini söyler;
+`--patch` verilmezse bu alan bulunmaz. Kapının çıkış kodu ilk taramaya aittir.
+
+Değişmemiş satıra taşan atomik düzeltme, çakışan düzeltmeler veya güvenle
+kırpılamayan karışık hunk dosyanın tamamını yama dışında bırakır ve uyarılır.
+Güvenli yerel düzeltmesi olmayan bulgu da atlanır; örneğin `fix:` alanı
+olmayan ast-grep kuralı ya da yalnız öneri sunan bir kural için kod
+uydurulmaz. Ruff'ın yalnız `safe`, Clippy'nin yalnız `MachineApplicable`
+düzeltmeleri ve diğer araçların mevcut kesinlik kurallarına uyan kendi
+düzeltmeleri kullanılır. Yama UTF-8 dosyaları destekler.
+
+Yollar depo köküne göredir. Aralık taramasının yaması taranan son revizyona,
+`--staged` yaması indekse uygulanır; çalışma kopyası farklıysa
+`git apply --cached --check FILE` ile denetlenir. Çıktı yolu depodaki mevcut
+bir dosyanın üzerine yazamaz; JSON, SARIF ve yama çıktıları ayrı yollar
+kullanmalıdır. Ayrıntılar: [yama üretimi](docs/USAGE.md#suggested-patches).
+
 ## Commit öncesi kanca
 
 `scan --staged`, commit'e girecek satırları ve dosya içeriklerini git indeksinden okur; kısmen eklenmiş bir dosyanın çalışma kopyasındaki değişikliklerini taramaya katmaz. pre-commit framework için depoda iki kanca var: `modern-tara` tüm dilleri tarar; `modern-tara-fast`, derleme gerektiren Rust, C# ve Go'yu atlayıp Python, JS/TS, CSS ve PowerShell'i tarar. İkisi de `--gate` kullanır, yalnız ilgili kaynak ya da sürüm/yapılandırma dosyaları değiştiğinde çalışır ve `modern-tara`'nın PATH'te kurulu olduğunu varsayar. Kurulumdaki zip'i ve sabitlenmiş yardımcı araçlarını kullanırlar; kendileri araç kurmazlar.
@@ -82,6 +114,8 @@ Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına
   }
 }
 ```
+
+Bulgu varsa, yeniden doğrulanmış önerilen diff de başlık ve bağlam dahil en çok 40 satır ve 16 KiB olduğunda `additionalContext` içine eklenir; büyük yama kesilmez, bağlama eklenmez. Yama üretimi ve yeniden tarama da mevcut toplam süre bütçesinin içindedir.
 
 Kanca her durumda 0 ile çıkar ve stderr'e bir şey yazmaz. Girdi okunamazsa, git ya da bir dilin aracı hata verirse ya da süre dolarsa sessiz kalır ve nedenini `%LOCALAPPDATA%\modern-tara\hook.log` dosyasına yazar (Linux'ta `$XDG_CACHE_HOME/modern-tara/hook.log`, `XDG_CACHE_HOME` tanımlı değilse `~/.cache/modern-tara/hook.log`; dosya 1 MiB'ı geçince `hook.log.1` adıyla kenara alınır, yeri `MODERN_TARA_HOOK_LOG` ile değişir). Bir çalışma en çok 15 saniye sürer; bu süre `MODERN_TARA_HOOK_TIMEOUT` ile saniye olarak değiştirilir, Claude Code'daki `timeout` ondan büyük kalmalı. Süre dolup bir dilin taraması durdurulursa o depodaki sonraki düzenlemeler 10 dakika boyunca o dili taramadan geçer. Yavaş sayılma eşiği `MODERN_TARA_HOOK_SLOW` ile saniye olarak verilir (varsayılan 5); bu eşikten uzun süren her çalışma, kendi süresi ve dillerin süreleriyle günlüğe yazılır. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#claude-code-hook).
 

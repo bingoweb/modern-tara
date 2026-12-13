@@ -48,6 +48,9 @@ const isFile = (p) => {
     return false;
   }
 };
+// ESLint/stylelint ranges are UTF-16; Rust patches use UTF-8 byte offsets.
+const nativeEdit = (code, fix) => fix ? [{ start: Buffer.byteLength(code.slice(0, fix.range[0])), end: Buffer.byteLength(code.slice(0, fix.range[1])), text: fix.text }] : [];
+
 const inCopy = (rel) => `${norm(job.root).replace(/\/+$/, '')}/${rel}`;
 
 function relative(root, filePath) {
@@ -524,6 +527,7 @@ async function runEslint() {
       const reportsOf = (id, key) => new Set(r.messages.filter((m) => m.ruleId === id).map(key));
       const safe = reportsOf(SAFE_NULLISH, (m) => `${place(m)}:${m.messageId}`);
       const falsy = reportsOf(FALSY_LEFT, place);
+      const originalCode = job.patch ? r.source ?? fs.readFileSync(r.filePath, 'utf8') : '';
       for (const m of r.messages) {
         if (!m.ruleId || !(wanted.has(m.ruleId) || m.ruleId.startsWith('es-x/'))) continue;
         if (STRICT_NULL.test(m.message) && m.line === 1 && m.ruleId.includes('nullish')) {
@@ -539,6 +543,10 @@ async function runEslint() {
         // `client`: in an .astro client script (browser code, not the server's Node).
         const client = Boolean(entry?.client?.(m.line, m.column));
         const out = { file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, messageId: m.messageId ?? null, message: m.message, fixable: Boolean(m.fix), client };
+        if (job.patch) {
+          const bom = originalCode.startsWith('\uFEFF') ? 1 : 0;
+          out.edits = nativeEdit(originalCode, m.fix && m.fix.range[0] >= 0 ? { range: m.fix.range.map((n) => n + bom), text: m.fix.text } : null);
+        }
         if (m.ruleId === NULLISH) out.nullishSafe = safe.has(`${place(m)}:${m.messageId}`) && !falsy.has(place(m));
         results.push(out);
       }
@@ -841,6 +849,9 @@ async function runStylelint() {
         }
         // `fixable`: stylelint has the edit of an autofix for this warning.
         const out = { file: f.path, line: w.line, column: w.column, rule: w.rule, message: w.text, fixable: Boolean(w.fix) };
+        // stylelint's edit offsets exclude a leading BOM.
+        const bom = code.startsWith('\uFEFF') ? 1 : 0;
+        if (job.patch) out.edits = nativeEdit(code, w.fix ? { range: w.fix.range.map((n) => n + bom), text: w.fix.text } : null);
         if (!w.fix) noEdit.push(out);
         if (VENDOR_RULES.includes(w.rule)) {
           const verdict = await vendorVerdict(w, parsed, available);

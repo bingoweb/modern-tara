@@ -163,6 +163,8 @@ pub struct Ctx<'a> {
     /// (its project copied and loaded); `hook` turns it off, which leaves out
     /// the type-aware typescript-eslint rules.
     pub type_info: bool,
+    /// Collect native fixes for --patch or the hook; disabled during rechecking.
+    pub patch: bool,
 }
 
 impl Ctx<'_> {

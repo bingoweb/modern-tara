@@ -118,6 +118,9 @@ struct ScanArgs {
     /// Write SARIF 2.1.0 to FILE independently of the stdout format
     #[arg(long, value_name = "FILE")]
     sarif: Option<PathBuf>,
+    /// Write a checked unified diff to FILE, or - for stdout (requires --format none)
+    #[arg(long, value_name = "FILE")]
+    patch: Option<PathBuf>,
     /// Stdout format; github emits annotations, sarif emits SARIF 2.1.0, none keeps stdout empty
     #[arg(long, value_enum, default_value = "json")]
     format: Format,
@@ -161,6 +164,7 @@ pub struct Opts {
     pub stacks: Option<Vec<String>>,
     pub json_out: Option<PathBuf>,
     pub sarif_out: Option<PathBuf>,
+    pub patch_out: Option<PathBuf>,
     pub format: Format,
     pub quiet: bool,
     pub git_safe: bool,
@@ -194,6 +198,7 @@ impl From<ScanArgs> for Opts {
             stacks: a.stacks.map(|l| l.0),
             json_out: a.json,
             sarif_out: a.sarif,
+            patch_out: a.patch,
             format: a.format,
             quiet: a.quiet,
             git_safe: a.git_safe,
@@ -271,7 +276,20 @@ pub fn parse(args: &[String]) -> Result<Command, clap::Error> {
         return Ok(Command::Version);
     }
     match cli.command {
-        Some(Sub::Scan(scan)) => Ok(Command::Scan(Box::new((*scan).into()))),
+        Some(Sub::Scan(scan)) => {
+            if scan.patch.as_deref() == Some(std::path::Path::new("-")) && scan.format != Format::None {
+                return Err(Cli::command().error(ErrorKind::ArgumentConflict, "--patch - requires --format none; use --json FILE for the report"));
+            }
+            let outputs = [&scan.json, &scan.sarif, &scan.patch];
+            for (i, path) in outputs.iter().enumerate() {
+                if let Some(path) = path
+                    && outputs[..i].iter().any(|p| p.as_ref() == Some(path))
+                {
+                    return Err(Cli::command().error(ErrorKind::ArgumentConflict, "--json, --sarif and --patch must use distinct paths"));
+                }
+            }
+            Ok(Command::Scan(Box::new((*scan).into())))
+        }
         Some(Sub::Hook { ignored }) => Ok(Command::Hook(ignored)),
         Some(Sub::Version) => Ok(Command::Version),
         None => Err(Cli::command().error(ErrorKind::MissingSubcommand, "a command is required")),
@@ -345,6 +363,15 @@ mod tests {
     }
 
     #[test]
+    fn patch_output_options_keep_stdout_unambiguous() {
+        assert_eq!(scan(&["scan", "--patch", "fix.patch"]).patch_out, Some(PathBuf::from("fix.patch")));
+        assert_eq!(scan(&["scan", "--patch=-", "--format=none"]).patch_out, Some(PathBuf::from("-")));
+        assert!(parsed(&["scan", "--patch", "-"]).is_err());
+        assert!(parsed(&["scan", "--patch", "same", "--json", "same"]).is_err());
+        assert!(parsed(&["scan", "--patch", "same", "--sarif", "same"]).is_err());
+    }
+
+    #[test]
     fn output_formats() {
         assert_eq!(scan(&["scan"]).format, Format::Json);
         assert_eq!(scan(&["scan", "--format=json"]).format, Format::Json);
@@ -402,10 +429,11 @@ mod tests {
     /// The action appends the caller's arguments after its own: a second value is an error, never a silent winner.
     #[test]
     fn a_repeated_single_value_option_is_an_error() {
-        let repeated: [&[&str]; 8] = [
+        let repeated: [&[&str]; 9] = [
             &["--repo", "a", "--repo", "b"],
             &["--json", "a", "--json=b"],
             &["--sarif", "a", "--sarif=b"],
+            &["--patch", "a", "--patch=b"],
             &["--timeout", "1", "--timeout", "2"],
             &["--stacks", "js", "--stacks", "css"],
             &["--allow-skipped", "js", "--allow-skipped", "css"],

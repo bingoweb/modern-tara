@@ -469,7 +469,8 @@ fn a_planted_construct_on_a_changed_line_is_reported() {
     write(&s.repo(), &[("src/app.py", &text)]);
     let run = s.edit("Edit", "src/app.py");
     let context = run.context();
-    let lines: Vec<&str> = context.lines().collect();
+    let listed = context.split("\nSuggested patch").next().unwrap();
+    let lines: Vec<&str> = listed.lines().collect();
     assert_eq!(lines[0], "modern-tara: 12 high-confidence modern finding(s) in src/app.py on changed lines — apply the named construct now:", "{context}");
     for (i, line) in lines[1..=10].iter().enumerate() {
         assert!(line.starts_with(&format!("src/app.py:{} UP018: ", i + 6)) && line.contains("`str`"), "{context}");
@@ -594,7 +595,11 @@ fn a_nested_pin_makes_a_finding_needs_newer() {
     write(&s.repo(), &[("pkg/x.py", &new), ("y.py", &new)]);
     let nested = s.edit("Edit", "pkg/x.py").context();
     assert!(nested.starts_with("modern-tara: 1 high-confidence modern finding(s) in pkg/x.py"), "{nested}");
-    assert!(nested.contains("\npkg/x.py:4 UP018: ") && nested.ends_with("Also on changed lines, not listed: 1 needs-newer finding(s)."), "{nested}");
+    assert!(
+        nested.contains("\npkg/x.py:4 UP018: ")
+            && nested.split("\nSuggested patch").next().unwrap().ends_with("Also on changed lines, not listed: 1 needs-newer finding(s)."),
+        "{nested}"
+    );
     let top = s.edit("Edit", "y.py").context();
     assert!(!top.contains("needs-newer"), "the top level's 3.13 has `X | None`: {top}");
     assert_eq!(s.log(), "");

@@ -20,6 +20,7 @@ pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// path such as `0:a.py` as stage 0 of `a.py`.
 const INDEX: &str = ":0:";
 
+#[derive(Clone)]
 pub enum Source {
     /// `git show <rev>:<path>`, through one cat-file batch.
     Rev(Git, String),
@@ -72,6 +73,8 @@ pub struct Change {
     pub on_disk: bool,
     /// The folders [`Change::exists`] and [`Change::nearest`] read, by repo-relative path.
     disk_names: Mutex<HashMap<String, Vec<(String, bool)>>>,
+    /// In-memory patch overlay; reads of every other path keep the scanned source.
+    overrides: HashMap<String, Vec<u8>>,
 }
 
 impl Change {
@@ -86,6 +89,7 @@ impl Change {
             listing: OnceLock::new(),
             on_disk: false,
             disk_names: Mutex::default(),
+            overrides: HashMap::new(),
         }
     }
 
@@ -95,6 +99,19 @@ impl Change {
         let change = Change::new(root, source, files, serde_json::json!({}));
         let _ = change.listing.set(Ok(listing));
         change
+    }
+
+    /// Recheck patched bytes with the same revision, pins and dependency lookup.
+    /// In particular a Python hook still needs no repository listing.
+    pub fn patched(&self, bytes: HashMap<String, Vec<u8>>) -> Change {
+        let mut copy = Change::new(self.root.clone(), self.source.clone(), self.files.clone(), self.describe.clone());
+        copy.on_disk = self.on_disk;
+        copy.unholdable.clone_from(&self.unholdable);
+        if let Some(listing) = self.listing.get() {
+            let _ = copy.listing.set(listing.clone());
+        }
+        copy.overrides = bytes;
+        copy
     }
 
     /// Every file the source holds (repo-relative, `/`), skip dirs left out.
@@ -135,6 +152,11 @@ impl Change {
                 })
                 .collect(),
         };
+        for path in paths {
+            if let Some(bytes) = self.overrides.get(path) {
+                found.insert(path.clone(), bytes.clone());
+            }
+        }
         found.retain(|_, v| v.len() <= MAX_FILE_BYTES);
         Ok(found)
     }

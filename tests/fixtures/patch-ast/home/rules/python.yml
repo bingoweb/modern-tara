@@ -1,0 +1,11 @@
+id: python-exact-one
+language: python
+severity: info
+message: use the literal
+metadata:
+  gate: requires-python
+  min: "3.7"
+  confidence: high
+rule:
+  pattern: 1 + 0
+fix: "1"
