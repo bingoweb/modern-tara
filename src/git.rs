@@ -105,8 +105,10 @@ pub enum Top {
 /// Options every diff gets, whatever the user's configuration says.
 const DIFF_FIXED: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "--ignore-submodules"];
 
-/// Whether a path names its file in any letter case: on Windows.
-const CASE_BLIND_PATHS: bool = cfg!(windows);
+/// Whether a path names its file in any letter case: on Windows and macOS,
+/// whose default file systems (NTFS, APFS) ignore case and where git sets
+/// `core.ignorecase`.
+const CASE_BLIND_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 
 impl Git {
     pub fn cmd(&self) -> Cmd {
@@ -263,7 +265,7 @@ impl Git {
     /// never refreshed). The path is taken literally, so `app/[id]/page.ts`
     /// is no glob. Not `check-ignore` for the ignored case: it refuses
     /// `:(literal)`, and a glob that matches a tracked file (`app/d/page.ts`)
-    /// makes it call the ignored file not ignored. On Windows the letter case
+    /// makes it call the ignored file not ignored. On Windows and macOS the letter case
     /// is ignored too ([`CASE_BLIND_PATHS`]): after a rename on disk that
     /// changed only the case (`App.py` to `app.py`), git still tracks the
     /// file under the index's name, which the state then carries.
@@ -996,7 +998,7 @@ mod tests {
         let repo = Git { exe: PathBuf::from("git"), repo: dir.clone(), safe: false };
         let seen = repo.path_state("mod.py").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let expected = if cfg!(windows) { PathState::Changed { name: "Mod.py".into(), added: false } } else { PathState::Untracked("mod.py".into()) };
+        let expected = if CASE_BLIND_PATHS { PathState::Changed { name: "Mod.py".into(), added: false } } else { PathState::Untracked("mod.py".into()) };
         assert_eq!(seen, expected);
     }
 
