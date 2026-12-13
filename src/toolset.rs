@@ -101,13 +101,22 @@ mod tests {
         let deps: BTreeMap<String, String> =
             pkg["devDependencies"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
         assert_eq!(set.npm, deps, "[npm] in tools.toml and js/package.json devDependencies differ");
-        let mut downloads = vec![format!("PSScriptAnalyzer.{}.nupkg", set.tools["PSScriptAnalyzer"])];
-        for (target, archive) in [("x86_64-pc-windows-msvc", "zip"), ("x86_64-unknown-linux-gnu", "tar.gz")] {
-            downloads.push(format!("app-{target}.zip"));
-            downloads.push(format!("ruff-{target}.{archive}"));
-        }
-        for name in &downloads {
-            assert!(set.sha256.contains_key(name), "[sha256] lacks {name}");
+        for tool in set.tools.keys() {
+            for (target, archive) in [
+                ("x86_64-pc-windows-msvc", "zip"),
+                ("x86_64-unknown-linux-gnu", "tar.gz"),
+                ("aarch64-apple-darwin", "tar.gz"),
+                ("x86_64-apple-darwin", "tar.gz"),
+            ] {
+                let name = match tool.as_str() {
+                    "ruff" => format!("ruff-{target}.{archive}"),
+                    "ast-grep" => format!("app-{target}.zip"),
+                    // The same Gallery package on every OS, installed through pwsh.
+                    "PSScriptAnalyzer" => format!("PSScriptAnalyzer.{}.nupkg", set.tools[tool]),
+                    _ => panic!("no supported-platform download mapping for {tool}"),
+                };
+                assert!(set.sha256.contains_key(&name), "[sha256] lacks {name} ({tool}, {target})");
+            }
         }
     }
 

@@ -2214,7 +2214,7 @@ fn test_event_pull_request_is_scanned_from_its_merge_base() {
 }
 
 #[test]
-fn runners_other_than_windows_or_linux_x64_are_refused() {
+fn unsupported_runners_are_refused() {
     if !available() {
         return;
     }
@@ -2222,11 +2222,129 @@ fn runners_other_than_windows_or_linux_x64_are_refused() {
     let repo = work.path("repo");
     init(&repo);
     commit(&repo, "a");
-    for (os, arch) in [("Linux", "ARM64"), ("macOS", "X64"), ("Windows", "ARM64"), ("macOS", "ARM64")] {
+    for (os, arch) in [("Linux", "ARM64"), ("macOS", "X86"), ("Windows", "ARM64"), ("FreeBSD", "X64")] {
         let run = run_step(&work, CHECK, &repo, &[("RUNNER_OS", os), ("RUNNER_ARCH", arch)]);
         assert_eq!(run.code, 2, "{os} {arch}: {}", run.out);
-        assert!(run.out.contains(&format!("releases exist for Windows and Linux x64 runners only; this runner is {os} {arch}")), "{}", run.out);
+        assert!(run.out.contains(&format!("releases exist for Windows/Linux X64 and macOS ARM64/X64 runners only; this runner is {os} {arch}")), "{}", run.out);
+        let download = run_step(&work, DOWNLOAD, &repo, &[("RUNNER_OS", os), ("RUNNER_ARCH", arch)]);
+        assert_eq!(download.code, 2, "{}", download.out);
+        assert!(download.out.contains(&format!("unsupported runner {os} {arch}")), "{}", download.out);
     }
+}
+
+/// Exercise the actual step, stopping at the archive request before unpacking
+/// a foreign executable. The checksum request must still come first.
+#[test]
+fn supported_runners_download_the_matching_release_zip() {
+    if !available() {
+        return;
+    }
+    let work = Work::new();
+    let repo = work.path("repo");
+    init(&repo);
+    commit(&repo, "a");
+    let preamble = "function gh {}\nfunction Invoke-WebRequest { param($Uri, $OutFile, $MaximumRetryCount, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds) if ($Uri.EndsWith('/SHA256SUMS')) { Write-Output 'checksum requested'; return }; throw \"selected $Uri\" }\n";
+    for (os, arch, target) in [
+        ("Windows", "X64", "x86_64-pc-windows-msvc"),
+        ("Linux", "X64", "x86_64-unknown-linux-gnu"),
+        ("macOS", "ARM64", "aarch64-apple-darwin"),
+        ("macOS", "X64", "x86_64-apple-darwin"),
+    ] {
+        let env = [("RUNNER_OS", os), ("RUNNER_ARCH", arch), ("MT_VERSION", "v0.9.1")];
+        let check = run_step(&work, CHECK, &repo, &env);
+        assert_eq!(check.code, 0, "{os} {arch}: {}", check.out);
+        let run = run_steps_with(&work, &[DOWNLOAD], &repo, &env, preamble);
+        assert_eq!(run.code, 2, "{}", run.out);
+        assert!(run.out.contains("checksum requested"), "{}", run.out);
+        assert!(
+            run.out.contains(&format!("selected https://github.com/bingoweb/modern-tara/releases/download/v0.9.1/modern-tara-{target}.zip")),
+            "{}",
+            run.out
+        );
+    }
+}
+
+/// A release cannot publish until all matrix archives are present, and every
+/// archive must pass through the shared build provenance step.
+#[test]
+fn release_assets_cover_every_build_target() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    let jobs = &workflow["jobs"];
+    let targets = jobs["build"]["strategy"]["matrix"]["include"].as_sequence().unwrap();
+    let expected = jobs["attest"]["env"]["EXPECTED_ASSETS"].as_str().unwrap();
+    let assets: std::collections::BTreeSet<_> = expected.split_whitespace().map(str::to_string).collect();
+    let mut built = std::collections::BTreeSet::from(["SHA256SUMS".to_string()]);
+    for entry in targets {
+        let target = entry["target"].as_str().unwrap();
+        built.insert(format!("modern-tara-{target}.zip"));
+    }
+    assert_eq!(assets, built);
+    for (target, os) in [("aarch64-apple-darwin", "macos-15"), ("x86_64-apple-darwin", "macos-15-intel")] {
+        assert!(targets.iter().any(|entry| entry["target"].as_str() == Some(target) && entry["os"].as_str() == Some(os)));
+    }
+    assert!(jobs["attest"]["steps"].as_sequence().unwrap().iter().any(|step| step["with"]["subject-path"].as_str() == Some("dist/modern-tara-*.zip")));
+}
+
+/// Exercise Darwin's asset names and both checksum commands without network
+/// access. Fixtures are harmless stand-ins, not foreign executables.
+#[test]
+fn install_tools_sh_checks_darwin_archives_with_either_checksum_command() {
+    if cfg!(windows) {
+        return; // As with the other shell test, Windows may resolve bash to WSL.
+    }
+    let work = Work::new();
+    let home = tool_home(&work, None);
+    let script = r#"
+set -euo pipefail
+cd "$MT_TEST_HOME"
+mkdir fixtures
+printf 'stand-in' > fixtures/ruff
+printf 'stand-in' > fixtures/ast-grep
+for arch in aarch64 x86_64; do
+  tar -czf "fixtures/ruff-$arch-apple-darwin.tar.gz" -C fixtures ruff
+  (cd fixtures && zip -q "app-$arch-apple-darwin.zip" ast-grep)
+done
+# Replace the production hashes with hashes of the stand-ins.
+sed '/^\[sha256\]/,$d' tools.toml > fixture.toml
+echo '[sha256]' >> fixture.toml
+for archive in fixtures/*.tar.gz fixtures/*.zip; do
+  if command -v sha256sum >/dev/null; then hash=$(sha256sum "$archive"); else hash=$(shasum -a 256 "$archive"); fi
+  printf '"%s" = "%s"\n' "${archive##*/}" "${hash%% *}" >> fixture.toml
+done
+mv fixture.toml tools.toml
+uname() { if [ "$1" = -s ]; then echo Darwin; else echo "$MT_TEST_ARCH"; fi; }
+curl() {
+  local dest='' url=''
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then dest="$2"; shift 2; else url="$1"; shift; fi
+  done
+  cp "$MT_TEST_HOME/fixtures/${url##*/}" "$dest"
+}
+command() {
+  if [ "$1" = -v ] && [ "$2" = sha256sum ] && [ "$MT_TEST_HASH" = shasum ]; then return 1; fi
+  builtin command "$@"
+}
+export -f uname curl command
+for MT_TEST_ARCH in arm64 x86_64; do
+  for MT_TEST_HASH in sha256sum shasum; do
+    export MT_TEST_ARCH MT_TEST_HASH
+    export MODERN_TARA_BIN="$MT_TEST_HOME/bin-$MT_TEST_ARCH-$MT_TEST_HASH"
+    bash scripts/install-tools.sh --only ruff,ast-grep
+    cmp fixtures/ruff "$MODERN_TARA_BIN/ruff"
+    cmp fixtures/ast-grep "$MODERN_TARA_BIN/ast-grep"
+  done
+done
+# A corrupted download must fail before any executable is copied.
+printf corrupt >> fixtures/ruff-aarch64-apple-darwin.tar.gz
+export MT_TEST_ARCH=arm64 MODERN_TARA_BIN="$MT_TEST_HOME/bad-bin"
+if bash scripts/install-tools.sh --only ruff > refused.txt 2>&1; then exit 1; fi
+grep -q 'SHA-256 is .*tools.toml expects' refused.txt
+test ! -e "$MODERN_TARA_BIN/ruff"
+"#;
+    let out = Command::new("bash").args(["-c", script]).env("MT_TEST_HOME", &home).output().expect("bash");
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 /// `@main` (any ref that is no release tag and no commit) needs the version

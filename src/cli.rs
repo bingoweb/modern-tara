@@ -33,7 +33,8 @@ budget running out go to the log instead. It takes no options: any argument is i
   MODERN_TARA_HOOK_SLOW     seconds after which a run is logged with its phases' times (default {DEFAULT_SLOW_SECS};
                             0 logs every run)
   MODERN_TARA_HOOK_LOG      the log file (default modern-tara/hook.log in the OS cache folder:
-                            %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache on Linux);
+                            %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache on Linux,
+                            ~/Library/Caches on macOS);
                             moved to <log>.1 when it grows past 1 MiB"
     )
 }

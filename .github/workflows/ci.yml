@@ -11,6 +11,32 @@ permissions:
   contents: read
 
 jobs:
+  macos:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100 --profile minimal
+          rustup default 1.100
+      - name: Install the pinned native tools
+        shell: bash
+        run: bash scripts/install-tools.sh --only ruff,ast-grep,PSScriptAnalyzer
+      - name: Unit tests
+        run: cargo test --locked --bin modern-tara
+      - name: Runner selection tests
+        run: cargo test --locked --test action runners_
+      - name: Native installer tests
+        run: cargo test --locked --test action install_tools_sh_
+
   test:
     timeout-minutes: 60
     strategy:

@@ -159,14 +159,16 @@ Rust, Go ve C# için ast-grep yoksa kanca sessizce atlar ve nedenini hook.log do
 
 ## Kurulum
 
-[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.6 LTS ya da daha yenisi, Linux'ta bash; her iki sistemde de, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:
+[Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Sürüm iş akışı Windows x64 (`x86_64-pc-windows-msvc`), Linux x64 (`x86_64-unknown-linux-gnu`), Apple Silicon (`aarch64-apple-darwin`) ve Intel macOS (`x86_64-apple-darwin`) için `modern-tara-<hedef>.zip` üretir. macOS paketleri bu değişikliği içeren ilk sürümle gelir; v0.9.1'de yoktur. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.6 LTS ya da daha yenisi, Linux ve macOS'ta bash; tüm sistemlerde, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:
 
 ```
 scripts/install-tools.ps1   # Windows
-scripts/install-tools.sh    # Linux
+scripts/install-tools.sh    # Linux ve macOS
 ```
 
-`modern-tara`'yı her yerden çalıştırabilmek için PATH'e eklemek gerekir. Windows'ta zip'i açtığınız klasörü kullanıcı `Path` değişkenine ekleyin. Linux'ta klasörün tamamı yerinde kalmalı (`js/`, `rules/` ve `tools.toml` çalıştırılabilir dosyanın yanında aranır); `~/.local/bin` içine `modern-tara` dosyasının `ln -s` ile sembolik bağını koyun ve bu klasör PATH'te değilse ekleyin.
+`modern-tara`'yı her yerden çalıştırabilmek için PATH'e eklemek gerekir. Windows'ta zip'i açtığınız klasörü kullanıcı `Path` değişkenine ekleyin. Linux ve macOS'ta klasörün tamamı yerinde kalmalı (`js/`, `rules/` ve `tools.toml` çalıştırılabilir dosyanın yanında aranır); `~/.local/bin` içine `modern-tara` dosyasının `ln -s` ile sembolik bağını koyun ve bu klasör PATH'te değilse ekleyin.
+
+macOS'ta yardımcı araçlar mimariye uygun arşivlerden kurulur; SHA256 doğrulaması `sha256sum`, yoksa `shasum -a 256` ile yapılır. PowerShell taraması için ayrıca PowerShell 7.6 LTS ya da daha yenisi gerekir; `pwsh` varsa PSScriptAnalyzer aynı PowerShell betiğiyle kurulur. Derleme önbelleği `~/Library/Caches/modern-tara/cache`, kanca günlüğü `~/Library/Caches/modern-tara/hook.log` yolundadır; `MODERN_TARA_CACHE` ve `MODERN_TARA_HOOK_LOG` ile değiştirilebilir.
 
 Son olarak kurulumu denetleyin:
 
@@ -179,6 +181,8 @@ Bu komut kendi sürümünü ve bulduğu her aracın sürümünü yazar; sabitlen
 Araç sürümleri `tools.toml` içinde tek yerde durur. git 2.30 ya da daha yenisi gerekir; daha eski bir git ile tarama 2 ile çıkar ve nedenini söyler.
 
 ## GitHub Actions
+
+Eylem `runner.os` ve `runner.arch` değerlerine göre Windows/Linux X64 veya macOS ARM64/X64 zip'ini seçer; desteklenmeyen birleşimler 2 ile çıkar. macOS için bu değişikliği içeren bir eylem ve CLI sürümü gerekir; aşağıdaki v0.9.1 örneği yalnız Windows/Linux içindir. Her platformun paketi aynı SHA256 ve build provenance denetiminden geçer.
 
 ```yaml
 permissions:

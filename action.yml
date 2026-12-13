@@ -65,8 +65,8 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
-        if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_OS -notin 'Windows', 'Linux') {
-          throw "modern-tara: releases exist for Windows and Linux x64 runners only; this runner is $($env:RUNNER_OS) $($env:RUNNER_ARCH)"
+        if ("$($env:RUNNER_OS)/$($env:RUNNER_ARCH)" -notin 'Windows/X64', 'Linux/X64', 'macOS/ARM64', 'macOS/X64') {
+          throw "modern-tara: releases exist for Windows/Linux X64 and macOS ARM64/X64 runners only; this runner is $($env:RUNNER_OS) $($env:RUNNER_ARCH)"
         }
         $allow = "$env:MT_ALLOW_PRT".Trim()
         if ($allow -notin '', 'true', 'false') { throw "modern-tara: allow-pull-request-target must be true or false; got '$allow'" }
@@ -308,7 +308,13 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         trap { [Console]::Error.WriteLine($_.Exception.Message); $host.SetShouldExit(2); exit 2 }
-        $target, $exe = if ($IsWindows) { 'x86_64-pc-windows-msvc', 'modern-tara.exe' } else { 'x86_64-unknown-linux-gnu', 'modern-tara' }
+        $target, $exe = switch ("$($env:RUNNER_OS)/$($env:RUNNER_ARCH)") {
+          'Windows/X64' { 'x86_64-pc-windows-msvc', 'modern-tara.exe' }
+          'Linux/X64' { 'x86_64-unknown-linux-gnu', 'modern-tara' }
+          'macOS/ARM64' { 'aarch64-apple-darwin', 'modern-tara' }
+          'macOS/X64' { 'x86_64-apple-darwin', 'modern-tara' }
+          default { throw "modern-tara: unsupported runner $($env:RUNNER_OS) $($env:RUNNER_ARCH); expected Windows/Linux X64 or macOS ARM64/X64" }
+        }
         $name = "modern-tara-$target.zip"
         if ($env:MT_ARCHIVE) {
           if ($env:MT_VERSION) { throw "modern-tara: set the archive input or the version input, not both" }

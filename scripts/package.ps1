@@ -6,7 +6,7 @@
 #
 #   scripts/package.ps1 -Binary target/release/modern-tara -Zip dist/modern-tara-x86_64-unknown-linux-gnu.zip -Stage $env:RUNNER_TEMP/stage
 #
-# On Linux the zip comes from `zip -X`, which keeps the executable bit.
+# On Linux and macOS the zip comes from `zip -X`, which keeps the executable bit.
 param(
     # The built executable.
     [Parameter(Mandatory)]
