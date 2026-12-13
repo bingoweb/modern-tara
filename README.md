@@ -15,8 +15,21 @@ modern-tara bir değişikliğe bakar, hangi dillere dokunduğunu ve projenin sü
 | PowerShell | PSScriptAnalyzer | betiği çalıştıran kabuk |
 | CSS | stylelint, use-baseline, @eslint/css | `browserslist` |
 | Go | `go fix` modernleştiricileri (cmd/fix, `go vet -vettool` ile) | go.mod `go` satırı |
+| C / C++ (`cpp`) | `clang-tidy` (sabit modernleştirme listesi) | `compile_commands.json` `-std=`, ardından CMake, ardından Meson |
 
 Hiçbir kuralın yakalamadığı birkaç kalıp için ast-grep kuralları da var. Aynı işi daha kısa yapan bir yapı varken uzun yazılmış kodu da gösterir; aracın kendi düzeltmesi güvenli değilse bunu yalnızca uyarı olarak yazar.
+
+C/C++ yığını `.c .h .cc .cpp .cxx .hh .hpp .hxx` dosyalarını tarar.
+Doğrudan derleme kaydı dili belirtmiyorsa `.h` C, `.hh .hpp .hxx`
+C++ sayılır. Standart sabiti bulunamazsa C17/C++17 varsayılır; JSON'da
+`found: false` ve kullanılan varsayım görünür. Derleme veritabanı olmadan da
+tarar, ancak bağlam eksik olduğu için bütün bulgular düşük güvenlidir.
+C++20 isteyen ranges ve C++23 isteyen print önerileri yükseltme planına girer;
+C için ayrı listedeki `nullptr` önerisi C23 ister. Kesinlik için hem
+clang-tidy'nin YAML düzeltmesi hem güvenli kural listesi gerekir; yalnız
+`nullptr` ve `override` düzeltmeleri derleme bağlamıyla kesin sayılır.
+Bunlar mevcut yama, baseline, waiver ve çıktı biçimlerini kullanır.
+Ayrıntılar: [Stacks](docs/USAGE.md#stacks).
 
 ## Bulgu türleri
 
@@ -129,7 +142,7 @@ kullanmalıdır. Ayrıntılar: [yama üretimi](docs/USAGE.md#suggested-patches).
 
 ## Commit öncesi kanca
 
-`scan --staged`, commit'e girecek satırları ve dosya içeriklerini git indeksinden okur; kısmen eklenmiş bir dosyanın çalışma kopyasındaki değişikliklerini taramaya katmaz. pre-commit framework için depoda iki kanca var: `modern-tara` tüm dilleri tarar; `modern-tara-fast`, derleme gerektiren Rust, C# ve Go'yu atlayıp Python, JS/TS, CSS ve PowerShell'i tarar. İkisi de `--gate` kullanır, yalnız ilgili kaynak ya da sürüm/yapılandırma dosyaları değiştiğinde çalışır ve `modern-tara`'nın PATH'te kurulu olduğunu varsayar. Kurulumdaki zip'i ve sabitlenmiş yardımcı araçlarını kullanırlar; kendileri araç kurmazlar.
+`scan --staged`, commit'e girecek satırları ve dosya içeriklerini git indeksinden okur; kısmen eklenmiş bir dosyanın çalışma kopyasındaki değişikliklerini taramaya katmaz. pre-commit framework için depoda iki kanca var: `modern-tara` tüm dilleri tarar; `modern-tara-fast`, derleme gerektiren Rust, C#, Go ve C/C++'ı atlayıp Python, JS/TS, CSS ve PowerShell'i tarar. İkisi de `--gate` kullanır, yalnız ilgili kaynak ya da sürüm/yapılandırma dosyaları değiştiğinde çalışır ve `modern-tara`'nın PATH'te kurulu olduğunu varsayar. Kurulumdaki zip'i ve sabitlenmiş yardımcı araçlarını kullanırlar; kendileri araç kurmazlar.
 
 Doğrudan çalıştırmak için:
 
@@ -137,9 +150,11 @@ Doğrudan çalıştırmak için:
 modern-tara scan --staged --gate --format none
 ```
 
-`--format none` stdout'a JSON yazmaz ve rapor dosyası oluşturmaz; stderr özeti ve çıkış kodu korunur (`--quiet` özeti de kapatır). `0` commit'e izin verir, `1` kesin `modern` bulgu nedeniyle, `2` ise hata veya taranamayan dil/dosya nedeniyle commit'i durdurur. Hızlı kanca Rust, C# ve Go'nun atlanmasını `--allow-skipped rust,csharp,go` ile bilerek kabul eder; tam taramayı CI'da tutun. pre-commit, lefthook ve düz git kancası örnekleri: [docs/USAGE.md](docs/USAGE.md#pre-commit-and-lefthook).
+`--format none` stdout'a JSON yazmaz ve rapor dosyası oluşturmaz; stderr özeti ve çıkış kodu korunur (`--quiet` özeti de kapatır). `0` commit'e izin verir, `1` kesin `modern` bulgu nedeniyle, `2` ise hata veya taranamayan dil/dosya nedeniyle commit'i durdurur. Hızlı kanca Rust, C#, Go ve C/C++'ın atlanmasını `--allow-skipped rust,csharp,go,cpp` ile bilerek kabul eder; tam taramayı CI'da tutun. pre-commit, lefthook ve düz git kancası örnekleri: [docs/USAGE.md](docs/USAGE.md#pre-commit-and-lefthook).
 
 ## Claude Code kancası
+
+C/C++ (`cpp`) derleme veritabanına ve birden çok standart geçişine bağlı olduğu için bu kancada çalışmaz; `scan` ile taranır.
 
 Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS, Python, Rust (.rs), Go (.go) ya da C# (.cs) dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# için kancada yalnız o dilin ast-grep katalog kuralları çalışır; clippy, go vet/fix ve dotnet format çağrılmaz. Tam tarama `scan` komutundadır. Sürüm sabitleri (edition/rust-version, go.mod `go` satırı, TargetFramework/LangVersion) derleme yapmadan okunur; sabiti okunamayan kurallar atlanır. PowerShell kesin `modern` bulgu vermediği için (WMI kuralının güven düzeyi düşük, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (deponun dosya listesini yalnız JavaScript/TypeScript ve CSS taramaları, yapılandırma dosyalarını bulmak için okur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
 
@@ -169,6 +184,14 @@ scripts/install-tools.sh    # Linux ve macOS
 `modern-tara`'yı her yerden çalıştırabilmek için PATH'e eklemek gerekir. Windows'ta zip'i açtığınız klasörü kullanıcı `Path` değişkenine ekleyin. Linux ve macOS'ta klasörün tamamı yerinde kalmalı (`js/`, `rules/` ve `tools.toml` çalıştırılabilir dosyanın yanında aranır); `~/.local/bin` içine `modern-tara` dosyasının `ln -s` ile sembolik bağını koyun ve bu klasör PATH'te değilse ekleyin.
 
 macOS'ta yardımcı araçlar mimariye uygun arşivlerden kurulur; SHA256 doğrulaması `sha256sum`, yoksa `shasum -a 256` ile yapılır. PowerShell taraması için ayrıca PowerShell 7.6 LTS ya da daha yenisi gerekir; `pwsh` varsa PSScriptAnalyzer aynı PowerShell betiğiyle kurulur. Derleme önbelleği `~/Library/Caches/modern-tara/cache`, kanca günlüğü `~/Library/Caches/modern-tara/hook.log` yolundadır; `MODERN_TARA_CACHE` ve `MODERN_TARA_HOOK_LOG` ile değiştirilebilir.
+
+clang-tidy için LLVM **23.1.7** sabitlidir. Windows/Linux x64 resmi arşivlerinin
+tamamı indirilip SHA256'ları hesaplandı; betikler bu hash'leri doğrular,
+LLVM'in başlık ve kütüphanelerini birlikte kurar. `-Only clang-tidy` /
+`--only clang-tidy` yalnız bu aracı kurar. Resmi 23.1.7 sürümünde macOS
+varlığı bulunmadığından macOS'ta yalnız **PATH'teki clang-tidy** kullanılır;
+yoksa `cpp` atlanır ve kapı bunu bildirir. Bu sınırlama ve kurulum ayrıntıları:
+[Pinned tools](docs/USAGE.md#pinned-tools).
 
 Son olarak kurulumu denetleyin:
 

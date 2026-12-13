@@ -126,7 +126,7 @@ How the tools end with the run:
 
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                 [--stacks csharp,rust,python,js,css,powershell,go] [--json <out.json>] [--sarif <out.sarif>]
+                 [--stacks csharp,rust,python,js,css,powershell,go,cpp] [--json <out.json>] [--sarif <out.sarif>]
                  [--format json|github|sarif|none] [--patch <FILE|->] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
@@ -454,15 +454,15 @@ Then run `uvx pre-commit install` (or `pre-commit install` if already
 installed). Update the tag periodically: only the newest five stable
 releases and their tags are retained.
 
-Choose **one** hook. `modern-tara` scans all seven stacks. To avoid the
-Rust/C#/Go build and type-check passes, replace its id with
+Choose **one** hook. `modern-tara` scans all eight stacks. To avoid the
+Rust/C#/Go/C++ build and type-check passes, replace its id with
 `modern-tara-fast`, which runs:
 
 ```sh
-modern-tara scan --staged --gate --format none --stacks python,js,css,powershell --allow-skipped rust,csharp,go
+modern-tara scan --staged --gate --format none --stacks python,js,css,powershell --allow-skipped rust,csharp,go,cpp
 ```
 
-The fast hook explicitly accepts excluded Rust, C# and Go files, even in a
+The fast hook explicitly accepts excluded Rust, C#, Go and C/C++ files, even in a
 mixed-language commit. Missing tools or unscanned files in the four selected
 stacks still fail the gate. Keep the full scan in CI.
 
@@ -534,6 +534,9 @@ to hide that summary. To investigate individual findings, rerun without
 `--format none` or add `--json <report-path-outside-the-repository>`.
 
 ## Claude Code hook
+
+C/C++ (`cpp`) is deliberately excluded: compilation database context and
+multiple standard passes belong to `scan`, not the edit-time hook.
 
 `modern-tara hook` is a Claude Code `PostToolUse` hook: after each edit it
 scans the edited file's changed lines and hands the high-confidence `modern`
@@ -1584,6 +1587,121 @@ GOPATH, GOMODCACHE, GOPROXY and GOCACHE stay the user's. `--timeout` (default
 fails and `message` says what was not analysed. `newest` is the larger of the
 toolchain's minor and `NEWEST_GO` (1.27); an older toolchain adds a note.
 
+
+**C/C++** (`.c .h .cc .cpp .cxx .hh .hpp .hxx`, stack `cpp`).
+This stack needs a CLI/action release containing this change (published
+v0.9.1 lacks it) and clang-tidy with the checks in `src/stacks/cpp.rs` (LLVM
+23.1.7 is pinned). A missing tool is `skipped`; an older tool that lacks a
+selected check is also `skipped`, with its missing checks listed. Both
+leave touched files unscanned, so `--gate` exits 2 unless `--allow-skipped
+cpp` accepts that. Compiler errors, unreadable exports and missing include
+files are unscanned too. The Claude Code `hook` does **not** run this stack:
+compilation context and multiple standard passes do not fit its budget.
+The full pre-commit hook does run it; the fast pre-commit hook accepts it
+as excluded, alongside Rust, C# and Go.
+
+Language is decided per file. A matching compilation command's last explicit
+`-x c`, `-x c-header`, `-x c++` or `-x c++-header` wins; otherwise its
+`-std=` decides. Without either, `.c` and `.h` are C, while `.cc .cpp
+.cxx .hh .hpp .hxx` are C++. In particular, an ambiguous `.h` is **C**;
+a header does not borrow a neighbouring translation unit's flags. Put a
+direct header entry with `-x c++-header` in the database, or use a C++
+header extension, to scan that header as C++.
+
+Pins are resolved in this order, independently for each touched file:
+
+1. The last `-std=` in a matching `compile_commands.json` entry, either
+   its `arguments` vector or its tokenized `command` string. Commands
+   are parsed, never executed. GNU dialects (`gnu++17`, `gnu11`) and
+   aliases (`c++2a`, `c2x`) retain their meaning. Unsupported standards
+   such as `c++26` are unscanned rather than silently replaced.
+2. The nearest `CMakeLists.txt` with a literal
+   `set(CMAKE_CXX_STANDARD N)` / `set(CMAKE_C_STANDARD N)` (last set),
+   otherwise `target_compile_features(... cxx_std_N)` /
+   `c_std_N`. With several targets, the lowest literal feature standard
+   is conservative; no target/source association is inferred. These files
+   are read, never configured: variables, includes, conditions and computed
+   values are not evaluated. Line and bracket comments are ignored.
+3. The nearest `meson.build` literal `cpp_std` (`c_std` for C),
+   including string/list and dictionary `default_options`.
+4. No readable pin: assume **C++17** or **C17**, with a `pin not found`
+   message. JSON `stacks[].pins.files.<file>` records `standard`, `pin`,
+   `value`, `source`, `found: false` and `compilation_database`;
+   a found pin has `found: true`.
+
+Listed databases at any depth are read, plus the conventional root and
+`build/compile_commands.json` paths (including an ignored build database
+in a work tree scan). A range or staged scan reads its revision/index's
+database and pins, never a live build database from another snapshot.
+Relative `directory` values are resolved against the database's folder;
+relative `file` values against that directory. Absolute directories and
+files must belong to the repository. Multiple matching commands use the
+oldest readable standard and lower confidence; no configuration is claimed
+to represent all builds. Response-file commands (`@flags.rsp`) are
+unsupported and fail explicitly.
+
+The source snapshot is copied, including listed local headers and build
+support files. A private database in that copy rebases repository absolute
+paths and compilation directories; external SDK paths remain external.
+No CMake/Meson build or compiler command from the database is executed.
+Generated or ignored headers absent from the snapshot are not recreated;
+a resulting compiler error is unscanned. Without a matching database entry,
+clang-tidy runs directly with `-- -x <language> -std=<pin>`: useful for a
+small standalone file, but **every finding is low confidence**, because
+defines, include paths and target flags are unknown. This mode never emits
+a suggested patch.
+
+Only the fixed `CPP_CHECKS` / `C_CHECKS` allowlists run, starting from
+`Checks: '-*,...'` in an explicit tool-owned config. A repository's
+`.clang-tidy` cannot add style, correctness or analyzer checks. C++ runs
+these `modernize-` checks (prefix omitted):
+
+- avoid-bind, concat-nested-namespaces, deprecated-headers, loop-convert,
+  make-shared, make-unique, pass-by-value, raw-string-literal,
+  replace-auto-ptr, replace-random-shuffle, return-braced-init-list,
+  shrink-to-fit, unary-static-assert;
+- use-emplace, use-equals-default, use-equals-delete,
+  use-noexcept, use-nullptr, use-override, use-ranges, use-starts-ends-with,
+  use-std-print, use-transparent-functors, use-uncaught-exceptions, use-using.
+
+The fixed `EXCLUDED` list explains noisy checks: use-trailing-return-type,
+use-auto, use-bool-literals, redundant-void-arg and
+use-designated-initializers primarily choose spelling; use-nodiscard is API
+policy; avoid-c-arrays changes storage/API design; use-default-member-init
+chooses initialization policy. New upstream checks are not enabled
+implicitly. For C, the separate allowlist contains only **use-nullptr**
+(C23), which LLVM documents as supporting C as well as C++11.
+
+The base pass uses the resolved standard. The same allowlist is replayed
+at C++11/14/17/20/23, or C23, in ascending order above the pin; LLVM decides
+which checks and matches the language mode supports.
+A finding absent from earlier passes is `needs-newer`, with
+`upgrade {pin, from, to}` naming the actual setting: `-std` (for example
+`c++17 → c++23`), `CMAKE_CXX_STANDARD` (`17 → 23`),
+`target_compile_features cxx_std_` (`cxx_std_17 → cxx_std_23`), or
+`cpp_std`. Thus use-ranges first requires C++20, use-std-print C++23,
+and C's use-nullptr C23. Replaying earlier checks also detects matches that only a later language
+mode enables. Language mode does
+not guarantee that the target's standard library implements the API.
+A failed raised pass is a warning; base results remain. All native scan
+passes share `--timeout` (default 300 s); exhausting it fails the stack.
+
+Findings come from `--export-fixes` YAML, including byte offsets and
+atomic replacements. **High confidence** requires one matching compilation
+command, a nonempty, complete replacement set inside readable copied files,
+and a rule in `SAFE`: **use-nullptr** or **use-override**. An out-of-bounds
+replacement or alternative fixes in diagnostic notes lowers confidence.
+Allocation, ownership, iteration, initialization, API and library rewrites
+stay low even when LLVM exports a fix; user types, overloads and runtime
+behaviour may matter. `modernize-loop-convert.MinConfidence=safe` and
+`modernize-use-std-print.StrictMode=true` further constrain LLVM's output.
+Only active `modern/high` fixes enter the shared `--patch` pipeline,
+which enforces changed-line boundaries, waivers, overlap rejection and
+rechecking. No edits are synthesized. `NOLINT*` tokens in comments are
+masked without shifting bytes in the temporary copy; strings stay intact.
+Use modern-tara waivers for an intentional exception. No extra C/C++
+ast-grep catalogue is required.
+
 **ast-grep catalogue** (`rules/*.yml`, `sgconfig.yml`; `metadata.gate/min`
 decide needs-newer, `metadata.confidence` the confidence; a broken rule
 file, an `Error:`/`ERROR:` line on stderr or a failed run makes the stack
@@ -1666,7 +1784,7 @@ lock itself until the folder is gone.
 ## Pinned tools
 
 `tools.toml` lists the exact version of each external tool: ruff, ast-grep,
-PSScriptAnalyzer (`[sha256]` holds the SHA-256 of every download), and the npm set
+PSScriptAnalyzer and clang-tidy (`[sha256]` holds the SHA-256 of every download), and the npm set
 (eslint, eslint-plugin-unicorn, eslint-plugin-es-x, typescript-eslint,
 typescript, vue-eslint-parser, svelte-eslint-parser, svelte,
 astro-eslint-parser, @eslint/css, stylelint, stylelint-plugin-use-baseline,
@@ -1720,6 +1838,28 @@ To move a pin: edit `tools.toml` (and, for npm, the exact versions in
 `no-array-for-each` is `no-for-each` in unicorn 80; stylelint 18 needs
 stylelint-plugin-use-baseline 1.5.0 and Node ^22.22.2, ^24.15 or 26+), and raise the `NEWEST_*` constants in
 `src/pins.rs` when a new stable ships.
+
+
+clang-tidy is pinned to **LLVM 23.1.7**, verified on 2026-12-13 against the
+[official latest release](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.7).
+The Windows x64 and Linux x64 `.tar.xz` assets were downloaded in full
+and their SHA256 values computed locally; the names and hashes are in
+`tools.toml`. `-Only clang-tidy` / `--only clang-tidy` downloads the
+official asset, verifies its hash before extraction, verifies its native
+version, and keeps the full LLVM layout in `<BinDir>/llvm-23.1.7`
+(default `~/.local/bin/llvm-23.1.7`). The CLI finds that default tree
+before PATH; a custom BinDir needs its LLVM `bin/` on PATH. Keeping the
+resource headers and runtime libraries is necessary; moving just the
+executable is insufficient. Downloads are large (about 0.9 GB Windows,
+2.0 GB Linux) and extraction requires additional space.
+
+**macOS limitation:** the official 23.1.7 release asset list has no macOS
+binary. No macOS LLVM archive was downloaded or hashed, and the scripts do
+not substitute an unverified community build. On macOS (and other platforms
+without a verified asset), installation is limited to **clang-tidy already
+on PATH**; if absent, the script says so and a touched cpp stack is
+`skipped`. `modern-tara --version` reports its version or absence.
+Native Linux/macOS execution still needs verification on those systems.
 
 ## GitHub Action
 
@@ -1890,7 +2030,8 @@ only in its refusal (`gh may be too old: its help lacks …`, the flags its
 before it. Then it checks the zip's SHA-256 against `SHA256SUMS`.
 
 It installs only the tools the changed files need: ast-grep always; ruff for
-`.py`, `.pyi` and `.pyw`; PSScriptAnalyzer for `.ps1` and `.psm1`; Node 26
+`.py`, `.pyi` and `.pyw`; clang-tidy for `.c .h .cc .cpp .cxx .hh .hpp .hxx`;
+PSScriptAnalyzer for `.ps1` and `.psm1`; Node 26
 (`actions/setup-node`) and the npm set for `.js .mjs .cjs .jsx .ts .mts .cts
 .tsx .css .scss .less .vue .svelte .astro` (the extensions the stacks scan;
 a test checks the list against them); and all of them when
@@ -2017,6 +2158,7 @@ children:
 - css: 120 s
 - powershell: 180 s
 - python: up to 9 ruff runs × 120 s (each normally under 0.2 s)
+- cpp: 300 s shared by all files and standard passes
 - go: 600 s for the whole stack (per module, a `go list` and a `go vet` for
   each GOOS pass, up to 4, the same vet passes on the raised copy, and one
   vet per GOOS and minor in between, all from one budget)
@@ -2024,6 +2166,13 @@ children:
 The ast-grep pass adds up to 60 s on every stack.
 
 ## Building and testing
+
+`tests/cpp.rs` covers real clang-tidy scans with and without a compilation
+database, C23, exported patches, output formats, upgrades, waivers, baseline
+comparison and revision/index isolation. A missing clang-tidy is reported
+and returns early, following the other integration fixtures; pin/YAML and
+missing-tool unit tests always run. Native Windows 23.1.7 was exercised
+locally; Linux/macOS native runs are not implied by a Windows test run.
 
 `cargo build --release`; `cargo test` runs unit tests, fixture repositories
 built from `tests/fixtures/` (most stack tests skip a missing tool; the patch

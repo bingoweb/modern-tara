@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn repository_tools_toml_is_complete_and_matches_package_json() {
         let set = parse(include_str!("../tools.toml")).unwrap();
-        for tool in ["ruff", "ast-grep", "PSScriptAnalyzer"] {
+        for tool in ["ruff", "ast-grep", "PSScriptAnalyzer", "clang-tidy"] {
             assert!(set.tools.contains_key(tool), "[tools] lacks {tool}");
         }
         let pkg: serde_json::Value = serde_json::from_str(include_str!("../js/package.json")).unwrap();
@@ -113,6 +113,12 @@ mod tests {
                     "ast-grep" => format!("app-{target}.zip"),
                     // The same Gallery package on every OS, installed through pwsh.
                     "PSScriptAnalyzer" => format!("PSScriptAnalyzer.{}.nupkg", set.tools[tool]),
+                    // macOS has no official LLVM 23.1.7 asset; it stays PATH-only.
+                    "clang-tidy" => match target {
+                        "x86_64-pc-windows-msvc" => format!("clang+llvm-{}-x86_64-pc-windows-msvc.tar.xz", set.tools[tool]),
+                        "x86_64-unknown-linux-gnu" => format!("LLVM-{}-Linux-X64.tar.xz", set.tools[tool]),
+                        _ => continue,
+                    },
                     _ => panic!("no supported-platform download mapping for {tool}"),
                 };
                 assert!(set.sha256.contains_key(&name), "[sha256] lacks {name} ({tool}, {target})");

@@ -1103,3 +1103,126 @@ mod tests {
         assert!(!ok("10.0.400", Some("sideways")), "an unknown policy resolves nothing");
     }
 }
+
+// ---------- C / C++ ----------
+
+/// ISO publication year, accepting compiler spellings and `CMake`'s numbers.
+/// A year makes C++98 older than C++11, and C99 older than C11.
+pub fn c_standard(spec: &str, cpp: bool) -> Option<u16> {
+    let spec = spec.trim().to_ascii_lowercase();
+    let number = if cpp {
+        spec.strip_prefix("gnu++").or_else(|| spec.strip_prefix("c++")).or_else(|| spec.strip_prefix("cxx_std_")).unwrap_or(&spec)
+    } else {
+        spec.strip_prefix("c_std_").or_else(|| spec.strip_prefix("gnu")).or_else(|| spec.strip_prefix('c')).unwrap_or(&spec)
+    };
+    match (cpp, number) {
+        (true, "98") => Some(1998),
+        (true, "03") => Some(2003),
+        (true, "11" | "0x") | (false, "11" | "1x") => Some(2011),
+        (true, "14" | "1y") => Some(2014),
+        (true, "17" | "1z") | (false, "17" | "18") => Some(2017),
+        (true, "20" | "2a") => Some(2020),
+        (true, "23" | "2b") | (false, "23" | "2x") => Some(2023),
+        (false, "89" | "90") => Some(1990),
+        (false, "99" | "9x") => Some(1999),
+        _ => None,
+    }
+}
+
+/// Literal `CMake` settings only: last `set(CMAKE_*_STANDARD N)`, otherwise the
+/// lowest `target_compile_features(... cxx_std_N)`. No configure or evaluation.
+pub fn cmake_standard(text: &str, cpp: bool) -> Option<(String, String)> {
+    let clean = build_without_comments(text);
+    let name = if cpp { "CMAKE_CXX_STANDARD" } else { "CMAKE_C_STANDARD" };
+    let set = regex::Regex::new(&format!(r#"(?is)\bset\s*\(\s*{name}\s+["']?([0-9]+)["']?\s*(?:\)|CACHE\b)"#)).ok()?;
+    if let Some(value) = set.captures_iter(&clean).last().map(|c| c[1].to_string()).filter(|v| c_standard(v, cpp).is_some()) {
+        return Some((name.into(), value));
+    }
+    let commands = regex::Regex::new(r"(?is)\btarget_compile_features\s*\(([^)]*)\)").ok()?;
+    let prefix = if cpp { "cxx_std_" } else { "c_std_" };
+    let features = regex::Regex::new(&format!(r"\b{prefix}([0-9]+)\b")).ok()?;
+    commands
+        .captures_iter(&clean)
+        .flat_map(|c| features.captures_iter(&c[1]).map(|f| f[1].to_string()).collect::<Vec<_>>())
+        .filter_map(|v| c_standard(&v, cpp).map(|year| (year, v)))
+        .min_by_key(|(year, _)| *year)
+        .map(|(_, v)| (format!("target_compile_features {prefix}"), format!("{prefix}{v}")))
+}
+
+/// Meson's literal `cpp_std` (or `c_std` for C), in `default_options` or a setting.
+pub fn meson_standard(text: &str, cpp: bool) -> Option<(String, String)> {
+    let clean = build_without_comments(text);
+    let key = if cpp { "cpp_std" } else { "c_std" };
+    let re = regex::Regex::new(&format!(r#"\b{key}['"]?\s*[:=]\s*['"]?([a-z0-9+]+)"#)).ok()?;
+    re.captures_iter(&clean).find_map(|c| c_standard(&c[1], cpp).map(|_| (key.into(), c[1].to_string())))
+}
+
+/// Line comments outside quoted values, and `CMake` bracket comments.
+fn build_without_comments(text: &str) -> String {
+    let bracket = regex::Regex::new(r"(?s)#\[(=*)\[.*?\](=*)\]").expect("constant regex");
+    let text = bracket.replace_all(text, "");
+    text.lines().fold(String::new(), |mut result, line| {
+        let mut quote = None;
+        let end = line
+            .char_indices()
+            .find_map(|(i, ch)| {
+                if matches!(ch, '\'' | '"') {
+                    if quote == Some(ch) {
+                        quote = None;
+                    } else if quote.is_none() {
+                        quote = Some(ch);
+                    }
+                }
+                (ch == '#' && quote.is_none()).then_some(i)
+            })
+            .unwrap_or(line.len());
+        result.push_str(&line[..end]);
+        result.push('\n');
+        result
+    })
+}
+
+#[cfg(test)]
+mod cpp_tests {
+    use super::*;
+
+    #[test]
+    fn compiler_standards_use_iso_order_and_aliases() {
+        for (spec, cpp, year) in [
+            ("c++98", true, 1998),
+            ("gnu++03", true, 2003),
+            ("gnu++2a", true, 2020),
+            ("c++2b", true, 2023),
+            ("c99", false, 1999),
+            ("gnu11", false, 2011),
+            ("c2x", false, 2023),
+        ] {
+            assert_eq!(c_standard(spec, cpp), Some(year));
+        }
+        assert!(c_standard("c++26", true).is_none());
+        assert!(c_standard("c++20", false).is_none());
+        assert!(c_standard("c17", true).is_none());
+    }
+
+    #[test]
+    fn cmake_literals_and_features_ignore_comments_and_unresolved_values() {
+        assert_eq!(
+            cmake_standard("# set(CMAKE_CXX_STANDARD 23)\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD \"20\" CACHE STRING \"\")", true),
+            Some(("CMAKE_CXX_STANDARD".into(), "20".into()))
+        );
+        assert_eq!(
+            cmake_standard("target_compile_features(\n app PUBLIC cxx_std_20)\ntarget_compile_features(lib PRIVATE cxx_std_17)", true),
+            Some(("target_compile_features cxx_std_".into(), "cxx_std_17".into()))
+        );
+        assert_eq!(cmake_standard("set(CMAKE_C_STANDARD 99)\nset(CMAKE_CXX_STANDARD 17)", false), Some(("CMAKE_C_STANDARD".into(), "99".into())));
+        assert!(cmake_standard("#[[set(CMAKE_CXX_STANDARD 23)]]\nset(CMAKE_CXX_STANDARD $VERSION)", true).is_none());
+    }
+
+    #[test]
+    fn meson_default_options_and_dicts_keep_the_language_separate() {
+        assert_eq!(meson_standard("project('x', 'cpp', default_options: ['cpp_std=c++17', 'c_std=c11'])", true), Some(("cpp_std".into(), "c++17".into())));
+        assert_eq!(meson_standard("default_options: {'cpp_std': 'c++20'}", true), Some(("cpp_std".into(), "c++20".into())));
+        assert_eq!(meson_standard("# cpp_std=c++23\ncpp_std: 'gnu++20'", true), Some(("cpp_std".into(), "gnu++20".into())));
+        assert!(meson_standard("cpp_std: version", true).is_none());
+    }
+}

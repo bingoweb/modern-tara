@@ -1535,7 +1535,7 @@ fn baseline_input_compares_without_updating_and_installs_for_the_whole_repositor
     assert_eq!(doc["baseline"]["total_now"], doc["baseline"]["total_before"]);
     assert_eq!(doc["baseline"]["regressions"], serde_json::json!([]));
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(run.outputs.get("range.parts").map(String::as_str), Some("ast-grep,ruff,PSScriptAnalyzer,npm"), "{:?}", run.outputs);
+    assert_eq!(run.outputs.get("range.parts").map(String::as_str), Some("ast-grep,clang-tidy,ruff,PSScriptAnalyzer,npm"), "{:?}", run.outputs);
     assert_eq!(run.outputs.get("range.node").map(String::as_str), Some("true"));
     let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", "HEAD..HEAD"), ("MT_BASELINE", path.to_str().unwrap()), ("MT_SARIF", path.to_str().unwrap())]);
     assert_eq!(run.code, 2, "{}", run.out);
@@ -1616,7 +1616,7 @@ fn install_parts_follow_the_changed_files() {
         ("web/App.vue", "", "ast-grep,npm", "true"),
         ("lib/a.ts", "", "ast-grep,npm", "true"),
         // --files can name what the range does not show; every part then.
-        ("docs/other.md", "--files src/app.py", "ast-grep,ruff,PSScriptAnalyzer,npm", "true"),
+        ("docs/other.md", "--files src/app.py", "ast-grep,clang-tidy,ruff,PSScriptAnalyzer,npm", "true"),
     ];
     for (file, args, parts, node) in cases {
         git(&origin, &["reset", "-q", "--hard", &base]);
@@ -2006,6 +2006,7 @@ fn install_part(stack: &str) -> Option<&'static str> {
         "python" => Some("ruff"),
         "js" | "css" => Some("npm"),
         "powershell" => Some("PSScriptAnalyzer"),
+        "cpp" => Some("clang-tidy"),
         "csharp" | "rust" | "go" => None,
         other => panic!("tests/action.rs: name the install part of the new stack {other}"),
     }
@@ -2947,4 +2948,58 @@ fn retain_leaves_tags_that_are_not_plain_ascii_versions_alone() {
     let (code, tags, err) = retain(&releases(&items), &[]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(tags, ["v1.0.0"]);
+}
+
+/// The LLVM shell installer checks real archive bytes, retains resource
+/// headers, and uses PATH on Darwin without inventing a release asset.
+#[test]
+fn install_tools_sh_llvm_keeps_resources_and_rejects_a_bad_hash() {
+    let bash = if cfg!(windows) {
+        let p = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:/Program Files".into())).join("Git/bin/bash.exe");
+        if !p.is_file() {
+            eprintln!("skipped: Git bash is needed for the LLVM fixture");
+            return;
+        }
+        p
+    } else {
+        PathBuf::from("bash")
+    };
+    let work = Work::new();
+    let home = tool_home(&work, None);
+    let script = r#"
+set -euo pipefail
+cd "$MT_TEST_HOME"
+mkdir -p fixtures/LLVM/bin fixtures/LLVM/lib/clang/23/include
+printf '#!/usr/bin/env bash\necho "LLVM version 23.1.7"\n' > fixtures/LLVM/bin/clang-tidy
+chmod 0755 fixtures/LLVM/bin/clang-tidy
+echo header > fixtures/LLVM/lib/clang/23/include/stddef.h
+asset=LLVM-23.1.7-Linux-X64.tar.xz
+tar -cJf "fixtures/$asset" -C fixtures LLVM
+hash=$(sha256sum "fixtures/$asset" | cut -d ' ' -f 1)
+sed "s/^\(\"$asset\" = \)\"[a-f0-9]*\"/\1\"$hash\"/" tools.toml > fixture.toml
+mv fixture.toml tools.toml
+uname() { if [ "$1" = -s ]; then echo "$MT_TEST_OS"; else echo x86_64; fi; }
+curl() {
+  local dest='' url=''
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then dest="$2"; shift 2; else url="$1"; shift; fi
+  done
+  cp "$MT_TEST_HOME/fixtures/$(basename "$url")" "$dest"
+}
+export -f uname curl
+export MT_TEST_OS=Linux MODERN_TARA_BIN="$MT_TEST_HOME/bin"
+bash scripts/install-tools.sh --only clang-tidy
+test -f "$MODERN_TARA_BIN/llvm-23.1.7/lib/clang/23/include/stddef.h"
+"$MODERN_TARA_BIN/clang-tidy" --version | grep -q '23.1.7'
+bash scripts/install-tools.sh --only clang-tidy | grep -q 'already installed'
+printf corrupt >> "fixtures/$asset"
+export MODERN_TARA_BIN="$MT_TEST_HOME/bad-bin"
+if bash scripts/install-tools.sh --only clang-tidy > refused.txt 2>&1; then exit 1; fi
+grep -q 'SHA-256 is .*tools.toml expects' refused.txt
+test ! -e "$MODERN_TARA_BIN/llvm-23.1.7"
+export MT_TEST_OS=Darwin
+bash scripts/install-tools.sh --only clang-tidy | grep -Eq 'PATH-only|using PATH'
+"#;
+    let out = Command::new(bash).args(["-c", script]).env("MT_TEST_HOME", home.to_string_lossy().replace('\\', "/")).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

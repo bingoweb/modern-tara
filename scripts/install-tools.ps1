@@ -8,14 +8,15 @@
 #                     executable copied to -BinDir
 #   PSScriptAnalyzer  Save-PSResource -AsNupkg to a temp folder, checked, then
 #                     Install-PSResource -Scope CurrentUser from that folder
+#   clang-tidy        official LLVM x64 Windows/Linux archive; otherwise PATH only
 #   npm set           npm ci --ignore-scripts in js/ (from js/package-lock.json), when
 #                     js/node_modules differs from that lock
 param(
     # Where ruff and ast-grep go; modern-tara also looks here when they are not on PATH.
     [string]$BinDir = (Join-Path $HOME '.local' 'bin'),
     # Only these parts (install-tools.sh runs the PSScriptAnalyzer part through this).
-    [ValidateSet('ruff', 'ast-grep', 'PSScriptAnalyzer', 'npm')]
-    [string[]]$Only = @('ruff', 'ast-grep', 'PSScriptAnalyzer', 'npm')
+    [ValidateSet('ruff', 'ast-grep', 'PSScriptAnalyzer', 'npm', 'clang-tidy')]
+    [string[]]$Only = @('ruff', 'ast-grep', 'PSScriptAnalyzer', 'npm', 'clang-tidy')
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -36,7 +37,7 @@ function Read-ToolsToml([string]$Path) {
 # The x.y.z in the first line a tool prints, or '' when it cannot run.
 function Get-ToolVersion([string]$Exe) {
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return '' }
-    $line = (& $Exe --version 2>$null | Select-Object -First 1) -as [string]
+    $line = (& $Exe --version 2>$null | Where-Object { $_ -match '\d+\.\d+\.\d+' } | Select-Object -First 1) -as [string]
     if ($line -match '(\d+\.\d+\.\d+)') { return $Matches[1] }
     ''
 }
@@ -106,6 +107,55 @@ if ('ast-grep' -in $Only) {
     $v = $pins['ast-grep']
     $asset = "app-$arch-$platform.zip"
     Install-ReleaseBinary 'ast-grep' $v "https://github.com/ast-grep/ast-grep/releases/download/$v/$asset" $asset
+}
+
+
+# LLVM needs its resource headers and runtime libraries beside clang-tidy.
+if ('clang-tidy' -in $Only) {
+    $v = $pins['clang-tidy']
+    if ($v -notmatch '^\d+\.\d+\.\d+$') { throw 'tools.toml: clang-tidy needs an exact version' }
+    $asset = if ($IsWindows -and $arch -eq 'x86_64') { "clang+llvm-$v-x86_64-pc-windows-msvc.tar.xz" }
+        elseif ($IsLinux -and $arch -eq 'x86_64') { "LLVM-$v-Linux-X64.tar.xz" } else { '' }
+    if (-not $asset) {
+        $onPath = Get-Command clang-tidy -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($onPath) { "clang-tidy: using PATH ($($onPath.Source)); tools.toml pins $v" }
+        else { "clang-tidy: PATH-only on this platform (no verified official LLVM $v asset); cpp will be skipped" }
+    } else {
+        $base = [IO.Path]::GetFullPath($BinDir)
+        $target = [IO.Path]::GetFullPath((Join-Path $base "llvm-$v"))
+        if (-not $target.StartsWith($base.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'LLVM installation folder must stay inside BinDir'
+        }
+        $exe = Join-Path $target "bin/clang-tidy$exeSuffix"
+        if ((Get-ToolVersion $exe) -eq $v) { "clang-tidy $($v): already installed" }
+        else {
+            $null = Get-Sha256 $asset
+            $tmp = New-TempFolder
+            try {
+                $archive = Join-Path $tmp $asset
+                Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/$asset" -OutFile $archive -MaximumRetryCount 3 -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 1200
+                Assert-Sha256 $archive $asset
+                $out = Join-Path $tmp 'llvm'
+                New-Item -ItemType Directory -Path $out | Out-Null
+                & tar -xJf $archive -C $out
+                if ($LASTEXITCODE -ne 0) { throw 'LLVM archive extraction failed' }
+                $native = Get-ChildItem -LiteralPath $out -Directory | Where-Object {
+                    Test-Path -LiteralPath (Join-Path $_.FullName "bin/clang-tidy$exeSuffix") -PathType Leaf
+                } | Select-Object -First 1
+                if (-not $native) { throw "$asset has no clang-tidy" }
+                if ((Get-ToolVersion (Join-Path $native.FullName "bin/clang-tidy$exeSuffix")) -ne $v) { throw 'LLVM archive has the wrong clang-tidy version or cannot run' }
+                New-Item -ItemType Directory -Force -Path $base | Out-Null
+                if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+                Move-Item -LiteralPath $native.FullName -Destination $target
+                "clang-tidy $($v): installed with its libraries and headers to $target"
+            } finally {
+                $resolvedTmp = [IO.Path]::GetFullPath($tmp)
+                if ($resolvedTmp.StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()), [StringComparison]::OrdinalIgnoreCase)) {
+                    Remove-Item -LiteralPath $resolvedTmp -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
 }
 
 if ('PSScriptAnalyzer' -in $Only) {
