@@ -398,6 +398,8 @@ fn all_lines_skipped(path: &str) -> bool {
 fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackReport {
     let t = Instant::now();
     let mut r = match stack {
+        // on_disk identifies hook scans and survives suggested-patch rechecks.
+        "rust" | "go" | "csharp" if ctx.change.on_disk => stacks::astgrep::hook_run(ctx, stack, files),
         "csharp" => stacks::csharp::run(ctx, files),
         "rust" => stacks::rust::run(ctx, files),
         "python" => stacks::python::run(ctx, files),

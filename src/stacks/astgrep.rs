@@ -30,24 +30,35 @@ pub struct Match {
 /// ast-grep exists but failed (see [`check`]); a missing ast-grep gives
 /// `Ok(None)`. A `.cmd` shim (npm's) runs in chunks that fit `cmd.exe`.
 pub fn scan(ctx: &Ctx, copy: &Path, files: &[String]) -> Result<Option<Vec<Match>>, String> {
-    let Some(exe) = &ctx.tools.ast_grep else { return Ok(None) };
+    if ctx.tools.ast_grep.is_none() {
+        return Ok(None);
+    }
     let files: Vec<&String> = files.iter().filter(|f| !ctx.change.unholdable.contains_key(*f) && copy.join(f).is_file()).collect();
     if files.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let config = ctx.home.join("sgconfig.yml");
+    scan_with(ctx, copy, &files, None)
+}
+
+/// Hook scans load only the edited language's catalogue, including on recheck.
+fn scan_with(ctx: &Ctx, copy: &Path, files: &[&String], stack: Option<&str>) -> Result<Option<Vec<Match>>, String> {
+    let Some(exe) = &ctx.tools.ast_grep else { return Ok(None) };
+    if files.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let config = stack.map_or_else(|| ctx.home.join("sgconfig.yml"), |s| ctx.home.join("rules").join(format!("{s}.yml")));
     if !config.is_file() {
         return Err(format!("{} is missing", config.display()));
     }
     let cmd = Cmd::new(exe)
         .arg("scan")
-        .arg("--config")
+        .arg(if stack.is_some() { "--rule" } else { "--config" })
         .arg(&config)
         .args(["--json=stream", "--include-metadata", "--color", "never"])
         .cwd(copy)
         .timeout(ctx.timeout_or(60));
     let mut matches = Vec::new();
-    for out in cmd.run_chunked(&files)? {
+    for out in cmd.run_chunked(files)? {
         if out.timed_out {
             return Err("ast-grep timed out".into());
         }
@@ -60,6 +71,95 @@ pub fn scan(ctx: &Ctx, copy: &Path, files: &[String]) -> Result<Option<Vec<Match
         }
     }
     Ok(Some(matches))
+}
+
+/// A build-free hook scan. Unknown pins never make gated rules modern.
+pub fn hook_run(ctx: &Ctx, stack: &'static str, files: &[String]) -> crate::report::StackReport {
+    let mut report = crate::report::StackReport::new(stack, files.to_vec());
+    if ctx.tools.ast_grep.is_none() {
+        report.skip("ast-grep not found");
+        return report;
+    }
+    let result = (|| {
+        let copy = ctx.temp.sub(&format!("hook-{stack}"))?;
+        ctx.change.materialize(&copy, files)?;
+        let files: Vec<_> = files.iter().filter(|f| !ctx.change.unholdable.contains_key(*f) && copy.join(f).is_file()).collect();
+        scan_with(ctx, &copy, &files, Some(stack))
+    })();
+    match result {
+        Ok(Some(matches)) => {
+            for m in matches {
+                let below = if m.gate.is_empty() {
+                    false
+                } else {
+                    let Some(below) = hook_below(ctx.change, stack, &m) else { continue };
+                    below
+                };
+                if ctx.patch && !below {
+                    record_fix(&mut report, &m);
+                }
+                report.findings.push(to_finding(stack, m, None, below, ""));
+            }
+        }
+        Ok(None) => report.skip("ast-grep not found"),
+        Err(e) => report.fail(e),
+    }
+    report
+}
+
+/// Pins are text only: no cargo metadata, go commands or `MSBuild` evaluation.
+fn hook_below(change: &crate::change::Change, stack: &str, m: &Match) -> Option<bool> {
+    use crate::{change as paths, pins};
+    let dir = paths::parent(&m.file);
+    match (stack, m.gate.as_str()) {
+        ("rust", "rust-version" | "edition") => {
+            let manifest = change.nearest(dir, "Cargo.toml")?;
+            let text = change.read_text(&manifest)?;
+            let workspace = paths::ancestors(paths::parent(&manifest)).into_iter().find_map(|d| {
+                let t = change.read_text(&paths::join(&d, "Cargo.toml"))?;
+                pins::cargo_pins(&t, None).ok()?.is_workspace.then_some(t)
+            });
+            let p = pins::cargo_pins(&text, workspace.as_deref()).ok()?;
+            if m.gate == "edition" {
+                Some(p.edition?.parse::<u32>().ok()? < m.min.parse::<u32>().ok()?)
+            } else {
+                Some(pins::rust_version(&p.rust_version?)? < pins::rust_version(&m.min)?)
+            }
+        }
+        ("go", "go") => {
+            let text = change.read_text(&change.nearest(dir, "go.mod")?)?;
+            let have = pins::go_version(&pins::go_mod(&text).go?)?;
+            let need = pins::go_version(&m.min)?;
+            Some((have.major, have.minor) < (need.major, need.minor))
+        }
+        ("csharp", "TargetFramework" | "LangVersion") => {
+            // Ambiguous projects require MSBuild; leave gated rules out instead.
+            let projects = paths::ancestors(dir).into_iter().find_map(|d| {
+                let projects: Vec<_> = std::fs::read_dir(change.root.join(&d))
+                    .ok()?
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|n| n.ends_with(".csproj"))
+                    .map(|n| paths::join(&d, &n))
+                    .collect();
+                (!projects.is_empty()).then_some(projects)
+            })?;
+            let [project] = projects.as_slice() else { return None };
+            let props = super::csharp::effective_props(change, project);
+            if m.gate == "LangVersion" {
+                Some(pins::major_minor(props.get("LangVersion")?)? < pins::major_minor(&m.min)?)
+            } else {
+                let frameworks = props.get("TargetFrameworks").or_else(|| props.get("TargetFramework"))?;
+                if frameworks.split(';').any(|t| pins::parse_tfm(t).is_none()) {
+                    return None;
+                }
+                let (_, have) = pins::lowest_tfm(&props)?;
+                let pins::Tfm::Core(a, b) = pins::parse_tfm(&m.min)? else { return None };
+                Some(!pins::tfm_at_least(have, a, b))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// An ast-grep run is clean only with exit 0, or exit 1 for error-severity

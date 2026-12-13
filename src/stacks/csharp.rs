@@ -470,7 +470,7 @@ fn owning_projects(change: &Change, files: &[String]) -> (BTreeMap<String, Vec<S
 }
 
 /// Nearest Directory.Build.props (and the ones it imports above), then the project.
-fn effective_props(change: &Change, project: &str) -> BTreeMap<String, String> {
+pub(super) fn effective_props(change: &Change, project: &str) -> BTreeMap<String, String> {
     let mut layers = Vec::new();
     let mut dir = change::parent(project).to_string();
     while let Some(props) = change.nearest(&dir, "Directory.Build.props") {

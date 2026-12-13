@@ -488,8 +488,11 @@ ends quietly:
 - the tool is `Edit`, `Write` or `MultiEdit` (any other tool, and a payload
   with `tool_input.notebook_path`, is left alone);
 - the file is a js, css or python file (every extension those stacks take,
-  `.vue`, `.svelte` and `.astro` included); Rust, Go and C# build the project
-  and are too slow for every edit, and PowerShell has no high-confidence
+  `.vue`, `.svelte` and `.astro` included), or a Rust (`.rs`), Go (`.go`)
+  or C# (`.cs`) file. These three run only their own ast-grep catalogue
+  (`rules/rust.yml`, `rules/go.yml`, `rules/csharp.yml`), without clippy,
+  go vet/fix or dotnet format; the full scan remains in `scan`.
+  PowerShell has no high-confidence
   `modern` finding to report (`PSAvoidUsingWMICmdlet` is `low`,
   `PSUseCompatibleSyntax` is `baseline`), so its scan would only cost time;
 - it is in a git work tree (the top level is found from the file's real
@@ -505,7 +508,21 @@ ends quietly:
   output (`target` next to a `Cargo.toml`, `bin` or `obj` next to a .NET
   project). A tracked file is scanned wherever it is, as `scan --gate` does.
 
-The scan is `scan --repo <top level> --files <file> --stacks <its stacks>`:
+For Rust, Go and C#, version pins are read as text using the same pin parsers
+as `scan`: edition/rust-version (including workspace inheritance), the nearest
+go.mod `go` line, and TargetFramework/LangVersion (including
+Directory.Build.props). A rule that needs an unreadable or unknown pin is
+skipped; an older pin still makes it `needs-newer`, which is not listed as
+an actionable finding. Ambiguous C# projects are left out of pin-dependent
+rules because resolving them would need MSBuild. The current C# catalogue
+contains only low-confidence rules, so it alone produces no context.
+Missing ast-grep is a silent skip recorded in hook.log. These scans share
+the same budget and per-repository, per-language cooldown as the other stacks.
+Catalogue `fix:` fields also participate in the small suggested diff; its
+recheck runs only that language's catalogue and never builds the project.
+
+Apart from those catalogue-only scans, the scan is
+`scan --repo <top level> --files <file> --stacks <its stacks>`:
 the work tree against HEAD (an untracked file whole), the top level's
 `modern-tara.toml` waivers applied, the same read-only git calls, with a few
 differences that keep an edit's scan short. git diffs that one path in one
