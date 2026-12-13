@@ -26,6 +26,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +55,9 @@ const COOLDOWN_DIR: &str = "hook-cooldown";
 
 /// The repository top level and the stacks of the scan under way, for the
 /// cooldown the budget starts.
+/// The scan thread's name.
+const WORKER: &str = "modern-tara-hook";
+
 static RUNNING: Mutex<Option<(PathBuf, Vec<&'static str>)>> = Mutex::new(None);
 
 /// How much longer than what is left of the budget a stack tool may run: the
@@ -92,6 +96,10 @@ const STDIN_LIMIT: u64 = 64 << 20;
 /// The edited file once the payload named it, for every log line after that.
 static FILE: OnceLock<String> = OnceLock::new();
 
+/// Set before the budget stops the tools: the scan thread's failures after
+/// that (a killed `git diff`, say) are the stop itself, already logged once.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
 /// Runs the hook; the exit code is always 0.
 pub fn run(extra: &[String]) -> i32 {
     let started = Instant::now();
@@ -116,7 +124,7 @@ fn guarded(extra: &[String], started: Instant) {
     }
     let deadline = started.checked_add(budget);
     let (tx, rx) = mpsc::channel();
-    let worker = std::thread::Builder::new().name("modern-tara-hook".into()).spawn(move || {
+    let worker = std::thread::Builder::new().name(WORKER.into()).spawn(move || {
         test_panic("worker");
         let _ = tx.send(work(deadline, started));
     });
@@ -129,6 +137,7 @@ fn guarded(extra: &[String], started: Instant) {
         // Nothing to say, or the scan thread panicked (the panic hook logged it).
         Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
         Err(RecvTimeoutError::Timeout) => {
+            STOPPED.store(true, Ordering::SeqCst);
             crate::proc::stop_children();
             let cooled = cool_down();
             let also = if cooled.is_empty() {
@@ -502,6 +511,9 @@ fn log_path() -> Option<PathBuf> {
 
 /// Appends one timestamped line to the hook log; a log that cannot be written is let be.
 fn log(message: &str) {
+    if STOPPED.load(Ordering::SeqCst) && std::thread::current().name() == Some(WORKER) {
+        return;
+    }
     let Some(path) = log_path() else { return };
     let about = FILE.get().map_or_else(String::new, |f| format!("{f}: "));
     let line = format!(
