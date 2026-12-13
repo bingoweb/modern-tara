@@ -6,29 +6,29 @@
 # no golang.org/x/tools pin.
 
 [tools]
-ruff = "0.17.6"
-ast-grep = "0.51.3"
+ruff = "0.17.7"
+ast-grep = "0.51.4"
 PSScriptAnalyzer = "1.25.0"
 # LLVM upstream latest stable, verified 2026-12-13; see docs/USAGE.md.
 clang-tidy = "23.1.7"
 
 # SHA-256 of every download the install scripts verify, by file name:
-# ruff and ast-grep release assets (github.com/astral-sh/ruff/releases/tag/0.17.6,
-# github.com/ast-grep/ast-grep/releases/tag/0.51.3) and the PowerShell Gallery
+# ruff and ast-grep release assets (github.com/astral-sh/ruff/releases/tag/0.17.7,
+# github.com/ast-grep/ast-grep/releases/tag/0.51.4) and the PowerShell Gallery
 # package (www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.25.0).
 # Moving a version above means new hashes here.
 [sha256]
 # Complete official LLVM release archives, downloaded and hashed locally.
 "LLVM-23.1.7-Linux-X64.tar.xz" = "18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78"
 "clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz" = "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0"
-"ruff-x86_64-pc-windows-msvc.zip" = "00c5d5793d308e8575b16b7303527110dd49bd02d46db0a8668b0eefdca14c2e"
-"ruff-x86_64-unknown-linux-gnu.tar.gz" = "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3"
-"app-x86_64-pc-windows-msvc.zip" = "1f27ff60ee033bdfe5d7ea781a869e410b2d882d6c84a6afea8280fc4bbf0716"
-"app-x86_64-unknown-linux-gnu.zip" = "22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47"
-"ruff-aarch64-apple-darwin.tar.gz" = "72a886253072cd1bb6a5978a33a5a7add848ee315a8b0f1589f164a11c26328d"
-"ruff-x86_64-apple-darwin.tar.gz" = "5e554db9c2663e1b84911446cab0a9fd4aa6d9a14dc751a4869d2f92209dcb70"
-"app-aarch64-apple-darwin.zip" = "7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1"
-"app-x86_64-apple-darwin.zip" = "af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd"
+"ruff-x86_64-pc-windows-msvc.zip" = "e19951c2aaa3df1a94259d2f56e02e3e7eeffa4d275c094b559d1adf9dd0d7a1"
+"ruff-x86_64-unknown-linux-gnu.tar.gz" = "1dedddb9cf7cf14b1e15192a5b8fc916a0fcab9517ada3a1a861f9cbcdd3a3cf"
+"app-x86_64-pc-windows-msvc.zip" = "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"
+"app-x86_64-unknown-linux-gnu.zip" = "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"
+"ruff-aarch64-apple-darwin.tar.gz" = "85eeaf4bebec0a151e030f923096612a2a4eb6b55c676a8842f407ad2fac5ccf"
+"ruff-x86_64-apple-darwin.tar.gz" = "bc02f80afc48d0ff3d07c1eab066901f5119283eda815a315ac0c6cfbfb604a3"
+"app-aarch64-apple-darwin.zip" = "84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c"
+"app-x86_64-apple-darwin.zip" = "ac58607739258f84bcfa3ca1dac5cfff91f264135a9ade70893f4d2bae826ff3"
 "PSScriptAnalyzer.1.25.0.nupkg" = "14e634c828eb98efb9f40b2918ba90f139ed5eccdf663a2a747736d996995d60"
 
 # The same exact versions as js/package.json devDependencies (a test checks
@@ -39,20 +39,20 @@ clang-tidy = "23.1.7"
 [npm]
 "@eslint/css" = "2.0.1"
 astro-eslint-parser = "3.2.0"
-baseline-browser-mapping = "2.11.43"
+baseline-browser-mapping = "2.11.44"
 browserslist = "4.29.6"
-eslint = "10.16.0"
+eslint = "10.17.0"
 eslint-plugin-es-x = "10.1.0"
 eslint-plugin-unicorn = "80.0.0"
-postcss = "8.5.34"
+postcss = "8.5.35"
 postcss-html = "2.0.1"
 postcss-less = "8.1.0"
 postcss-scss = "4.0.9"
 stylelint = "18.2.0"
 stylelint-plugin-use-baseline = "1.5.0"
-svelte = "5.60.2"
+svelte = "5.61.0"
 svelte-eslint-parser = "1.13.0"
 typescript = "6.0.3"
 typescript-eslint = "8.75.0"
 vue-eslint-parser = "10.5.1"
-web-features = "3.49.0"
+web-features = "3.50.0"
