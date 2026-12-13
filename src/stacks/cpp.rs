@@ -756,6 +756,7 @@ mod tests {
             classic_scripts: &[],
             type_info: false,
             patch: false,
+            catalog_only: false,
         };
         let report = run(&ctx, &["a.cpp".into()]);
         assert_eq!(report.status, crate::report::Status::Skipped);

@@ -676,6 +676,146 @@ nothing. The cooldown is one file per repository and stack in
 `<cache base>/hook-cooldown` (see [Cache](#cache)); deleting it ends the
 cooldown at once.
 
+## MCP server
+
+Run `modern-tara mcp` to expose scans on demand over stdio. Install the CLI and
+its pinned helper tools first. The server does not install tools or modify client
+configuration. It uses the same in-process scan, waiver, upgrade and checked-patch
+pipelines as the CLI; it never invokes a nested `modern-tara scan`.
+
+### Connect Claude Code and Codex
+
+For [Claude Code](https://code.claude.com/docs/en/mcp):
+
+```sh
+claude mcp add modern-tara -- modern-tara mcp
+```
+
+Or add a project-level `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "modern-tara": {
+      "type": "stdio",
+      "command": "modern-tara",
+      "args": ["mcp"],
+      "env": {"MODERN_TARA_MCP_TIMEOUT": "120"}
+    }
+  }
+}
+```
+
+For [Codex](https://developers.openai.com/codex/mcp), in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.modern-tara]
+command = "modern-tara"
+args = ["mcp"]
+env = { MODERN_TARA_MCP_TIMEOUT = "120" }
+tool_timeout_sec = 150
+```
+
+Use an absolute executable path for `command` when the client cannot find
+`modern-tara` on PATH. Keep the client tool timeout above the server's budget.
+On Windows a TOML literal string such as `'C:\Tools\modern-tara\modern-tara.exe'`
+avoids backslash escaping. These are configuration examples, not commands the
+server runs on your behalf.
+
+### Tools and safety
+
+All four tools declare JSON Schema object inputs and read-only annotations.
+Unknown arguments and wrong types are rejected. There are no output-file,
+baseline-write or gate arguments.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `scan` | `repo` required; `range?`, `staged?`, `files?`, `all_lines?`, `stacks?` | Human summary in text content and the usual JSON report in `structuredContent`, including `findings`, `upgrades`, waivers and coverage |
+| `patch` | Same as `scan` | Verified unified diff in text content and `structuredContent.diff`; report includes the usual `patch` summary and skipped fixes |
+| `baseline_compare` | `repo`, `baseline` required; `stacks?` | Whole-repository tracked-file debt comparison, with `structuredContent.baseline` and a debt summary |
+| `explain_rule` | `rule` required | Short description and `helpUri`, using SARIF's known documentation routes, catalogue messages, or native Ruff rule metadata for additional Ruff codes |
+
+`repo` must be an **absolute path into a Git working tree**, including for
+`all_lines: true`; ordinary non-Git folders and bare repositories are tool errors.
+`files` is an array of paths/globs relative to `repo`, `stacks` an array of known
+stack names, and `staged`/`all_lines` booleans. `range` accepts `A..B` and
+`A...B` and conflicts with `staged: true`. Omit both to scan working-tree changes
+against HEAD. Empty `stacks` is invalid. A relative `baseline` path resolves
+against `repo`; comparison never updates that file.
+
+When `stacks` is omitted, Python, JS/TS, CSS and PowerShell run normally,
+along with build-free Rust, Go and C# ast-grep catalogues. Native Clippy,
+dotnet format, go vet/fix and clang-tidy do not run. C/C++ files are reported
+as excluded; Rust/Go/C# reports explicitly warn that only catalogue rules ran.
+The same choice is preserved during patch rechecking. Baseline comparisons
+cannot claim improvements in stacks whose native tools were omitted.
+Missing tools and unscanned files remain visible in coverage; this is not a
+complete native scan of those languages.
+
+Explicit `stacks` selects full scanners for those names, for example
+`{"repo": "/absolute/repo", "stacks": ["rust"], "all_lines": true}`.
+**Rust, C# and C/C++ build or compile repository code; Go can compile cgo.**
+These tools run with the invoking user's rights on temporary copies. Build scripts,
+macros, targets and tool configurations can have external side effects; the
+existing [execution model](#what-it-runs-with-your-rights) applies. Neither this
+server nor its read-only annotation is a sandbox.
+
+Tools never write source files, reports, inventories or patches into the scanned
+repository. Patch generation applies candidate edits only to temporary copies,
+rescans and checks the diff as with `--patch`; it does not apply it to `repo`.
+An empty diff returns an explanation and coverage instead. Findings and debt
+regressions are successful reports, without gate decisions. Tool failures use
+`isError: true`; a failed scan can still include its partial JSON report.
+
+For example, a legacy client can call:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan","arguments":{"repo":"/absolute/repo","files":["src/app.py"]}}}
+```
+
+### Protocol, cancellation and limits
+
+The [current stable specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+verified on 2026-12-13, is **2026-07-28**. Modern clients send required metadata
+on every request and may discover this server without a handshake:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+Modern results include `resultType: "complete"` and server identity in `_meta`.
+An unsupported per-request version returns `-32022` with supported versions.
+For clients using [initialization](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
+`initialize` echoes 2025-11-25 or 2025-06-18, otherwise offers 2025-11-25.
+It returns `capabilities: {"tools": {}}` and `serverInfo: {name, version}`.
+Send `notifications/initialized` before legacy tool requests.
+`ping`, `tools/list` and `tools/call` are supported; unknown methods return
+JSON-RPC `-32601`, malformed JSON `-32700`, invalid envelopes `-32600`
+and invalid method parameters `-32602`. Notifications never receive replies.
+Each UTF-8 JSON-RPC message occupies one line. Only protocol messages reach stdout;
+diagnostics and panic reports go to stderr. Input lines above 1 MiB are discarded
+through their delimiter and reported as parse errors.
+
+`MODERN_TARA_MCP_TIMEOUT` is a **whole-call** budget, including Git, copies,
+all stack passes and patch verification: default 120 seconds. Whole seconds
+are clamped to 1 through the CLI's maximum; malformed values log a warning and
+use the default. A timeout returns a tool error, cancels the call's process trees
+and leaves the server available. Up to four calls may be active; excess calls
+receive a retryable tool error.
+
+Send [cancellation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation)
+with the exact request ID (string and numeric IDs are distinct):
+
+```json
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":"User cancelled"}}
+```
+
+The cancelled call receives no further response. Children stop through the existing
+Windows Job Object / Unix process-group machinery, including nested stack passes;
+new children cannot start for a cancelled call. Other calls keep their own budgets.
+Closing stdin cancels outstanding work, waits for cleanup and exits. No network
+listener, MCP SDK or new runtime dependency is used.
+
 ## JSON
 
 ```json
@@ -2166,6 +2306,13 @@ children:
 The ast-grep pass adds up to 60 s on every stack.
 
 ## Building and testing
+
+`tests/mcp.rs` drives the actual server over stdin/stdout: legacy negotiation,
+modern discovery, scan/patch/baseline/rule tools, protocol errors, source isolation,
+default build exclusions, explicit Rust builds, repository byte snapshots (including
+Git metadata), and cancellation/timeout/EOF with a sleeping grandchild. Native Ruff
+is required for scan and patch assertions; those checks do not silently skip.
+
 
 `tests/cpp.rs` covers real clang-tidy scans with and without a compilation
 database, C23, exported patches, output formats, upgrades, waivers, baseline

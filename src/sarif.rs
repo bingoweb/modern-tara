@@ -145,7 +145,7 @@ fn fingerprint(rule: &str, file: &str, content: &str) -> String {
 
 /// Only known documentation routes; catalogue and unknown plugin rules get
 /// no speculative link. Ruff uses descriptive slugs rather than rule codes.
-fn help_uri(stack: &str, source: &str, rule: &str) -> Option<String> {
+pub fn help_uri(stack: &str, source: &str, rule: &str) -> Option<String> {
     if source != "tool" {
         return None;
     }

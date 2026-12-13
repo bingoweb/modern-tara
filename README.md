@@ -172,6 +172,70 @@ Bulgu varsa, yeniden doğrulanmış önerilen diff de başlık ve bağlam dahil 
 
 Rust, Go ve C# için ast-grep yoksa kanca sessizce atlar ve nedenini hook.log dosyasına yazar. Bu diller de aynı süre bütçesi ve bekleme mekanizmasına tabidir. Kanca her durumda 0 ile çıkar ve stderr'e bir şey yazmaz. Girdi okunamazsa, git ya da bir dilin aracı hata verirse ya da süre dolarsa sessiz kalır ve nedenini `%LOCALAPPDATA%\modern-tara\hook.log` dosyasına yazar (Linux'ta `$XDG_CACHE_HOME/modern-tara/hook.log`, `XDG_CACHE_HOME` tanımlı değilse `~/.cache/modern-tara/hook.log`; dosya 1 MiB'ı geçince `hook.log.1` adıyla kenara alınır, yeri `MODERN_TARA_HOOK_LOG` ile değişir). Bir çalışma en çok 15 saniye sürer; bu süre `MODERN_TARA_HOOK_TIMEOUT` ile saniye olarak değiştirilir, Claude Code'daki `timeout` ondan büyük kalmalı. Süre dolup bir dilin taraması durdurulursa o depodaki sonraki düzenlemeler 10 dakika boyunca o dili taramadan geçer. Yavaş sayılma eşiği `MODERN_TARA_HOOK_SLOW` ile saniye olarak verilir (varsayılan 5); bu eşikten uzun süren her çalışma, kendi süresi ve dillerin süreleriyle günlüğe yazılır. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#claude-code-hook).
 
+## MCP sunucusu
+
+`modern-tara mcp`, Claude Code, Codex ve diğer MCP istemcilerinin istedikleri
+anda tarama çağırabildiği bir stdio sunucusudur. Dört araç sunar:
+`scan` özet ve JSON raporu (`structuredContent`, bulgular ve yükseltmeler),
+`patch` kesin bulguların doğrulanmış unified diff'i,
+`baseline_compare` mevcut baseline ile borç karşılaştırması,
+`explain_rule` kısa kural açıklaması ve belge bağlantısı.
+Kapı davranışı yoktur; bulgu veya regresyon araç hatası sayılmaz.
+Araçlar depoya ya da baseline dosyasına yazmaz; yama uygulanmaz.
+
+Her tarama çağrısında `repo` mutlak bir Git çalışma ağacı yolu olmalı.
+`scan` ve `patch`, `range`, `staged`, `files`, `all_lines` ve `stacks`
+alır; `baseline_compare`, `repo`, `baseline` ve isteğe bağlı `stacks` alır.
+`stacks` bir dizi, örneğin `["python", "js"]`.
+Verilmezse Python, JS/TS, CSS, PowerShell ve Rust/Go/C#'ın yalnız derleme
+yapmayan ast-grep katalogları çalışır; C/C++ atlanır. Rust, C#, C/C++ ve
+cgo kullanabilen Go'nun tam araçları ancak açıkça istenirse çalışır:
+`"stacks": ["rust"]` gibi. Bunlar geçici kopyada derleme yapabilir ve
+kullanıcının yetkileriyle çalışır.
+
+Claude Code'a eklemek için:
+
+```sh
+claude mcp add modern-tara -- modern-tara mcp
+```
+
+Proje kökündeki `.mcp.json` ile de tanımlanabilir:
+
+```json
+{
+  "mcpServers": {
+    "modern-tara": {
+      "type": "stdio",
+      "command": "modern-tara",
+      "args": ["mcp"],
+      "env": {"MODERN_TARA_MCP_TIMEOUT": "120"}
+    }
+  }
+}
+```
+
+Codex için `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.modern-tara]
+command = "modern-tara"
+args = ["mcp"]
+env = { MODERN_TARA_MCP_TIMEOUT = "120" }
+tool_timeout_sec = 150
+```
+
+Önce CLI ve yardımcı araçlar kurulmuş olmalı; `modern-tara` istemcinin PATH'inde
+yoksa `command` alanına çalıştırılabilir dosyanın mutlak yolunu yazın.
+Her çağrının toplam süre sınırı `MODERN_TARA_MCP_TIMEOUT` ile saniye olarak
+ayarlanır (varsayılan 120). `notifications/cancelled`, süre aşımı ve stdin'in
+kapanması ilgili alt süreçleri durdurur; sunucu iptalden sonra yeni çağrıları
+kabul eder. stdout yalnız protokol içindir, günlükler stderr'e gider.
+
+[Güncel kararlı MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+istek başına sürüm bilgisi ve `server/discover` ile desteklenir.
+`initialize` kullanan istemcilerle 2025-11-25 veya 2025-06-18 müzakere edilir.
+Araç girdileri, iptal ve kurulum ayrıntıları: [MCP server](docs/USAGE.md#mcp-server).
+
 ## Kurulum
 
 [Sürümler](https://github.com/bingoweb/modern-tara/releases) sayfasından işletim sistemine uygun zip'i indirip açın. Sürüm iş akışı Windows x64 (`x86_64-pc-windows-msvc`), Linux x64 (`x86_64-unknown-linux-gnu`), Apple Silicon (`aarch64-apple-darwin`) ve Intel macOS (`x86_64-apple-darwin`) için `modern-tara-<hedef>.zip` üretir. macOS paketleri bu değişikliği içeren ilk sürümle gelir; v0.9.1'de yoktur. Önce şunlar kurulu olmalı: Windows'ta `install-tools.ps1` için PowerShell 7.6 LTS ya da daha yenisi, Linux ve macOS'ta bash; tüm sistemlerde, betiğin `js/` klasöründe çalıştırdığı `npm ci` için Node. Sonra sabitlenmiş yardımcı araçları kurun:

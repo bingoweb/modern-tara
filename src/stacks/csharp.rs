@@ -223,16 +223,16 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         let style_ids: Vec<&str> = STYLE.iter().map(|(id, ..)| *id).collect();
         let analyzer_ids: Vec<&str> = ANALYZERS.iter().map(|(id, _)| *id).collect();
         let (style, analyzers) = std::thread::scope(|s| {
-            let a = s.spawn(|| {
+            let a = s.spawn(crate::proc::controlled(|| {
                 let restore = restore(ctx, &dotnet, &copies[0]);
                 let inventory = inventory(ctx, &dotnet, &copies[0], &closure);
                 let pass = format_pass(ctx, &dotnet, &copies[0], "style", &style_ids, &tool_files);
                 (restore, inventory, pass)
-            });
-            let b = s.spawn(|| {
+            }));
+            let b = s.spawn(crate::proc::controlled(|| {
                 let restore = restore(ctx, &dotnet, &copies[1]);
                 (restore, format_pass(ctx, &dotnet, &copies[1], "analyzers", &analyzer_ids, &tool_files))
-            });
+            }));
             let style = a.join().unwrap_or_else(|_| (Err("style pass panicked".into()), Err("style pass panicked".into()), Err("style pass panicked".into())));
             let analyzers = b.join().unwrap_or_else(|_| (Err("analyzer pass panicked".into()), Err("analyzer pass panicked".into())));
             (style, analyzers)

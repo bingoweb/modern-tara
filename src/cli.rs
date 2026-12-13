@@ -59,6 +59,8 @@ struct Cli {
 enum Sub {
     /// Scan the changed lines of a repository and print a report
     Scan(Box<ScanArgs>),
+    /// Serve read-only scan tools over MCP stdio (`MODERN_TARA_MCP_TIMEOUT`: seconds, default 120)
+    Mcp,
     #[command(about = "A Claude Code PostToolUse hook (see `modern-tara help hook`)", long_about = hook_help(), disable_help_flag = true)]
     Hook {
         /// Ignored (and logged): the hook never fails on its command line.
@@ -194,6 +196,8 @@ pub struct Opts {
     /// for config files in the folders on its way, and lints TypeScript
     /// without type information.
     pub hook: Option<crate::git::PathStatus>,
+    /// Internal MCP default: Rust, Go and C# run only build-free catalogue rules.
+    pub catalog_only: bool,
 }
 
 impl From<ScanArgs> for Opts {
@@ -221,6 +225,7 @@ impl From<ScanArgs> for Opts {
             no_waivers: a.no_waivers,
             allow_skipped: a.allow_skipped.map_or_default(|l| l.0),
             hook: None,
+            catalog_only: false,
         }
     }
 }
@@ -228,6 +233,7 @@ impl From<ScanArgs> for Opts {
 #[derive(Debug)]
 pub enum Command {
     Scan(Box<Opts>),
+    Mcp,
     /// `hook`, with any arguments after it (ignored, and logged).
     Hook(Vec<String>),
     Version,
@@ -303,6 +309,7 @@ pub fn parse(args: &[String]) -> Result<Command, clap::Error> {
             }
             Ok(Command::Scan(Box::new((*scan).into())))
         }
+        Some(Sub::Mcp) => Ok(Command::Mcp),
         Some(Sub::Hook { ignored }) => Ok(Command::Hook(ignored)),
         Some(Sub::Version) => Ok(Command::Version),
         None => Err(Cli::command().error(ErrorKind::MissingSubcommand, "a command is required")),

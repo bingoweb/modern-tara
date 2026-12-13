@@ -12,6 +12,58 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+thread_local! {
+    /// Commands inherit only their request's budget, never another MCP call's.
+    static CONTROL: std::cell::RefCell<Option<Control>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cooperative request cancellation. Every inherited Cmd checks this before
+/// spawning and while waiting, and kills its own Tree on cancellation.
+#[derive(Debug, Clone)]
+pub struct Control {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+}
+
+impl Control {
+    pub fn new(budget: Duration) -> Self {
+        Self { cancelled: std::sync::Arc::default(), deadline: Instant::now() + budget }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.expired() || self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Control>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CONTROL.set(self.0.take());
+            }
+        }
+        let _restore = Restore(CONTROL.replace(Some(self.clone())));
+        work()
+    }
+}
+
+/// Wrap before spawning a scan thread, including nested C# passes. Restores
+/// the previous context on normal return and on unwinding.
+pub fn controlled<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let control = CONTROL.with_borrow(Clone::clone);
+    move || match control {
+        Some(control) => control.run(work),
+        None => work(),
+    }
+}
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -249,6 +301,15 @@ impl Tree {
     /// the child's job closes with `KILL_ON_JOB_CLOSE` set (a grandchild whose
     /// parent already exited, which `taskkill /T` cannot find).
     fn kill(self) {
+        #[cfg(windows)]
+        kill_tree(self.pid);
+        self.finish();
+    }
+
+    /// After the leader exited, close its request-owned job without starting
+    /// taskkill for every successful command. Unix still ends the group.
+    fn finish(self) {
+        #[cfg(unix)]
         kill_tree(self.pid);
         #[cfg(windows)]
         if let Some(job) = self.job {
@@ -270,6 +331,7 @@ pub struct Cmd {
     env_remove: Vec<OsString>,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
+    control: Option<Control>,
 }
 
 #[derive(Debug, Default)]
@@ -312,6 +374,7 @@ impl Cmd {
             env_remove: Vec::new(),
             stdin: None,
             timeout: Duration::from_secs(120),
+            control: CONTROL.with_borrow(Clone::clone),
         }
     }
     pub fn arg(mut self, a: impl AsRef<OsStr>) -> Cmd {
@@ -367,6 +430,9 @@ impl Cmd {
 
     pub fn run(self) -> Result<Output, String> {
         let started = Instant::now();
+        if self.control.as_ref().is_some_and(Control::stopped) {
+            return Err("request cancelled or timed out; no new process started".into());
+        }
         let mut command = Command::new(&self.program);
         command.args(&self.args).stdin(if self.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = &self.cwd {
@@ -396,7 +462,7 @@ impl Cmd {
             groups::spawn(&mut command).map_err(cannot)?.ok_or_else(|| format!("{}: not started, the run is stopping", self.program.display()))?;
         #[cfg(not(unix))]
         let mut child = command.spawn().map_err(cannot)?;
-        let tree = Tree::of(&child);
+        let mut tree = Some(Tree::of(&child));
 
         let (tx, rx) = mpsc::channel::<(u8, Option<Vec<u8>>)>();
         if let Some(mut out) = child.stdout.take() {
@@ -427,8 +493,10 @@ impl Cmd {
                 Ok(None) => {}
                 Err(_) => break None,
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                tree.kill();
+            if deadline.is_some_and(|d| Instant::now() >= d) || self.control.as_ref().is_some_and(Control::stopped) {
+                if let Some(tree) = tree.take() {
+                    tree.kill();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 output.timed_out = true;
@@ -445,13 +513,22 @@ impl Cmd {
         let drain_until = Instant::now() + DRAIN_GRACE;
         while open > 0 {
             let left = drain_until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || self.control.as_ref().is_some_and(Control::stopped) {
                 break;
             }
-            match rx.recv_timeout(left) {
+            let wait = if self.control.is_some() { left.min(Duration::from_millis(15)) } else { left };
+            match rx.recv_timeout(wait) {
                 Ok(msg) => take(&mut output, &mut open, msg),
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        }
+        // MCP tools must not leave background descendants behind after the
+        // command completes, even if the leader exited before cancellation.
+        if self.control.is_some()
+            && let Some(tree) = tree
+        {
+            tree.finish();
         }
         output.code = status.and_then(|s| s.code());
         output.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -490,7 +567,11 @@ fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let _ = Cmd::new(system.join("System32").join("taskkill.exe")).args(["/PID", &pid.to_string(), "/T", "/F"]).timeout(Duration::from_secs(10)).run();
+        // Killing is cleanup, not a request command: it must still run after
+        // cancellation and must never recursively clean up another taskkill.
+        let mut killer = Cmd::new(system.join("System32").join("taskkill.exe"));
+        killer.control = None;
+        let _ = killer.args(["/PID", &pid.to_string(), "/T", "/F"]).timeout(Duration::from_secs(10)).run();
     }
     #[cfg(unix)]
     {

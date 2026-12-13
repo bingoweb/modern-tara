@@ -16,6 +16,7 @@ mod cli;
 mod copy;
 mod git;
 mod hook;
+mod mcp;
 mod patch;
 mod pins;
 mod proc;
@@ -45,6 +46,7 @@ fn main() {
         Ok(cli::Command::Version) => stdout_code(&versions()),
         // Always 0: a hook that exits 2 blocks Claude Code. `hook::run` also catches its own panics.
         Ok(cli::Command::Hook(extra)) => hook::run(&extra),
+        Ok(cli::Command::Mcp) => mcp::run(),
         Ok(cli::Command::Scan(opts)) => match scan(&opts) {
             Ok(code) => code,
             Err(e) => {
@@ -238,6 +240,7 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         classic_scripts: &config.classic_scripts,
         type_info: o.hook.is_none(),
         patch: o.patch_out.is_some() || o.hook.is_some(),
+        catalog_only: o.catalog_only,
     };
 
     let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| l.iter().any(|x| x == s))).collect();
@@ -252,7 +255,7 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
             .iter()
             .map(|(stack, files)| {
                 let ctx = &ctx;
-                (*stack, files, scope.spawn(move || run_stack(ctx, stack, files)))
+                (*stack, files, scope.spawn(proc::controlled(move || run_stack(ctx, stack, files))))
             })
             .collect();
         handles
@@ -288,8 +291,21 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     if let Some(patch) = &patch {
         warnings.extend(patch.warnings());
     }
+    // Catalogue-only MCP scans cannot establish that a native compiler
+    // diagnostic disappeared. Treat that stack as partial for debt improvements.
+    let mut comparison_excluded = excluded.clone();
+    if o.catalog_only {
+        for (stack, files) in &work {
+            if matches!(*stack, "rust" | "go" | "csharp") {
+                comparison_excluded.insert((*stack).to_string(), files.len());
+            }
+        }
+    }
     let mut scanned = Scanned {
-        baseline: inventory.as_ref().zip(o.baseline.as_ref()).map(|(old, path)| baseline::compare(path, old, &findings, &renames, &reports, &excluded)),
+        baseline: inventory
+            .as_ref()
+            .zip(o.baseline.as_ref())
+            .map(|(old, path)| baseline::compare(path, old, &findings, &renames, &reports, &comparison_excluded)),
         snapshot: if o.baseline_write.is_some() { Some(baseline::snapshot(&change, &findings, &reports, &excluded)?) } else { None },
         patch,
         sarif: None,
@@ -422,7 +438,14 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
     let t = Instant::now();
     let mut r = match stack {
         // on_disk identifies hook scans and survives suggested-patch rechecks.
-        "rust" | "go" | "csharp" if ctx.change.on_disk => stacks::astgrep::hook_run(ctx, stack, files),
+        "rust" | "go" | "csharp" if ctx.change.on_disk || ctx.catalog_only => {
+            let mut report = stacks::astgrep::hook_run(ctx, stack, files);
+            if ctx.catalog_only {
+                report.note("catalogue only; build tools require explicit stacks in MCP");
+                report.warn(format!("{stack}: catalogue only; native build tools skipped by MCP defaults"));
+            }
+            report
+        }
         "csharp" => stacks::csharp::run(ctx, files),
         "rust" => stacks::rust::run(ctx, files),
         "python" => stacks::python::run(ctx, files),
@@ -980,6 +1003,7 @@ mod tests {
             classic_scripts: &[],
             type_info: true,
             patch: false,
+            catalog_only: false,
         };
         let r = run_stack(&ctx, "cobol", &pats(&["a.cbl"]));
         assert_eq!(r.status, report::Status::Error);
