@@ -1,6 +1,6 @@
 //! `modern-tara hook`: a Claude Code `PostToolUse` hook. It reads the hook's
-//! JSON from stdin and, for an `Edit`, `Write` or `MultiEdit` of a js, css
-//! or python file in a git work tree, scans that file's changed
+//! JSON from stdin and, for an `Edit`, `Write` or `MultiEdit` of a js, css,
+//! python, Rust, Go or C# file in a git work tree, scans that file's changed
 //! lines against HEAD (an untracked file whole) with the repository's
 //! waivers, the way `scan` with no range does, but with git's status and
 //! diff asked about that one path, config files looked for in the folders
@@ -33,10 +33,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The tools whose `tool_input.file_path` names the file they changed.
 const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "MultiEdit"];
 
-/// The stacks worth running on every edit: none builds the project (Rust, Go,
-/// C#), and each can find a high-confidence `modern` construct (`PowerShell`
-/// cannot: its WMI rule is `low`, its syntax check `baseline`).
-const FAST: [&str; 3] = ["js", "css", "python"];
+/// Rust, Go and C# run only their catalogue, without building the project.
+/// PowerShell has no high-confidence `modern` construct to report.
+const FAST: [&str; 6] = ["js", "css", "python", "rust", "go", "csharp"];
 
 /// The whole run's budget in seconds, unless `MODERN_TARA_HOOK_TIMEOUT` says otherwise.
 pub(crate) const DEFAULT_BUDGET_SECS: u64 = 15;

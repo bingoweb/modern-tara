@@ -190,6 +190,191 @@ fn have_python() -> bool {
 /// `str("x")` is UP018, a high-confidence modern finding on any Python (its fix is safe).
 const OLD_PY: &str = "import os\n\nprint(\"a\")\nprint(str(\"x\"))\n";
 
+fn have_ast_grep() -> bool {
+    if installed("ast-grep").is_some() {
+        return true;
+    }
+    not_here("ast-grep not found");
+    false
+}
+
+#[test]
+fn rust_catalogue_uses_changed_lines_and_workspace_pins_without_building() {
+    if !have_ast_grep() {
+        return;
+    }
+    let s = Scratch::new("rust-catalogue");
+    let old = "use std::time::Duration;\nfn old() { Duration::from_secs(2 * 60); }\n";
+    committed(
+        &s.repo(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"pkg\"]\n[workspace.package]\nrust-version = \"1.91\"\nedition = \"2024\"\n"),
+            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nrust-version.workspace = true\nedition.workspace = true\n"),
+            ("pkg/src/lib.rs", old),
+        ],
+    );
+    write(&s.repo(), &[("pkg/src/lib.rs", &format!("{old}fn new() {{ Duration::from_secs(3 * 60); }}\n"))]);
+    let text = s.edit("Edit", "pkg/src/lib.rs").context();
+    assert!(text.contains("\npkg/src/lib.rs:3 rust-duration-from-mins-hours:"), "{text}");
+    assert!(!text.contains("\npkg/src/lib.rs:2"), "{text}");
+    for pin in ["1.80", "unknown"] {
+        write(&s.repo(), &[("Cargo.toml", &format!("[workspace]\n[workspace.package]\nrust-version = \"{pin}\"\n"))]);
+        s.edit("Edit", "pkg/src/lib.rs").assert_silent();
+    }
+    assert_eq!(s.log(), "");
+}
+
+#[test]
+fn go_catalogue_uses_nearest_go_line_and_waivers() {
+    if !have_ast_grep() {
+        return;
+    }
+    let s = Scratch::new("go-catalogue");
+    let old = "package p\nimport \"sort\"\nfunc old() { sort.Ints(nil) }\n";
+    committed(&s.repo(), &[("go.mod", "module p\ngo 1.27\n"), ("pkg/go.mod", "module p/pkg\ngo 1.21\n"), ("pkg/a.go", old)]);
+    write(&s.repo(), &[("pkg/a.go", &format!("{old}func added() {{ sort.Ints(nil) }}\n"))]);
+    let text = s.edit("MultiEdit", "pkg/a.go").context();
+    assert!(text.contains("\npkg/a.go:4 go-sort-basic-slices-sort:"), "{text}");
+    assert!(!text.contains("\npkg/a.go:3"), "{text}");
+    write(&s.repo(), &[("pkg/go.mod", "module p/pkg\ngo 1.20\n")]);
+    s.edit("Edit", "pkg/a.go").assert_silent();
+    fs::remove_file(s.file("pkg/go.mod")).unwrap();
+    write(&s.repo(), &[("modern-tara.toml", "[[waiver]]\nrule = \"go-sort-basic-slices-sort\"\npaths = [\"pkg/*.go\"]\nreason = \"test\"\n")]);
+    s.edit("Edit", "pkg/a.go").assert_silent();
+    fs::remove_file(s.file("modern-tara.toml")).unwrap();
+    fs::remove_file(s.file("go.mod")).unwrap();
+    s.edit("Edit", "pkg/a.go").assert_silent();
+    assert_eq!(s.log(), "");
+}
+
+#[test]
+fn catalogue_stacks_share_the_hook_budget_and_cooldown() {
+    for (stack, rel) in [("rust", "a.rs"), ("go", "a.go"), ("csharp", "A.cs")] {
+        let s = Scratch::new(&format!("cooldown-{stack}"));
+        committed(&s.repo(), &[(rel, "old\n")]);
+        write(&s.repo(), &[(".gitattributes", "* filter=slow\n"), (rel, "changed\n")]);
+        git(&s.repo(), &["config", "filter.slow.clean", "sleep 6; cat"]);
+        s.run(&[], &payload("Edit", &s.file(rel).to_string_lossy(), &s.repo()), &[("MODERN_TARA_HOOK_TIMEOUT", OsStr::new("1"))]).assert_silent();
+        assert!(s.log().contains(&format!("; {stack} left out in this repository for 10 minutes")), "{}", s.log());
+        fs::remove_file(s.file(".gitattributes")).unwrap();
+        git(&s.repo(), &["config", "--unset", "filter.slow.clean"]);
+        for _ in 0..2 {
+            s.edit("Edit", rel).assert_silent();
+        }
+        let log = s.log();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(log.contains(&format!("{stack} left out until ")), "{log}");
+    }
+}
+
+#[test]
+fn catalogue_stacks_log_a_missing_ast_grep_without_output() {
+    let s = Scratch::new("catalogue-no-tool");
+    committed(&s.repo(), &[("a.rs", "fn f() {}\n"), ("a.go", "package p\n"), ("A.cs", "class A {}\n")]);
+    write(&s.repo(), &[("a.rs", "fn changed() {}\n"), ("a.go", "package changed\n"), ("A.cs", "class Changed {}\n")]);
+    let path = std::env::join_paths(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|d| !["ast-grep", "ast-grep.exe", "ast-grep.cmd", "ast-grep.bat"].iter().any(|name| d.join(name).is_file())),
+    )
+    .unwrap();
+    let isolated = s.0.join("isolated");
+    fs::create_dir_all(&isolated).unwrap();
+    let envs = [("PATH", path.as_os_str()), ("HOME", isolated.as_os_str()), ("USERPROFILE", isolated.as_os_str()), ("CARGO_HOME", isolated.as_os_str())];
+    for (stack, rel) in [("rust", "a.rs"), ("go", "a.go"), ("csharp", "A.cs")] {
+        s.run(&[], &payload("Edit", &s.file(rel).to_string_lossy(), &s.repo()), &envs).assert_silent();
+        assert!(s.log().contains(&format!("{stack} skipped: ast-grep not found")), "{}", s.log());
+    }
+    assert_eq!(s.log().lines().count(), 3);
+}
+
+#[test]
+fn csharp_catalogue_keeps_low_findings_quiet_and_rechecks_native_fixes_without_compilers() {
+    if !have_ast_grep() {
+        return;
+    }
+    let s = Scratch::new("csharp-catalogue");
+    committed(
+        &s.repo(),
+        &[
+            ("App.csproj", "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework><LangVersion>14</LangVersion></PropertyGroup></Project>"),
+            ("A.cs", "class A {}\n"),
+        ],
+    );
+    write(&s.repo(), &[("A.cs", "class A { object F() => new Random(); }\n")]);
+    s.edit("Write", "A.cs").assert_silent();
+    assert_eq!(s.log(), "", "the real catalogue has only low-confidence C# rules");
+
+    // A catalogue fixture exercises high confidence and fix: support without
+    // changing the real C# rules' confidence. Other language catalogues and
+    // sgconfig.yml are deliberately absent.
+    let home = s.0.join("home");
+    write(
+        &home,
+        &[(
+            "rules/csharp.yml",
+            "id: test-csharp-fix\nlanguage: csharp\nseverity: info\nmessage: Use 2\nmetadata:\n  gate: TargetFramework\n  min: net8.0\n  confidence: high\nrule:\n  pattern: '1'\nfix: '2'\n",
+        )],
+    );
+
+    // Build an executable trap with cargo so Windows .exe lookup cannot
+    // bypass a .cmd shim. Any compiler invocation, even --version, leaves a mark.
+    let trap = s.0.join("trap");
+    write(
+        &trap,
+        &[
+            ("Cargo.toml", "[package]\nname = \"compiler-trap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"),
+            ("src/main.rs", "fn main() { std::fs::write(std::env::var_os(\"MT_COMPILER_MARK\").unwrap(), b\"called\").unwrap(); std::process::exit(99); }"),
+        ],
+    );
+    let out = Command::new("cargo")
+        .args(["build", "--offline", "--manifest-path"])
+        .arg(trap.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(trap.join("target"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bin = s.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["cargo", "rustc", "go", "dotnet"] {
+        fs::copy(
+            trap.join("target/debug").join(format!("compiler-trap{}", std::env::consts::EXE_SUFFIX)),
+            bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+    let mark = s.0.join("compiler-called");
+    let envs = [("PATH", path.as_os_str()), ("MT_COMPILER_MARK", mark.as_os_str()), ("MODERN_TARA_HOME", home.as_os_str())];
+    write(
+        &s.repo(),
+        &[
+            ("A.cs", "class A { int F() => 1; }\n"),
+            ("Cargo.toml", "[package]\nname = \"a\"\nrust-version = \"1.91\"\n"),
+            ("a.rs", "fn f() { std::time::Duration::from_secs(2 * 60); }\n"),
+            ("go.mod", "module p\ngo 1.21\n"),
+            ("a.go", "package p\nimport \"sort\"\nfunc f() { sort.Ints(nil) }\n"),
+        ],
+    );
+    for language in ["rust", "go"] {
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("rules/{language}.yml")), home.join(format!("rules/{language}.yml"))).unwrap();
+    }
+    for rel in ["A.cs", "a.rs", "a.go"] {
+        let text = s.run(&[], &payload("Edit", &s.file(rel).to_string_lossy(), &s.repo()), &envs).context();
+        if rel == "A.cs" {
+            assert!(text.contains("Suggested patch") && text.contains("+class A { int F() => 2; }"), "{text}");
+        }
+    }
+    assert!(!mark.exists(), "a compiler ran");
+    assert_eq!(s.log(), "");
+    assert_eq!(fs::read_to_string(s.file("A.cs")).unwrap(), "class A { int F() => 1; }\n");
+    for framework in ["net7.0", "$(Unknown)", "net10.0;$(Unknown)", "net7.0;net10.0"] {
+        write(&s.repo(), &[("App.csproj", &format!("<Project><PropertyGroup><TargetFrameworks>{framework}</TargetFrameworks></PropertyGroup></Project>"))]);
+        s.run(&[], &payload("Edit", &s.file("A.cs").to_string_lossy(), &s.repo()), &envs).assert_silent();
+    }
+    assert!(!mark.exists(), "a compiler ran while resolving pins");
+}
+
 #[test]
 fn other_tools_notebooks_and_stray_arguments_say_nothing() {
     let s = Scratch::new("other-tools");
@@ -368,12 +553,11 @@ fn a_rename_that_changes_only_the_letter_case_is_scanned() {
     assert_eq!(s.log(), "");
 }
 
-/// Rust, Go and C# build the project, too slow for every edit; PowerShell
-/// has no high-confidence `modern` finding to give; other extensions have no
+/// PowerShell has no high-confidence `modern` finding to give; other extensions have no
 /// stack. None of them is scanned: a scan would read the broken
 /// `modern-tara.toml` and log it.
 #[test]
-fn rust_go_csharp_powershell_and_other_files_say_nothing() {
+fn powershell_and_other_files_say_nothing() {
     let s = Scratch::new("slow-stacks");
     let base = [
         ("modern-tara.toml", "[[waiver]]\nrule = \"R\"\nbogus = 1\n"),
@@ -401,7 +585,7 @@ fn rust_go_csharp_powershell_and_other_files_say_nothing() {
             ("Tools.psm1", "function Get-A { 'a' }\nfunction Get-B { Get-WmiObject Win32_BIOS }\n"),
         ],
     );
-    for rel in ["src/main.rs", "main.go", "Program.cs", "job.ps1", "Tools.psm1", "notes.md", "page.html"] {
+    for rel in ["job.ps1", "Tools.psm1", "notes.md", "page.html"] {
         s.edit("Edit", rel).assert_silent();
     }
     assert_eq!(s.log(), "", "a scan would have logged the broken modern-tara.toml: {}", s.log());
