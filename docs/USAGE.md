@@ -638,7 +638,7 @@ not a `PostToolUse` payload, an edit tool's payload without a path, a git or
 running out and a panic all end without output and with one line in the
 hook log: `MODERN_TARA_HOOK_LOG`, else `modern-tara/hook.log` in the OS
 cache folder (`%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache`
-on Linux), moved to `<log>.1` (replacing the one before) when it grows past
+on Linux, `~/Library/Caches` on macOS), moved to `<log>.1` (replacing the one before) when it grows past
 1 MiB. One hook at a time moves it: the one that holds the lock on
 `<log>.lock` (an OS file lock, freed when its hook ends however it ends; the
 file itself stays) moves the log only if it is still past the limit, so
@@ -1690,12 +1690,30 @@ Install or repair the set for the current user (both scripts read
   `Save-PSResource -AsNupkg` into a temp folder, SHA-256 checked, then
   `Install-PSResource -Scope CurrentUser` from that folder; `npm ci
   --ignore-scripts` in `js/`. `-Only` runs some of these parts.
-- Linux: `scripts/install-tools.sh`: the same, with PSScriptAnalyzer only when
+- Linux and macOS: `scripts/install-tools.sh`: the same, with PSScriptAnalyzer only when
   `pwsh` exists (through `install-tools.ps1 -Only PSScriptAnalyzer`).
   `MODERN_TARA_BIN` changes the executable folder.
 
-Only x86_64 Windows and Linux have hashes in `tools.toml`; elsewhere the
-scripts stop and name the missing `[sha256]` entry.
+Hashes in `tools.toml` cover x86_64 Windows/Linux and aarch64/x86_64 macOS.
+The macOS assets are `ruff-<arch>-apple-darwin.tar.gz` and
+`app-<arch>-apple-darwin.zip`; each hash was calculated from its upstream
+GitHub release archive. SHA-256 uses `sha256sum`, falling back to
+`shasum -a 256` on macOS. PSScriptAnalyzer uses the same Gallery package
+through PowerShell 7.6 LTS or newer on every platform. Elsewhere the scripts
+stop and name the missing `[sha256]` entry.
+
+The release workflow builds `modern-tara-<target>.zip` for
+`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin` (Apple Silicon, `macos-15`) and
+`x86_64-apple-darwin` (Intel, `macos-15-intel`). See the
+[GitHub runner labels](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+macOS packages start with the first release containing this change;
+v0.9.1 has only Windows/Linux packages. Keep the whole unpacked folder
+together and put a symlink to `modern-tara` in `~/.local/bin` on macOS,
+with that directory on PATH. The default build cache is
+`~/Library/Caches/modern-tara/cache` and the hook log is
+`~/Library/Caches/modern-tara/hook.log`; `MODERN_TARA_CACHE` and
+`MODERN_TARA_HOOK_LOG` override them.
 
 To move a pin: edit `tools.toml` (and, for npm, the exact versions in
 `js/package.json`, then `npm install` in `js/`), check the rule names (the old
@@ -1704,6 +1722,12 @@ stylelint-plugin-use-baseline 1.5.0 and Node ^22.22.2, ^24.15 or 26+), and raise
 `src/pins.rs` when a new stable ships.
 
 ## GitHub Action
+
+`runner.os` and `runner.arch` select the zip: Windows/Linux X64 or macOS
+ARM64/X64. Unsupported combinations stop with exit 2 before downloading.
+Every zip uses the same SHA-256 and build provenance verification. macOS
+needs an action and CLI release containing this change; the v0.9.1 example
+below applies to Windows/Linux only.
 
 ```yaml
 permissions:

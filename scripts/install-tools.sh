@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the external tools modern-tara runs, at the exact versions in
-# tools.toml, for the current user only (Linux). Every download is checked
+# tools.toml, for the current user only (Linux and macOS). Every download is checked
 # against its SHA-256 in tools.toml. Safe to run again: a tool that is already
 # at its pinned version is left alone.
 #
@@ -93,7 +93,13 @@ install_release() {
   want="$(value sha256 "$asset")"
   [ -n "$want" ] || fail "tools.toml: [sha256] has no entry for $asset"
   curl -fsSL --retry 3 --connect-timeout 30 --max-time 600 -o "$tmp/$asset" "$url"
-  got="$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)"
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)"
+  elif command -v shasum >/dev/null 2>&1; then
+    got="$(shasum -a 256 "$tmp/$asset" | cut -d ' ' -f 1)"
+  else
+    fail "sha256sum or shasum is required to verify downloads"
+  fi
   [ "$got" = "$want" ] || fail "$asset: SHA-256 is $got, tools.toml expects $want"
   out="$tmp/$tool"
   mkdir -p "$out"
@@ -121,13 +127,18 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=aarch64 ;;
   *) fail "no release for $(uname -m)" ;;
 esac
+case "$(uname -s)" in
+  Linux) platform=unknown-linux-gnu ;;
+  Darwin) platform=apple-darwin ;;
+  *) fail "no release for $(uname -s)" ;;
+esac
 
 if wanted ruff; then
-  ruff_asset="ruff-$arch-unknown-linux-gnu.tar.gz"
+  ruff_asset="ruff-$arch-$platform.tar.gz"
   install_release ruff "$ruff_v" "https://github.com/astral-sh/ruff/releases/download/$ruff_v/$ruff_asset" "$ruff_asset"
 fi
 if wanted ast-grep; then
-  sg_asset="app-$arch-unknown-linux-gnu.zip"
+  sg_asset="app-$arch-$platform.zip"
   install_release ast-grep "$sg_v" "https://github.com/ast-grep/ast-grep/releases/download/$sg_v/$sg_asset" "$sg_asset"
 fi
 

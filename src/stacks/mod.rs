@@ -526,6 +526,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_cache_uses_library_caches() {
+        assert_eq!(os_cache_dir(), std::env::home_dir().map(|home| home.join("Library/Caches")));
+    }
+
+    #[test]
     fn cache_dir_is_stable_and_keyed() {
         let a = cache_dir(Path::new(r"C:\Repo"), "rust|");
         let b = cache_dir(Path::new("c:/repo"), "rust|");

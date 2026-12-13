@@ -68,6 +68,14 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             exe: modern-tara
+          # Standard Apple Silicon and Intel runners:
+          # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+          - target: aarch64-apple-darwin
+            os: macos-15
+            exe: modern-tara
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            exe: modern-tara
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -122,7 +130,14 @@ jobs:
           if ($broken.Count -gt 0) { throw "the zip's tools.toml cannot be read: $($broken -join '; ')" }
       - name: SHA-256 line
         shell: bash
-        run: (cd dist && sha256sum "modern-tara-$TARGET.zip" > "modern-tara-$TARGET.zip.sha256" && cat "modern-tara-$TARGET.zip.sha256")
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "modern-tara-$TARGET.zip" > "modern-tara-$TARGET.zip.sha256"
+          else
+            shasum -a 256 "modern-tara-$TARGET.zip" > "modern-tara-$TARGET.zip.sha256"
+          fi
+          cat "modern-tara-$TARGET.zip.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: modern-tara-${{ matrix.target }}
@@ -142,8 +157,8 @@ jobs:
       id-token: write
       attestations: write
     env:
-      # Every file a release has: the two zips and the SHA256SUMS that lists them.
-      EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip
+      # Every file a release has: the four zips and the SHA256SUMS that lists them.
+      EXPECTED_ASSETS: SHA256SUMS modern-tara-x86_64-pc-windows-msvc.zip modern-tara-x86_64-unknown-linux-gnu.zip modern-tara-aarch64-apple-darwin.zip modern-tara-x86_64-apple-darwin.zip
     steps:
       # The one place that compares a release's assets with EXPECTED_ASSETS: the two checks
       # below call this script with the name they give the release in their message. It
