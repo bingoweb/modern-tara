@@ -254,6 +254,7 @@ fn default_vars(work: &Work, repo: &Path) -> Vec<(String, String)> {
         ("MT_ALLOW_SKIPPED", String::new()),
         ("MT_ANNOTATIONS", "true".into()),
         ("MT_SARIF", String::new()),
+        ("MT_BASELINE", String::new()),
         ("MT_ALLOW_PRT", "false".into()),
         ("MT_TEST_EVENT", String::new()),
         ("MT_PR_BASE", String::new()),
@@ -1516,6 +1517,51 @@ fn sarif_input_requires_a_release_that_supports_it() {
 }
 
 #[test]
+fn baseline_input_compares_without_updating_and_installs_for_the_whole_repository() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit_file(&origin, "app.py", RED);
+    let path = origin.join("debt with spaces.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(["scan", "--repo"]).arg(&origin).arg("--baseline-write").arg(&path).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = fs::read(&path).unwrap();
+    let base = commit(&origin, "baseline");
+    commit_file(&origin, "README.md", "a change outside Python\n");
+    let run = scan(&work, &origin, &[("MT_BEFORE", &base), ("MT_BASELINE", path.to_str().unwrap())]);
+    assert_eq!(run.code, 0, "{}", run.out);
+    let doc = run.report.unwrap();
+    assert_eq!(doc["baseline"]["total_now"], doc["baseline"]["total_before"]);
+    assert_eq!(doc["baseline"]["regressions"], serde_json::json!([]));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(run.outputs.get("range.parts").map(String::as_str), Some("ast-grep,ruff,PSScriptAnalyzer,npm"), "{:?}", run.outputs);
+    assert_eq!(run.outputs.get("range.node").map(String::as_str), Some("true"));
+    let run = run_step(&work, SCAN, &origin, &[("MT_SCOPE", "HEAD..HEAD"), ("MT_BASELINE", path.to_str().unwrap()), ("MT_SARIF", path.to_str().unwrap())]);
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert_eq!(fs::read(path).unwrap(), bytes, "a colliding output must never remove the inventory");
+}
+
+#[test]
+fn baseline_input_requires_cli_support_even_without_annotations() {
+    assert!(available(), "these action tests need pwsh and git");
+    let work = Work::new();
+    let origin = work.path("origin");
+    init(&origin);
+    commit(&origin, "a");
+    let run = run_steps_with(
+        &work,
+        &[SCAN],
+        &origin,
+        &[("MT_EXE", "Invoke-Old"), ("MT_SCOPE", "HEAD..HEAD"), ("MT_ANNOTATIONS", "false"), ("MT_BASELINE", "debt.json")],
+        "function Invoke-Old { '  --format json|github'; $global:LASTEXITCODE = 0 }\n",
+    );
+    assert_eq!(run.code, 2, "{}", run.out);
+    assert!(run.out.contains("does not support --baseline"), "{}", run.out);
+    assert!(run.report.is_none());
+}
+
+#[test]
 fn a_failed_scan_is_exit_2() {
     if !available() {
         return;
@@ -1813,6 +1859,9 @@ fn range_and_json_in_args_are_refused_before_anything_runs() {
         "--format=github",
         "--sarif report.sarif",
         "--sarif=report.sarif",
+        "--baseline debt.json",
+        "--baseline=debt.json",
+        "--baseline-write debt.json",
     ] {
         let run = run_step(&work, CHOOSE, &origin, &[("MT_ARGS", args)]);
         assert_eq!(run.code, 2, "{args}: {}", run.out);

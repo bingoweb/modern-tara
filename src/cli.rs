@@ -8,7 +8,9 @@ use std::time::Duration;
 const SCAN_EXIT: &str = "exit: 0 no findings, 1 findings, 2 tool error or a bad command line (or a stack failed and nothing was found)
       with --gate: 1 only for high-confidence `modern` findings, 2 a stack failed, was skipped,
       left a touched file unscanned or had touched files --stacks left out (unless
-      --allow-skipped names it) and none was found";
+      --allow-skipped names it) and none was found
+      with --baseline: only regressions count; --gate counts only regressing pairs whose
+      high-confidence modern count also increased (existing debt passes)";
 
 /// The help of `hook`; its defaults are the constants `src/hook.rs` runs with.
 fn hook_help() -> String {
@@ -121,6 +123,12 @@ struct ScanArgs {
     /// Write a checked unified diff to FILE, or - for stdout (requires --format none)
     #[arg(long, value_name = "FILE")]
     patch: Option<PathBuf>,
+    /// Inventory all tracked files and write line-independent debt counts to this explicit path
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["baseline", "files"])]
+    baseline_write: Option<PathBuf>,
+    /// Compare all tracked files with this debt inventory (never updates it)
+    #[arg(long, value_name = "FILE", conflicts_with = "files")]
+    baseline: Option<PathBuf>,
     /// Stdout format; github emits annotations, sarif emits SARIF 2.1.0, none keeps stdout empty
     #[arg(long, value_enum, default_value = "json")]
     format: Format,
@@ -165,6 +173,8 @@ pub struct Opts {
     pub json_out: Option<PathBuf>,
     pub sarif_out: Option<PathBuf>,
     pub patch_out: Option<PathBuf>,
+    pub baseline_write: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
     pub format: Format,
     pub quiet: bool,
     pub git_safe: bool,
@@ -194,11 +204,13 @@ impl From<ScanArgs> for Opts {
             merge_base,
             staged: a.staged,
             files: a.files,
-            all_lines: a.all_lines,
+            all_lines: a.all_lines || a.baseline.is_some() || a.baseline_write.is_some(),
             stacks: a.stacks.map(|l| l.0),
             json_out: a.json,
             sarif_out: a.sarif,
             patch_out: a.patch,
+            baseline_write: a.baseline_write,
+            baseline: a.baseline,
             format: a.format,
             quiet: a.quiet,
             git_safe: a.git_safe,
@@ -280,12 +292,12 @@ pub fn parse(args: &[String]) -> Result<Command, clap::Error> {
             if scan.patch.as_deref() == Some(std::path::Path::new("-")) && scan.format != Format::None {
                 return Err(Cli::command().error(ErrorKind::ArgumentConflict, "--patch - requires --format none; use --json FILE for the report"));
             }
-            let outputs = [&scan.json, &scan.sarif, &scan.patch];
+            let outputs = [&scan.json, &scan.sarif, &scan.patch, &scan.baseline_write, &scan.baseline];
             for (i, path) in outputs.iter().enumerate() {
                 if let Some(path) = path
                     && outputs[..i].iter().any(|p| p.as_ref() == Some(path))
                 {
-                    return Err(Cli::command().error(ErrorKind::ArgumentConflict, "--json, --sarif and --patch must use distinct paths"));
+                    return Err(Cli::command().error(ErrorKind::ArgumentConflict, "report, patch and baseline must use distinct paths"));
                 }
             }
             Ok(Command::Scan(Box::new((*scan).into())))
@@ -369,6 +381,17 @@ mod tests {
         assert!(parsed(&["scan", "--patch", "-"]).is_err());
         assert!(parsed(&["scan", "--patch", "same", "--json", "same"]).is_err());
         assert!(parsed(&["scan", "--patch", "same", "--sarif", "same"]).is_err());
+    }
+
+    #[test]
+    fn baseline_options_imply_whole_files_and_reject_partial_or_aliased_inventories() {
+        for flag in ["--baseline", "--baseline-write"] {
+            assert!(scan(&["scan", flag, "debt.json"]).all_lines);
+            assert!(parsed(&["scan", flag, "debt.json", "--files", "a.py"]).is_err());
+            assert!(parsed(&["scan", flag, "debt.json", flag, "other.json"]).is_err());
+            assert!(parsed(&["scan", flag, "debt.json", "--json", "debt.json"]).is_err());
+        }
+        assert!(parsed(&["scan", "--baseline", "a", "--baseline-write", "b"]).is_err());
     }
 
     #[test]
