@@ -57,6 +57,44 @@ expires = "2027-03-01"
 
 SARIF parmak izi modern-tara'ya özgü sürümlü `partialFingerprints["modernTara/v1"]` alanındadır; GitHub'ın kendi hesapladığı `primaryLocationLineHash` alanını kullanmaz.
 
+## Depo geneli modernleşme borcu
+
+`scan --baseline-write FILE`, izlenen bütün dosyaların bütün satırlarını tarar
+ve etkin bulguları dil × kural × dosya başına JSON sayımları olarak yazar.
+Satır numarası içermez; sıralaması sabittir. Araç sürümü, UTC tarihi ve commit
+de kaydedilir. Varsayılan dosya yolu yoktur; açıkça verdiğiniz yol depo içinde
+de olabilir. Kaynak dosyalar değiştirilmez. Eksik taramadan baseline üretilmez
+(`--allow-skipped` verilse bile).
+
+```sh
+modern-tara scan --baseline-write ../debt.json --format none
+modern-tara scan --baseline ../debt.json --gate --json ../report.json
+```
+
+`--baseline FILE` aynı kapsamı yeniden tarar, sayısı artan kural/dosya çiftlerini
+`regressions`, azalanları `improved` olarak raporlar; dosyayı güncellemez.
+Waived bulgular sayılmaz. Silinen dosyalar iyileşmedir; Git'in tanıdığı yeniden
+adlandırmalarda eski sayımlar yeni yola taşınır. Baseline commit'i klonda bulunmalı
+(CI'da `fetch-depth: 0` kullanın). `--range` ile son revizyon, `--staged` ile indeks,
+diğer durumda izlenen dosyaların çalışma kopyası taranır; `--files` ile birleşmez.
+`--repo` alt klasör olsa da bütün depo taranır; izlenmeyen dosyalar dahil edilmez.
+
+Bu modda `--gate`, yalnız sayısı artan bir çiftte kesin `modern` sayısı da
+artmışsa 1 ile çıkar. Mevcut borç ve diğer artışlar kapıyı durdurmaz; diğer
+artışlar uyarıdır. `--gate` olmadan herhangi bir regresyon 1 ile çıkar.
+Regresyon yoksa 0; tarama hatası veya kapının kabul etmediği eksik kapsam varsa
+2 olur. Hem kapıyı durduran regresyon hem eksik tarama varsa mevcut sözleşmedeki
+gibi 1 önceliklidir. Baseline yazarken karşılaştırma yapılmaz, normal taramanın
+0/1/2 sözleşmesi geçerlidir; dosya bulgu nedeniyle 1 ile çıkılsa da üretilir.
+
+JSON raporunun `baseline: {file, total_before, total_now, regressions, improved}`
+alanı karşılaştırmayı, stderr'deki `debt: 12 → 9 (−3)` satırı toplam değişimi
+gösterir (`-q` ile kapanır). JSON/SARIF/GitHub biçimlerinde bütün etkin bulgular
+görünmeye devam eder; ek açıklama seviyeleri kapı kararından bağımsızdır.
+GitHub eylemine `with: { baseline: 'debt.json' }` verilebilir: tüm dillerin
+yardımcı araçlarını kurar ve yalnız karşılaştırır. Bu seçenekleri destekleyen
+CLI sürümü gerekir; yayımlanmış v0.9.1 paketi bunları içermez.
+
 ## Düzeltme yaması
 
 `--patch FILE`, yalnız değişen satırlardaki kesin ve istisna kapsamı dışındaki

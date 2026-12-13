@@ -6,6 +6,73 @@ newest stable release (STS included). Every tool runs on a temp copy
 (`<temp>/modern-tara-<pid>-<n>`, removed on exit); nothing is written into the
 scanned repository.
 
+## Whole-repository debt inventories
+
+Use the existing scan command with an explicit inventory path:
+
+```sh
+modern-tara scan --baseline-write ../debt.json --format none
+modern-tara scan --baseline ../debt.json --gate --json ../report.json
+```
+
+Both switches imply whole-file scanning of **all tracked files in the entire
+repository**, even when `--repo` names a subfolder. Untracked files are excluded.
+`--files` is incompatible with either switch; the switches are mutually exclusive.
+`--range A..B` or `A...B` inventories revision B, `--staged` inventories the index,
+and otherwise the tracked working-tree files are scanned. Waivers from that source
+apply before counting. `--stacks` still limits tools, with the usual skipped-stack
+gate rules, but writing an inventory requires a complete scan of all stacks;
+`--allow-skipped` cannot authorize an incomplete inventory. A failed inventory
+write leaves an existing inventory intact when the scan is incomplete.
+
+There is no default inventory path. Only `--baseline-write FILE` writes one;
+an explicitly requested path inside the repository is allowed. Paths are relative
+to the invoking process's working directory, as with `--json`. Parent directories
+must exist. Keep inventory, JSON, SARIF and patch paths distinct. Comparison reads
+the inventory from disk and never updates it. The source files are never edited.
+
+The inventory JSON has `schema_version: 1`, `version` (tool version), `date`
+(UTC YYYY-MM-DD), `commit` (the scanned revision, or HEAD for index/working-tree
+scans), and `counts`. Each count contains `stack`, `rule`, `file`, `count` and
+`high_modern` (the high-confidence modern subset). Entries sort by stack, rule,
+then repository-relative file path; no line numbers or messages are stored.
+Unchanged counts and metadata produce identical bytes. Working-tree/index edits
+are included in counts but do not change the recorded HEAD commit. Different
+tool/rule versions can change counts; use the same toolchain for comparisons.
+
+Comparison adds `baseline: {file, total_before, total_now, regressions, improved}`
+to the usual JSON report. Each changed pair has `stack`, `rule`, `file`, `before`,
+`now`, `delta` (absolute difference) and `gate` (whether it stops `--gate`).
+Totals include all active kinds and confidence levels, excluding waived findings.
+Only an increase in a pair's total is a regression; improvements in another file
+cannot offset it. A regression stops `--gate` only if that pair's `high_modern`
+count also increased. Existing debt passes. All other regressions are warnings.
+Deleted files improve; Git-detected renames carry their old counts to the new
+path, so a move alone cannot regress. The baseline commit must be available for
+rename detection; a missing commit is exit 2, with a shallow-clone hint. Files
+in skipped/failed stacks or explicitly unscanned files do not claim improvements;
+totals on an incomplete scan describe only observed findings (see scan warnings).
+
+With `--baseline`, exit 1 means any regression without `--gate`, or a qualifying
+high-confidence modern regression with `--gate`. Otherwise the existing exit
+contract applies: 2 for tool errors, and with `--gate` also unaccepted skipped,
+unscanned or excluded stacks; 0 otherwise. A qualifying regression takes precedence
+over an incomplete scan, as findings do in ordinary scans. Invalid/unreadable
+inventories and output failures are exit 2. `--baseline-write` uses ordinary
+scan exit codes (including 1 for existing findings); the inventory is still
+written after a complete scan that exits 1.
+
+stderr includes `debt: 12 → 9 (−3)` and lists regressing/improving pairs; `--quiet`
+suppresses this. Ordinary findings, upgrades, patches, SARIF and GitHub annotations
+remain available, including pre-existing debt. Annotation severity describes each
+finding independently of the baseline gate decision.
+
+For the composite action, set `baseline: debt.json` under `with` and checkout with
+`fetch-depth: 0`. The action installs tools for all stacks, compares against the
+event range's target revision and never refreshes the inventory. It rejects
+`--baseline` and `--baseline-write` in `args`; use the input. The selected CLI
+release must advertise `--baseline`; published v0.9.1 does not support it.
+
 ## What it runs, with your rights
 
 The Rust and C# stacks **build repository code** in the temp copy. That means

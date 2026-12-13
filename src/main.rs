@@ -10,6 +10,7 @@
 //! Findings that need a newer toolchain or pin are `needs-newer`, with the
 //! upgrade that unlocks them.
 
+mod baseline;
 mod change;
 mod cli;
 mod copy;
@@ -121,6 +122,13 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
     let scanned = run_scan(o)?;
     let extras = scanned.extras();
     let mut doc = report::document(VERSION, &scanned.repo, &scanned.describe, &scanned.reports, &scanned.findings, &extras);
+    if let Some(debt) = &scanned.baseline {
+        doc["baseline"] = debt.json.clone();
+    }
+    if let (Some(path), Some(snapshot)) = (&o.baseline_write, &scanned.snapshot) {
+        let text = serde_json::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
+        std::fs::write(path, format!("{text}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     if let (Some(path), Some(patch)) = (&o.patch_out, &scanned.patch) {
         doc["patch"] = patch.summary(path);
         if path == Path::new("-") {
@@ -148,9 +156,17 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
         }
     }
     let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let code = report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate);
+    let code = scanned.baseline.as_ref().map_or_else(
+        || report::exit_code(&scanned.findings, &scanned.reports, &scanned.left_out, o.gate),
+        |debt| {
+            if debt.fails(o.gate) { 1 } else { report::exit_code(&[], &scanned.reports, &scanned.left_out, o.gate) }
+        },
+    );
     if !o.quiet {
         note(&report::summary(&scanned.reports, &scanned.findings, &extras, total_ms, o.gate.then_some(code)));
+        if let Some(debt) = &scanned.baseline {
+            note(&debt.summary());
+        }
     }
     // After the report is out: at most once a day, cache folders of gone or long unused repositories go.
     stacks::prune_cache_daily();
@@ -161,6 +177,8 @@ fn scan(o: &cli::Opts) -> Result<i32, String> {
 /// findings on changed lines that no waiver covers, and what the report adds
 /// next to them.
 struct Scanned {
+    baseline: Option<baseline::Comparison>,
+    snapshot: Option<serde_json::Value>,
     sarif: Option<serde_json::Value>,
     patch: Option<patch::Patch>,
     /// The top level (or folder), with `/`.
@@ -199,7 +217,9 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         return Err(format!("{}: not a folder", dir.display()));
     }
     let mut change = build_change(o, &dir)?;
-    validate_patch_output(o, &change)?;
+    validate_outputs(o, &change)?;
+    let inventory = o.baseline.as_ref().map(|path| baseline::read(path)).transpose()?;
+    let renames = inventory.as_ref().map(|old| baseline::renames(&change, old)).transpose()?.unwrap_or_default();
     let config = load_config(o, &change)?;
     let mut waivers = config.waivers;
     let temp = copy::TempRoot::create()?;
@@ -269,6 +289,8 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         warnings.extend(patch.warnings());
     }
     let mut scanned = Scanned {
+        baseline: inventory.as_ref().zip(o.baseline.as_ref()).map(|(old, path)| baseline::compare(path, old, &findings, &renames, &reports, &excluded)),
+        snapshot: if o.baseline_write.is_some() { Some(baseline::snapshot(&change, &findings, &reports, &excluded)?) } else { None },
         patch,
         sarif: None,
         repo: change.root.to_string_lossy().replace('\\', "/"),
@@ -290,21 +312,22 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
 
 /// Explicit outputs may not alias one another; the patch must never replace
 /// an existing file in the scanned repository, including through a symlink.
-fn validate_patch_output(o: &cli::Opts, change: &Change) -> Result<(), String> {
-    let Some(patch) = &o.patch_out else { return Ok(()) };
+fn validate_outputs(o: &cli::Opts, change: &Change) -> Result<(), String> {
     let absolute = |path: &Path| std::path::absolute(path).map(|p| copy::real_path(&p)).map_err(|e| format!("{}: {e}", path.display()));
-    let paths = [&o.json_out, &o.sarif_out, &o.patch_out];
+    let paths = [&o.json_out, &o.sarif_out, &o.baseline_write, &o.baseline];
     let mut seen = BTreeSet::new();
-    for path in paths.into_iter().flatten().filter(|p| p.as_path() != Path::new("-")) {
+    for path in paths.into_iter().flatten().chain(o.patch_out.iter().filter(|p| p.as_path() != Path::new("-"))) {
         let resolved = absolute(path)?;
         let parent = resolved.parent().map(copy::real_path);
         let normalized = parent.as_ref().zip(resolved.file_name()).map_or_else(|| resolved.clone(), |(parent, name)| parent.join(name));
         let key = normalized.to_string_lossy().into_owned();
         if !seen.insert(if cfg!(windows) { change::fold_case(&key) } else { key }) {
-            return Err("--json, --sarif and --patch must use distinct paths".into());
+            return Err("report, patch and baseline must use distinct paths".into());
         }
     }
-    if patch != Path::new("-") {
+    if let Some(patch) = &o.patch_out
+        && patch != Path::new("-")
+    {
         let destination = absolute(patch)?;
         let root = copy::real_path(&change.root);
         if destination.starts_with(root) && destination.exists() {
@@ -427,6 +450,9 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         (None, _) => None,
     };
     let Some(top) = top else {
+        if o.baseline.is_some() || o.baseline_write.is_some() {
+            return Err("baseline needs a git repository".into());
+        }
         if !o.all_lines {
             return Err(format!("{} is not a git repository: use --files <f>... --all-lines (or --all-lines alone)", dir.display()));
         }
@@ -454,7 +480,8 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
     // `hook` read HEAD's state from its `git status` a moment ago.
     let has_head = || o.hook.as_ref().map_or_else(|| g.has_head(), |h| h.has_head);
     // `--files` paths are relative to --repo, which may be below the top level.
-    let prefix = change::strip_dir(&dir.to_string_lossy(), &top.to_string_lossy()).unwrap_or_default();
+    let debt = o.baseline.is_some() || o.baseline_write.is_some();
+    let prefix = if debt { String::new() } else { change::strip_dir(&dir.to_string_lossy(), &top.to_string_lossy()).unwrap_or_default() };
 
     let (source, base, target, mode) = if let Some((a, b)) = &o.range {
         let to = g.resolve(b)?;
@@ -486,6 +513,12 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
             Some(w) => w.clone(),
             // Tracked files are sources even under bin/ or target/; the work
             // tree adds untracked files that are not ignored (nor build output).
+            None if debt => match &change.source {
+                Source::Rev(g, rev) => g.ls_tree(rev)?,
+                Source::Index(g) => g.ls_index()?,
+                Source::WorkTree(g) => g.ls_index()?.into_iter().filter(|f| change.root.join(f).is_file()).collect(),
+                Source::Dir => unreachable!("baseline requires git"),
+            },
             None => change.listing()?.to_vec(),
         };
         list.into_iter().map(|f| (f, Lines::All)).collect()
