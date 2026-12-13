@@ -80,7 +80,7 @@ fn result(f: &Value, text: &BTreeMap<String, String>, rules: &mut BTreeMap<Strin
             "region": {"startLine": line, "startColumn": f["column"].as_u64().unwrap_or(1).max(1)},
         }}],
         "properties": properties,
-        "partialFingerprints": {"primaryLocationLineHash": fingerprint(rule, file, content.unwrap_or_else(|| f["message"].as_str().unwrap_or_default()))},
+        "partialFingerprints": {"modernTara/v1": fingerprint(rule, file, content.unwrap_or_else(|| f["message"].as_str().unwrap_or_default()))},
     });
     if let Some(reason) = f.pointer("/waiver/reason") {
         result["suppressions"] = json!([{"kind": "external", "justification": reason}]);
@@ -250,10 +250,8 @@ mod tests {
         let value = result(&waived, &text, &mut rules);
         let parsed: Value = serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
         assert_eq!(parsed["message"]["text"], f.message);
-        assert!(
-            parsed["partialFingerprints"]["primaryLocationLineHash"].as_str().is_some_and(|s| !s.is_empty()),
-            "GitHub only consumes primaryLocationLineHash"
-        );
+        assert!(parsed["partialFingerprints"]["modernTara/v1"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(parsed["partialFingerprints"].get("primaryLocationLineHash").is_none());
         assert_eq!(parsed["suppressions"], json!([{"kind": "external", "justification": "keep \"it\"\n\\"}]));
         assert_eq!(parsed["locations"][0]["physicalLocation"]["artifactLocation"], json!({"uri": "src/a%20%23%3F%25%C3%BC.py", "uriBaseId": "%SRCROOT%"}));
         assert_eq!(parsed["properties"], json!({"kind": "modern", "confidence": "high", "stack": "python", "source": "tool"}));
