@@ -663,9 +663,8 @@ the full `upgrade`. Waived findings remain in `results` with
 `suppressions: [{kind: "external", justification: reason}]`; they still do not
 count at the gate.
 
-`partialFingerprints["primaryLocationLineHash"]`, the key
-[GitHub consumes](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support#result-object),
-is a deterministic FNV-1a 64-bit hash
+`partialFingerprints["modernTara/v1"]` is modern-tara's versioned fingerprint,
+distinct from GitHub's own `primaryLocationLineHash`. It is a deterministic FNV-1a 64-bit hash
 of length-delimited UTF-8 fields: rule id, repository-relative path and the
 source line with leading/trailing whitespace trimmed (literal contents stay
 intact). The text comes from the scanned revision or index for `--range` or

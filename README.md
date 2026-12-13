@@ -55,6 +55,8 @@ reason = "ES modül dizisi bitene kadar CommonJS"
 expires = "2027-03-01"
 ```
 
+SARIF parmak izi modern-tara'ya özgü sürümlü `partialFingerprints["modernTara/v1"]` alanındadır; GitHub'ın kendi hesapladığı `primaryLocationLineHash` alanını kullanmaz.
+
 ## Commit öncesi kanca
 
 `scan --staged`, commit'e girecek satırları ve dosya içeriklerini git indeksinden okur; kısmen eklenmiş bir dosyanın çalışma kopyasındaki değişikliklerini taramaya katmaz. pre-commit framework için depoda iki kanca var: `modern-tara` tüm dilleri tarar; `modern-tara-fast`, derleme gerektiren Rust, C# ve Go'yu atlayıp Python, JS/TS, CSS ve PowerShell'i tarar. İkisi de `--gate` kullanır, yalnız ilgili kaynak ya da sürüm/yapılandırma dosyaları değiştiğinde çalışır ve `modern-tara`'nın PATH'te kurulu olduğunu varsayar. Kurulumdaki zip'i ve sabitlenmiş yardımcı araçlarını kullanırlar; kendileri araç kurmazlar.
