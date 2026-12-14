@@ -2,6 +2,26 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$holds = @{
+    typescript = @{
+        Major = 7
+        Reason = 'typescript-eslint peer range excludes 7'
+        Lift = {
+            $peer = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/typescript-eslint/latest' -TimeoutSec 30).peerDependencies.typescript
+            if ([string]::IsNullOrWhiteSpace($peer)) { throw 'No typescript-eslint TypeScript peer range returned' }
+            foreach ($bound in [regex]::Matches($peer, '<\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?')) {
+                $upper = [version]::new([int]$bound.Groups[1].Value, [int]$bound.Groups[2].Value, [int]$bound.Groups[3].Value)
+                if ($upper -le [version]'7.0.0') { return $false }
+            }
+            return $true
+        }
+    }
+    'eslint-plugin-unicorn' = @{
+        Major = 81
+        Reason = 'prefer-top-level-await is module-only from 81 (P-5)'
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 
 function Read-ToolPins([string]$Path) {
@@ -69,6 +89,14 @@ function Get-NpmLatest([string]$Name) {
 
 function Write-PinStatus([string]$Name, [string]$Pinned, [string]$Latest) {
     if ([string]::IsNullOrWhiteSpace($Latest)) { throw 'No latest version returned' }
+    if ($holds.ContainsKey($Name) -and ([semver]$Latest).Major -ge $holds[$Name].Major) {
+        $hold = $holds[$Name]
+        if (-not $hold.ContainsKey('Lift') -or -not (& $hold.Lift)) {
+            Write-Output "$Name $Pinned $Latest held ($($hold.Reason))"
+            return
+        }
+        Write-Output "$Name held, but the hold can be lifted"
+    }
     $status = if ($Pinned -eq $Latest) { 'ok' } else { 'outdated' }
     Write-Output "$Name $Pinned $Latest $status"
 }
@@ -88,9 +116,9 @@ foreach ($group in 'tools', 'npm') {
         $name = $entry.Key
         try {
             $latest = if ($group -eq 'tools') { Get-ToolLatest $name } else { Get-NpmLatest $name }
-            $line = Write-PinStatus $name $entry.Value $latest
-            Write-Output $line
-            if ($line.EndsWith(' outdated') -and $exitCode -eq 0) { $exitCode = 1 }
+            $lines = @(Write-PinStatus $name $entry.Value $latest)
+            Write-Output $lines
+            if ($lines[-1].EndsWith(' outdated') -and $exitCode -eq 0) { $exitCode = 1 }
         } catch {
             [Console]::Error.WriteLine("freshness: lookup failed for $($name): $_")
             $exitCode = 2
