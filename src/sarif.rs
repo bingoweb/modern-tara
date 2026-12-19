@@ -31,7 +31,7 @@ pub fn document(version: &str, change: &Change, stacks: &[StackReport], findings
         }
     }
     for stack in extras.excluded.keys() {
-        for file in change.files_with(crate::stacks::extensions(stack)) {
+        for file in change.files_of(stack) {
             notifications.push(notification(stack, Some(&file), "left out by --stacks", "warning"));
         }
     }
@@ -151,6 +151,8 @@ pub fn help_uri(stack: &str, source: &str, rule: &str) -> Option<String> {
     }
     let slug = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
     match stack {
+        "cargo" => crate::stacks::cargo::RULES.iter().find(|(id, ..)| *id == rule).map(|(.., uri)| (*uri).to_string()),
+        "rust" if rule == "rustc::deprecated" => Some("https://doc.rust-lang.org/rustc/lints/listing/warn-by-default.html#deprecated".to_string()),
         "rust" => rule.strip_prefix("clippy::").filter(|r| slug(r)).map(|r| format!("https://rust-lang.github.io/rust-clippy/master/index.html#{r}")),
         "python" => {
             let name = match rule {

@@ -363,6 +363,8 @@ fn explain_rule_reuses_native_links_and_catalogue_messages() {
         ("UP004", "https://docs.astral.sh/ruff/rules/useless-object-inheritance/", "object"),
         ("modernize-use-nullptr", "https://clang.llvm.org/extra/clang-tidy/checks/modernize/use-nullptr.html", "nullptr"),
         ("clippy::manual_let_else", "https://rust-lang.github.io/rust-clippy/master/index.html#manual_let_else", "let ... else"),
+        ("rustc::deprecated", "https://doc.rust-lang.org/rustc/lints/listing/warn-by-default.html#deprecated", "#[deprecated]"),
+        ("cargo/resolver", "https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions", "resolver 3"),
         ("IDE0330", "https://learn.microsoft.com/en-us/dotnet/fundamentals/code-analysis/style-rules/ide0330", "System.Threading.Lock"),
         ("python-asyncio-gather", "https://github.com/bingoweb/modern-tara/blob/main/rules/python.yml", "TaskGroup"),
     ] {
@@ -372,6 +374,19 @@ fn explain_rule_reuses_native_links_and_catalogue_messages() {
         assert!(result["content"][0]["text"].as_str().unwrap().contains(text), "{result}");
     }
     assert_eq!(client.call(json!(3), "explain_rule", json!({"rule": "../missing"}))["isError"], true);
+    assert_eq!(client.close(), "");
+}
+
+/// The `cargo` stack builds nothing, so it belongs to the default set.
+#[test]
+fn cargo_files_are_scanned_by_default() {
+    let repo = Repo::new();
+    repo.write("Cargo.toml", "[package]\nname = \"a\"\nedition = \"2021\"\nrust-version = \"1.100\"\n\n[dev_dependencies]\n");
+    let mut client = Client::new(&repo, "120");
+    client.initialize("2025-11-25");
+    let result = client.call(json!(2), "scan", json!({"repo": repo.path(), "files": ["Cargo.toml"]}));
+    let rules: Vec<&str> = result["structuredContent"]["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
+    assert!(rules.contains(&"cargo/deprecated-key") && rules.contains(&"cargo/edition"), "{result}");
     assert_eq!(client.close(), "");
 }
 

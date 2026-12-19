@@ -295,7 +295,7 @@ fn tools() -> Vec<Value> {
             "stacks": stacks
         }
     });
-    let safety = "Runs on temporary copies; never writes to the repository. By default: Python, JS/TS, CSS, PowerShell and build-free ast-grep catalogues for Rust/Go/C#. Rust/C#/C++ build or compile repository code; Go may compile cgo, only with explicit stacks. Tools run with your user rights.";
+    let safety = "Runs on temporary copies; never writes to the repository. By default: Python, JS/TS, CSS, PowerShell, cargo's own files and build-free ast-grep catalogues for Rust/Go/C#. Rust/C#/C++ build or compile repository code; Go may compile cgo, only with explicit stacks. Tools run with your user rights.";
     [
         ("scan", format!("Scan changed lines and return a summary plus the JSON report (findings, upgrades, coverage). No gate. {safety}"), scan_schema.clone()),
         ("patch", format!("Return a verified unified diff for high-confidence modern findings, with patch coverage. Never applies it. {safety}"), scan_schema),
@@ -437,6 +437,7 @@ fn explain_rule(rule: &str) -> Result<(String, String), String> {
         "UP018" => "Use a literal instead of an unnecessary str, bytes, int or float constructor.",
         "UP035" => "Replace a deprecated typing import with its current equivalent.",
         "PTH118" => "Use pathlib.Path joins instead of os.path.join.",
+        "rustc::deprecated" => "Replace a call to an item its author marked #[deprecated]; the finding carries the author's note.",
         "clippy::manual_let_else" => "Use let ... else for a pattern match whose other branch exits.",
         "clippy::manual_is_multiple_of" => "Use is_multiple_of instead of a remainder comparison.",
         "PSAvoidUsingWMICmdlet" => "Use CIM cmdlets instead of deprecated WMI cmdlets.",
@@ -452,14 +453,15 @@ fn explain_rule(rule: &str) -> Result<(String, String), String> {
         "go/rangeint" => "Range over an integer instead of an index loop with a fixed upper bound.",
         _ => "",
     };
-    let csharp = stacks::csharp::STYLE
+    let own = stacks::csharp::STYLE
         .iter()
         .find(|(id, ..)| *id == rule)
         .map(|(_, description, _)| *description)
-        .or_else(|| stacks::csharp::ANALYZERS.iter().find(|(id, _)| *id == rule).map(|(_, description)| *description));
+        .or_else(|| stacks::csharp::ANALYZERS.iter().find(|(id, _)| *id == rule).map(|(_, description)| *description))
+        .or_else(|| stacks::cargo::RULES.iter().find(|(id, ..)| *id == rule).map(|(_, description, _)| *description));
     for stack in stacks::ALL {
         if let Some(uri) = sarif::help_uri(stack, "tool", rule) {
-            let description = csharp.filter(|_| stack == "csharp").unwrap_or(description);
+            let description = own.filter(|_| matches!(stack, "csharp" | "cargo")).unwrap_or(description);
             let text = if description.is_empty() {
                 format!("{stack} rule: {}. See the linked rule's rationale, examples and version requirements.", rule.replace(['_', '-'], " "))
             } else {
@@ -486,7 +488,7 @@ fn explain_rule(rule: &str) -> Result<(String, String), String> {
             "https://github.com/bingoweb/modern-tara/blob/main/docs/USAGE.md#stacks".into(),
         ));
     }
-    if let Some(description) = csharp {
+    if let Some(description) = own {
         return Ok((description.into(), "https://github.com/bingoweb/modern-tara/blob/main/docs/USAGE.md#stacks".into()));
     }
     // Ruff supplies the canonical slug and a short explanation for rule codes

@@ -299,6 +299,8 @@ mod tests {
             "rust-strip-unwrap-or-trim",
             "rust-oncelock-static-lazylock-captures",
             "rust-oncelock-static-lazylock-pub",
+            "rust-partial-cmp-unwrap",
+            "rust-cfg-if-macro",
         ];
         for id in low {
             assert!(rules.iter().any(|(r, c)| r == id && c == "low"), "{id} must be low");
@@ -658,6 +660,68 @@ pub fn pathed() -> u32 { *crate::PATHED.get_or_init(|| 7) }
         assert_eq!(high, low_pub);
         assert!(high.starts_with(&captures), "-captures carries the first utils of the other two:\n{captures}");
         assert!(captures.contains("may-capture:") && high.contains("other-use:"));
+    }
+
+    /// The whole-path forms only, and nothing in a file with its own item of that name.
+    #[test]
+    fn mem_size_of_rule_needs_the_full_path() {
+        let code = "use std::mem; use std::mem::size_of;
+pub fn f(v: &[u8]) -> usize {
+    std::mem::size_of::<u32>()
+        + core::mem::align_of::<u32>()
+        + ::std::mem::size_of_val(v)
+        + std::mem::align_of_val(&v)
+        + mem::size_of::<u8>()
+        + size_of::<u8>()
+        + v.iter().map(std::mem::size_of_val).sum::<usize>()
+        + std::mem::take(&mut 1)
+        + other::mem::size_of::<u8>()
+}
+";
+        let Some(found) = rust_matches(code) else { return };
+        assert_eq!(lines_of(&found, "rust-mem-size-of-prelude"), vec![3, 4, 5, 6, 9], "{found:?}");
+        for own in [
+            "fn size_of<T>() -> usize { 0 }",
+            "use own::bytes as size_of_val;",
+            "use own::size_of;",
+            "pub use own::{a, size_of};",
+            "use own::prelude::*;",
+            "use super::*;",
+            "fn g() { let size_of = 1; }",
+            "fn g(align_of: usize) {}",
+            "fn g() { h(|size_of| 1); }",
+        ] {
+            let found = rust_matches(&format!("{code}{own}\n")).unwrap();
+            assert_eq!(lines_of(&found, "rust-mem-size-of-prelude"), Vec::<u32>::new(), "{own}: {found:?}");
+        }
+        for harmless in [
+            "use std::{mem::{align_of}, fmt};",
+            "pub(crate) use std::mem::*;",
+            "mod tests { use super::*; }",
+            "use own::{a, b};",
+            "use core::mem::{\n    self, align_of,\n};",
+        ] {
+            let found = rust_matches(&format!("{code}{harmless}\n")).unwrap();
+            // A nested list is not looked into: no finding, rather than a wrong one.
+            let expected = if harmless.contains("{align_of}") { 0 } else { 5 };
+            assert_eq!(lines_of(&found, "rust-mem-size-of-prelude").len(), expected, "{harmless}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn partial_cmp_and_cfg_if_rules() {
+        let code = "pub fn f(a: &mut [f64]) -> Option<std::cmp::Ordering> {
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    a.sort_by(|x, y| x.partial_cmp(y).expect(\"no NaN\"));
+    a.sort_by(|x, y| x.total_cmp(y));
+    a[0].partial_cmp(&a[1])
+}
+cfg_if::cfg_if! { if #[cfg(unix)] { mod a; } }
+cfg_select! { unix => {} _ => {} }
+";
+        let Some(found) = rust_matches(code) else { return };
+        assert_eq!(lines_of(&found, "rust-partial-cmp-unwrap"), vec![2, 3], "{found:?}");
+        assert_eq!(lines_of(&found, "rust-cfg-if-macro"), vec![7], "{found:?}");
     }
 
     #[test]

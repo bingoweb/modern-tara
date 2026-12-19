@@ -242,6 +242,61 @@ fn deny_by_default_clippy_lint_is_not_a_build_error() {
     assert_eq!(code, 1, "{v}");
 }
 
+/// Only the touched crate is compiled: a broken crate next to it does not
+/// matter. `#[allow]` does not hide the `deprecated` call, which stays `low`.
+#[test]
+fn only_the_touched_crate_of_a_workspace_is_compiled() {
+    if !have_rust() {
+        return;
+    }
+    let code = "#[deprecated(note = \"use two\")]\npub fn one() -> u32 {\n    1\n}\n\n#[allow(deprecated)]\npub fn two() -> u32 {\n    one()\n}\n";
+    let (ma, mb) = (manifest("a", "2024", Some("1.100")), manifest("b", "2024", Some("1.100")));
+    let base = [
+        ("Cargo.toml", WORKSPACE),
+        ("a/Cargo.toml", &ma[..]),
+        ("a/src/lib.rs", TRIVIAL),
+        ("b/Cargo.toml", &mb[..]),
+        ("b/src/lib.rs", "pub fn broken() -> u32 {\n    \"no\"\n}\n"),
+    ];
+    let r = repo("ws-narrow", &base, &[("a/src/lib.rs", code)]);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(stack(&v, "rust")["status"], "ok", "{v}");
+    assert!(stack(&v, "rust")["message"].as_str().unwrap().contains("only the touched crate(s) a."), "{v}");
+    let hits = findings(&v, "a/src/lib.rs", "rustc::deprecated");
+    assert_eq!(hits.len(), 1, "{v}");
+    assert_eq!((hits[0]["line"].as_u64(), hits[0]["confidence"].as_str()), (Some(8), Some("low")), "{v}");
+    assert!(hits[0]["message"].as_str().unwrap().contains("use two"), "{v}");
+    assert_eq!(code, 0, "{v}");
+}
+
+/// A crate that builds only with the features another member turns on in a
+/// shared dependency is checked with the whole workspace, as before.
+#[test]
+fn a_crate_that_does_not_build_alone_is_checked_with_its_workspace() {
+    if !have_rust() {
+        return;
+    }
+    let workspace = "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n";
+    let ma = format!("{}[dependencies]\nc = {{ path = \"../c\" }}\n", manifest("a", "2024", Some("1.100")));
+    let mb = format!("{}[dependencies]\nc = {{ path = \"../c\", features = [\"x\"] }}\n", manifest("b", "2024", Some("1.100")));
+    let mc = format!("{}[features]\nx = []\n", manifest("c", "2024", Some("1.100")));
+    let base = [
+        ("Cargo.toml", workspace),
+        ("a/Cargo.toml", &ma[..]),
+        ("a/src/lib.rs", TRIVIAL),
+        ("b/Cargo.toml", &mb[..]),
+        ("b/src/lib.rs", TRIVIAL),
+        ("c/Cargo.toml", &mc[..]),
+        ("c/src/lib.rs", "#[cfg(feature = \"x\")]\npub fn gated() -> u32 {\n    1\n}\n"),
+    ];
+    let code = "pub fn one(o: Option<u32>) -> u32 {\n    o.map(|v| v + c::gated()).unwrap_or(0)\n}\n";
+    let r = repo("ws-fallback", &base, &[("a/src/lib.rs", code)]);
+    let (_, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(stack(&v, "rust")["status"], "ok", "{v}");
+    assert!(!stack(&v, "rust")["message"].as_str().unwrap_or_default().contains("only the touched"), "{v}");
+    assert_eq!(findings(&v, "a/src/lib.rs", "map_unwrap_or").len(), 1, "{v}");
+}
+
 /// A real compile error stays an error (exit 2, file unscanned).
 #[test]
 fn genuine_compile_error_stays_an_error() {

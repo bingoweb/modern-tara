@@ -463,3 +463,72 @@ rule:
 constraints:
   F:
     regex: "^(std::time::)?Duration::from_secs$"
+---
+id: rust-mem-size-of-prelude
+language: rust
+severity: info
+message: "`std::mem::size_of`, `size_of_val`, `align_of` and `align_of_val` are in the prelude since Rust 1.80: drop the path."
+metadata:
+  gate: rust-version
+  min: "1.80"
+  confidence: high
+# Not in a file where the bare name could be something else: an item, binding or
+# import of that name from elsewhere, or a glob import (it hides the prelude;
+# `super::*` in an inline module is this same file).
+rule:
+  pattern: $P
+  kind: scoped_identifier
+  regex: "^(::)?(std|core)::mem::(size|align)_of(_val)?$"
+  all:
+    - not: { inside: { kind: use_declaration, stopBy: end } }
+    - not:
+        inside:
+          kind: source_file
+          stopBy: end
+          has:
+            stopBy: end
+            any:
+              - any: [{ kind: function_item }, { kind: function_signature_item }]
+                has: { field: name, regex: "^(size|align)_of(_val)?$" }
+              - any: [{ kind: let_declaration }, { kind: let_condition }, { kind: parameter }]
+                has: { field: pattern, regex: "\\b(size|align)_of(_val)?\\b" }
+              - any: [{ kind: closure_parameters }, { kind: match_pattern }]
+                regex: "\\b(size|align)_of(_val)?\\b"
+              - kind: use_declaration
+                all:
+                  - regex: "\\b(size|align)_of(_val)?\\b|\\*"
+                  - not: { regex: "^(pub(\\([^)]*\\))? )?use (::)?(std|core|alloc)::[^{} ]*(;|\\{[^{}]*\\};)$" }
+                  - not: { regex: "^use super::\\*;$", inside: { kind: mod_item, stopBy: end } }
+              - kind: use_as_clause
+                has: { field: alias, regex: "^(size|align)_of(_val)?$" }
+transform:
+  NAME:
+    replace: { source: $P, replace: "^.*::", by: "" }
+fix: $NAME
+---
+id: rust-partial-cmp-unwrap
+language: rust
+severity: info
+message: "`a.partial_cmp(&b).unwrap()` panics on NaN: for floats use `a.total_cmp(&b)` (Rust 1.62), for types with a total order `a.cmp(&b)`."
+metadata:
+  gate: rust-version
+  min: "1.62"
+  confidence: low
+# Low: ast-grep cannot see the type, and total_cmp orders -0.0 before 0.0.
+rule:
+  any:
+    - pattern: $A.partial_cmp($B).unwrap()
+    - pattern: $A.partial_cmp($B).expect($$$)
+---
+id: rust-cfg-if-macro
+language: rust
+severity: info
+message: "`cfg_if!`: use `std::cfg_select!` (Rust 1.95), which needs no crate."
+metadata:
+  gate: rust-version
+  min: "1.95"
+  confidence: low
+# Low: the arms are written differently.
+rule:
+  kind: macro_invocation
+  has: { field: macro, regex: "^(cfg_if::)?cfg_if$" }

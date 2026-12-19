@@ -251,12 +251,11 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
         catalog_only: o.catalog_only,
     };
 
-    let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| l.iter().any(|x| x == s))).collect();
+    let selected: Vec<&'static str> = stacks::ALL.iter().copied().filter(|s| o.stacks.as_ref().is_none_or(|l| stacks::named(l, s))).collect();
     let excluded = excluded(&change, &selected);
     // Under --gate a touched stack left out stops the gate, unless --allow-skipped names it.
-    let left_out: report::NoStack = excluded.iter().filter(|(s, _)| !o.allow_skipped.contains(*s)).map(|(s, n)| (s.clone(), *n)).collect();
-    let work: Vec<(&'static str, Vec<String>)> =
-        selected.into_iter().map(|s| (s, change.files_with(stacks::extensions(s)))).filter(|(_, f)| !f.is_empty()).collect();
+    let left_out: report::NoStack = excluded.iter().filter(|(s, _)| !stacks::named(&o.allow_skipped, s)).map(|(s, n)| (s.clone(), *n)).collect();
+    let work: Vec<(&'static str, Vec<String>)> = selected.into_iter().map(|s| (s, change.files_of(s))).filter(|(_, f)| !f.is_empty()).collect();
 
     let mut reports: Vec<StackReport> = std::thread::scope(|scope| {
         let handles: Vec<_> = work
@@ -373,7 +372,7 @@ fn not_copied(change: &Change, reports: &mut [StackReport], touched: &[String], 
     }
     not_copied.extend(change.unholdable.iter().map(|(f, why)| (f.clone(), why.clone())));
     for r in reports {
-        r.allowed = allow_skipped.iter().any(|s| s == r.stack);
+        r.allowed = stacks::named(allow_skipped, r.stack);
         for f in r.files.clone() {
             if let Some(why) = not_copied.get(&f) {
                 r.unscanned(f, why.clone());
@@ -462,6 +461,7 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
         "powershell" => stacks::powershell::run(ctx, files),
         "go" => stacks::go::run(ctx, files),
         "cpp" => stacks::cpp::run(ctx, files),
+        "cargo" => stacks::cargo::run(ctx, files),
         _ => {
             let mut r = StackReport::new(stack, files.to_vec());
             r.fail(format!("internal error: no stack named {stack}"));

@@ -10,6 +10,7 @@ modern-tara bir değişikliğe bakar, hangi dillere dokunduğunu ve projenin sü
 |---|---|---|
 | C# / .NET | `dotnet format` (IDE ve CA kuralları) | `TargetFramework`, `LangVersion` |
 | Rust | `cargo clippy` (pedantic ve modern deyim kuralları) | `edition`, `rust-version` |
+| Cargo dosyaları (`cargo`) | yerleşik denetim, derleme yapmaz | `edition`, `rust-version`, `rust-toolchain.toml` |
 | Python | `ruff` (UP, FURB, PTH, SIM) | ruff yapılandırmasındaki `target-version`, sonra `requires-python`, Poetry `python`, `setup.cfg` `python_requires`, `.python-version` (ilk bulunan; ayrıntı `docs/USAGE.md`) |
 | JavaScript / TypeScript | ESLint, eslint-plugin-unicorn, typescript-eslint, es-x | `engines.node` |
 | PowerShell | PSScriptAnalyzer | betiği çalıştıran kabuk |
@@ -18,6 +19,18 @@ modern-tara bir değişikliğe bakar, hangi dillere dokunduğunu ve projenin sü
 | C / C++ (`cpp`) | `clang-tidy` (sabit modernleştirme listesi) | `compile_commands.json` `-std=`, ardından CMake, ardından Meson |
 
 Hiçbir kuralın yakalamadığı birkaç kalıp için ast-grep kuralları da var. Aynı işi daha kısa yapan bir yapı varken uzun yazılmış kodu da gösterir; aracın kendi düzeltmesi güvenli değilse bunu yalnızca uyarı olarak yazar.
+
+Rust taraması bir çalışma alanında (workspace) yalnız değişen crate'leri
+denetler; başka bir üye sonucu etkileyebilecekse çalışma alanının tamamına
+döner.
+
+`cargo` yığını `Cargo.toml`, `.cargo/config.toml` ve `rust-toolchain.toml`
+dosyalarına bakar: eski edition ve resolver, eksik `rust-version`, edition
+2024'ün artık kabul etmediği anahtar adları, işini standart kütüphanenin
+yaptığı `lazy_static` ve `atty` gibi bağımlılıklar, bugün zaten varsayılan
+olan ayarlar. Yalnız kabul edilmeyen anahtar adları kesin bulgudur ve
+`--patch` ile düzeltilir; diğerleri uyarıdır. `--stacks rust` bu dosyaları
+da kapsar. v0.11.0 ve sonrası sürümlerde kullanılabilir.
 
 C/C++ yığını `.c .h .cc .cpp .cxx .hh .hpp .hxx` dosyalarını tarar.
 Doğrudan derleme kaydı dili belirtmiyorsa `.h` C, `.hh .hpp .hxx`
@@ -156,7 +169,7 @@ modern-tara scan --staged --gate --format none
 
 C/C++ (`cpp`) derleme veritabanına ve birden çok standart geçişine bağlı olduğu için bu kancada çalışmaz; `scan` ile taranır.
 
-Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS, Python, Rust (.rs), Go (.go) ya da C# (.cs) dosyasına dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# için kancada yalnız o dilin ast-grep katalog kuralları çalışır; clippy, go vet/fix ve dotnet format çağrılmaz. Tam tarama `scan` komutundadır. Sürüm sabitleri (edition/rust-version, go.mod `go` satırı, TargetFramework/LangVersion) derleme yapmadan okunur; sabiti okunamayan kurallar atlanır. PowerShell kesin `modern` bulgu vermediği için (WMI kuralının güven düzeyi düşük, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (deponun dosya listesini yalnız JavaScript/TypeScript ve CSS taramaları, yapılandırma dosyalarını bulmak için okur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
+Claude Code'da bir dosya düzenlendiği anda o dosyanın değişen satırlarına bakılsın diye `modern-tara hook` komutunu ekledim. `PostToolUse` kancası olarak çalışır: Claude Code'un gönderdiği JSON'u stdin'den okur; `Edit`, `Write` ya da `MultiEdit` bir JavaScript/TypeScript, CSS, Python, Rust (.rs), Go (.go), C# (.cs) dosyasına ya da Cargo'nun kendi dosyalarından birine dokunduysa ve dosya bir git deposundaysa, yalnız o dosyanın HEAD'e göre değişen satırlarını tarar (git'in henüz izlemediği yeni bir dosyanın tamamını). Kesin `modern` bulgu varsa bunları tek bir JSON nesnesiyle `additionalContext` olarak geri verir, yoksa hiçbir şey yazmaz. Rust, Go ve C# için kancada yalnız o dilin ast-grep katalog kuralları çalışır; clippy, go vet/fix ve dotnet format çağrılmaz. Tam tarama `scan` komutundadır. Sürüm sabitleri (edition/rust-version, go.mod `go` satırı, TargetFramework/LangVersion) derleme yapmadan okunur; sabiti okunamayan kurallar atlanır. PowerShell kesin `modern` bulgu vermediği için (WMI kuralının güven düzeyi düşük, sözdizimi denetimi `baseline`) her düzenlemede çalışmaz. Git'in yok saydığı dosyalara bakmaz; git'in izlemediği dosyalardan da `scan`'in hiç listelemediklerini (`node_modules`, `.venv` gibi bağımlılık klasörlerindekileri, `Cargo.toml` yanındaki `target` ile .NET projesinin `bin` ve `obj` klasörlerindekileri) atlar. Git'in izlediği bir dosya hangi klasörde olursa olsun `scan --gate`'teki gibi taranır. Hızlı kalsın diye değişen satırlar için git'e yalnız o dosyanın farkı sorulur (deponun dosya listesini yalnız JavaScript/TypeScript ve CSS taramaları, yapılandırma dosyalarını bulmak için okur) ve TypeScript tip bilgisi olmadan taranır: tip bilgisi isteyen typescript-eslint kuralları (`prefer-optional-chain`, `prefer-nullish-coalescing` gibi) kancada çalışmaz, `scan`'de çalışır. Depodaki `modern-tara.toml` istisnaları burada da geçerli.
 
 `~/.claude/settings.json` içinde:
 
@@ -187,7 +200,7 @@ Her tarama çağrısında `repo` mutlak bir Git çalışma ağacı yolu olmalı.
 `scan` ve `patch`, `range`, `staged`, `files`, `all_lines` ve `stacks`
 alır; `baseline_compare`, `repo`, `baseline` ve isteğe bağlı `stacks` alır.
 `stacks` bir dizi, örneğin `["python", "js"]`.
-Verilmezse Python, JS/TS, CSS, PowerShell ve Rust/Go/C#'ın yalnız derleme
+Verilmezse Python, JS/TS, CSS, PowerShell, `cargo` ve Rust/Go/C#'ın yalnız derleme
 yapmayan ast-grep katalogları çalışır; C/C++ atlanır. Rust, C#, C/C++ ve
 cgo kullanabilen Go'nun tam araçları ancak açıkça istenirse çalışır:
 `"stacks": ["rust"]` gibi. Bunlar geçici kopyada derleme yapabilir ve
@@ -280,10 +293,10 @@ steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     with:
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.10.0
+  - uses: bingoweb/modern-tara@v0.11.0
 ```
 
-Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.10.0` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
+Depoda yalnız en yeni beş kararlı sürüm tutuluyor; daha eski sürümler etiketleriyle birlikte siliniyor. Bu yüzden `@v0.11.0` gibi bir sabitleme eskidiğinde bir gün çalışmaz olur; sabitlemeyi zaman zaman daha yeni bir sürüme taşıyın.
 
 Eylem sürümü indirir; zip'in bu deponun release iş akışında, aynı etiket için ve GitHub'ın kendi çalıştırıcısında üretildiğini (attestation) ve SHA256'sını doğrular. Yalnız değişikliğin dokunduğu dillerin araçlarını kurar, olaya göre seçtiği aralığı `--gate` ile tarar ve özeti iş akışı sayfasına yazar. Varsayılan dala yapılan push `before..sha` ile, zorla yapılan (force) push ortak atadan bu yana taranır; başka bir dala ya da etikete yapılan push, o dalın varsayılan dala eklediği her şeyle taranır. Eylem bir sürüm etiketinin commit'ine de sabitlenebilir (`@<commit>`): sürüm o commit'in `Cargo.toml`'undan okunur ve zip'in tam o commit'ten üretildiği de denetlenir. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md#github-action).
 
@@ -304,7 +317,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.10.0
+  - uses: bingoweb/modern-tara@v0.11.0
     with:
       sarif: modern-tara.sarif
   - uses: github/codeql-action/upload-sarif@v4

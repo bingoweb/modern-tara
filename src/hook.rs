@@ -1,6 +1,6 @@
 //! `modern-tara hook`: a Claude Code `PostToolUse` hook. It reads the hook's
 //! JSON from stdin and, for an `Edit`, `Write` or `MultiEdit` of a js, css,
-//! python, Rust, Go or C# file in a git work tree, scans that file's changed
+//! python, Rust, Go, C# or cargo file in a git work tree, scans that file's changed
 //! lines against HEAD (an untracked file whole) with the repository's
 //! waivers, the way `scan` with no range does, but with git's status and
 //! diff asked about that one path, config files looked for in the folders
@@ -36,7 +36,7 @@ const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "MultiEdit"];
 
 /// Rust, Go and C# run only their catalogue, without building the project.
 /// PowerShell has no high-confidence `modern` construct to report.
-const FAST: [&str; 6] = ["js", "css", "python", "rust", "go", "csharp"];
+const FAST: [&str; 7] = ["js", "css", "python", "rust", "go", "csharp", "cargo"];
 
 /// The whole run's budget in seconds, unless `MODERN_TARA_HOOK_TIMEOUT` says otherwise.
 pub(crate) const DEFAULT_BUDGET_SECS: u64 = 15;
@@ -229,8 +229,8 @@ struct Edited {
 /// fails for another reason than "no work tree" is logged; one that refuses
 /// another user's repository is an error that says how to trust it.
 fn locate(file: &Path) -> Result<Option<Edited>, String> {
-    let name = file.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
-    let stacks = stacks::stacks_of(&name);
+    // The whole path: `.cargo/config.toml` is known by its folder.
+    let stacks = stacks::stacks_of(&file.to_string_lossy().replace('\\', "/"));
     if stacks.is_empty() || stacks.iter().any(|s| !FAST.contains(s)) || !file.is_file() {
         return Ok(None);
     }

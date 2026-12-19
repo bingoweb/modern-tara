@@ -322,9 +322,9 @@ impl Change {
         Ok(out)
     }
 
-    /// Changed files of one stack, by extension (lowercase, no dot).
-    pub fn files_with(&self, extensions: &[&str]) -> Vec<String> {
-        self.files.keys().filter(|p| extensions.contains(&extension(p).as_str())).cloned().collect()
+    /// Changed files of one stack.
+    pub fn files_of(&self, stack: &str) -> Vec<String> {
+        self.files.keys().filter(|p| crate::stacks::takes(stack, p)).cloned().collect()
     }
 
     /// Listing entries under `dir` ("" = root) passing `keep`.

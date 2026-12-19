@@ -2,6 +2,7 @@
 //! with findings; the caller filters them to changed lines.
 
 pub mod astgrep;
+pub mod cargo;
 pub mod cpp;
 pub mod csharp;
 pub mod go;
@@ -18,8 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const ALL: [&str; 8] = ["csharp", "rust", "python", "js", "css", "powershell", "go", "cpp"];
+pub const ALL: [&str; 9] = ["csharp", "rust", "python", "js", "css", "powershell", "go", "cpp", "cargo"];
 
+/// The extensions a stack takes; `cargo` takes files by name ([`cargo::takes`]).
 pub fn extensions(stack: &str) -> &'static [&'static str] {
     match stack {
         "csharp" => &["cs"],
@@ -35,11 +37,22 @@ pub fn extensions(stack: &str) -> &'static [&'static str] {
     }
 }
 
-/// The stacks whose extensions include `path`'s, in [`ALL`] order: none, one,
-/// or js and css for a component file (`.vue`, `.svelte`, `.astro`).
+/// Whether `stack` scans `path` (with `/`).
+pub fn takes(stack: &str, path: &str) -> bool {
+    if stack == "cargo" { cargo::takes(path) } else { extensions(stack).contains(&crate::change::extension(path).as_str()) }
+}
+
+/// The stacks that take `path`, in [`ALL`] order: none, one, or js and css
+/// for a component file (`.vue`, `.svelte`, `.astro`).
 pub fn stacks_of(path: &str) -> Vec<&'static str> {
-    let ext = crate::change::extension(path);
-    ALL.into_iter().filter(|s| extensions(s).contains(&ext.as_str())).collect()
+    ALL.into_iter().filter(|s| takes(s, path)).collect()
+}
+
+/// Whether a `--stacks` or `--allow-skipped` list names `stack`. `rust` names
+/// `cargo` as well: a list written before that stack existed keeps covering
+/// the whole Rust side of a change.
+pub fn named<S: AsRef<str>>(list: &[S], stack: &str) -> bool {
+    list.iter().any(|s| s.as_ref() == stack || (stack == "cargo" && s.as_ref() == "rust"))
 }
 
 /// What the tool behind a finding counts as a line break besides `\n` (each
@@ -382,6 +395,8 @@ mod tests {
             let build = [
                 "Cargo.toml",
                 "Cargo.lock",
+                ".cargo/config.toml",
+                ".cargo/config",
                 "clippy.toml",
                 ".clippy.toml",
                 "rust-toolchain",
@@ -443,6 +458,15 @@ mod tests {
                 assert_eq!(stacks_of(&format!("x.{e}")), want, "{e}");
             }
         }
+    }
+
+    /// Cargo's files are known by name, and a `rust` list covers them too.
+    #[test]
+    fn cargo_takes_files_by_name_and_comes_with_rust() {
+        assert_eq!((stacks_of("a/Cargo.toml"), stacks_of(".cargo/config.toml")), (vec!["cargo"], vec!["cargo"]));
+        assert!(stacks_of("pyproject.toml").is_empty() && extensions("cargo").is_empty());
+        assert!(named(&["rust"], "cargo") && named(&["cargo"], "cargo") && named(&["rust"], "rust"));
+        assert!(!named(&["cargo"], "rust") && !named(&["python"], "cargo") && !named::<&str>(&[], "cargo"));
     }
 
     #[test]

@@ -8,11 +8,13 @@ use crate::change::{self, Change};
 use crate::pins::{self, NEWEST_EDITION, NEWEST_RUST};
 use crate::proc::Cmd;
 use crate::report::{Confidence, Finding, Kind, StackReport, Upgrade};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 /// Passed with `--force-warn` (like `MODERN_EXTRA`, `SHORTENING`, `RAISED_ONLY` and
@@ -37,13 +39,12 @@ pub const WARN: [&str; 15] = [
 
 /// Further lints (default or pedantic) that point at a newer std API or
 /// language form. Every `manual_*` lint counts too.
-pub const MODERN_EXTRA: [&str; 38] = [
+pub const MODERN_EXTRA: [&str; 67] = [
     "map_unwrap_or",
     "option_map_or_none",
     "result_map_or_into_option",
     "legacy_numeric_constants",
     "io_other_error",
-    "from_iter_instead_of_collect",
     "iter_kv_map",
     "match_like_matches_macro",
     "mem_replace_with_default",
@@ -76,6 +77,36 @@ pub const MODERN_EXTRA: [&str; 38] = [
     "assigning_clones",
     "while_let_on_iterator",
     "obfuscated_if_else",
+    "chunks_exact_to_as_chunks",
+    "missing_const_for_thread_local",
+    "needless_borrows_for_generic_args",
+    "into_iter_on_ref",
+    "elidable_lifetime_names",
+    "needless_lifetimes",
+    "mem_replace_option_with_none",
+    "mem_replace_option_with_some",
+    "unnecessary_sort_by",
+    "drain_collect",
+    "deprecated_cfg_attr",
+    "from_str_radix_10",
+    "seek_from_current",
+    "seek_to_start_instead_of_rewind",
+    "str_split_at_newline",
+    "derivable_impls",
+    "is_digit_ascii_radix",
+    "bytes_nth",
+    "option_filter_map",
+    "result_filter_map",
+    "iter_filter_is_ok",
+    "iter_filter_is_some",
+    "iter_cloned_collect",
+    "needless_character_iteration",
+    "explicit_write",
+    "duration_subsec",
+    "ptr_eq",
+    "ptr_offset_with_cast",
+    "same_item_push",
+    "to_digit_is_some",
 ];
 
 /// Lints (default or pedantic) that turn long code into a shorter construct.
@@ -83,7 +114,7 @@ pub const MODERN_EXTRA: [&str; 38] = [
 /// `MachineApplicable` (see [`Hit::confidence`]). `manual_ok_or` and
 /// `iter_kv_map` belong here too but are already kept (`manual_*`, `MODERN_EXTRA`).
 /// `option_map_unit_fn` is left out: its fix is longer and clashes with `redundant_closure`.
-pub const SHORTENING: [&str; 13] = [
+pub const SHORTENING: [&str; 39] = [
     "filter_next",
     "map_clone",
     "explicit_counter_loop",
@@ -97,6 +128,32 @@ pub const SHORTENING: [&str; 13] = [
     "collapsible_else_if",
     "unnecessary_lazy_evaluations",
     "redundant_closure",
+    "redundant_closure_for_method_calls",
+    "needless_question_mark",
+    "bind_instead_of_map",
+    "map_identity",
+    "flat_map_identity",
+    "search_is_some",
+    "iter_skip_next",
+    "iter_next_slice",
+    "needless_bool_assign",
+    "single_element_loop",
+    "redundant_field_names",
+    "redundant_else",
+    "useless_format",
+    "trim_split_whitespace",
+    "for_kv_map",
+    "map_entry",
+    "extend_with_drain",
+    "explicit_auto_deref",
+    "map_all_any_identity",
+    "unnecessary_first_then_check",
+    "unnecessary_min_or_max",
+    "unnecessary_result_map_or_else",
+    "unnecessary_option_map_or_else",
+    "comparison_to_empty",
+    "needless_splitn",
+    "needless_late_init",
 ];
 
 /// Style lints that are only modern when the raised run alone reports them:
@@ -109,9 +166,14 @@ pub const RAISED_ONLY: [&str; 1] = ["collapsible_if"];
 /// dropped by `is_modern_lint`.
 pub const FORCE_GROUPS: [&str; 5] = ["pedantic", "style", "complexity", "perf", "suspicious"];
 
-/// The clippy lints the stack reports, as the `rules` of the JSON report.
+/// rustc's own `deprecated` lint: the item's note names its replacement.
+const DEPRECATED: &str = "rustc::deprecated";
+
+/// The lints the stack reports, as the `rules` of the JSON report.
 pub fn rule_ids() -> Vec<String> {
-    WARN.iter().chain(&MODERN_EXTRA).chain(&SHORTENING).chain(&RAISED_ONLY).chain(&["manual_*", "incompatible_msrv"]).map(|l| format!("clippy::{l}")).collect()
+    let clippy =
+        WARN.iter().chain(&MODERN_EXTRA).chain(&SHORTENING).chain(&RAISED_ONLY).chain(&["manual_*", "incompatible_msrv"]).map(|l| format!("clippy::{l}"));
+    clippy.chain([DEPRECATED.to_string()]).collect()
 }
 
 fn raised_only(name: &str) -> bool {
@@ -127,7 +189,8 @@ pub fn msrv_needed(message: &str) -> Option<String> {
 
 pub fn is_modern_lint(name: &str, message: &str) -> bool {
     let lint = name.trim_start_matches("clippy::");
-    lint.starts_with("manual_")
+    name == DEPRECATED
+        || lint.starts_with("manual_")
         || WARN.contains(&lint)
         || MODERN_EXTRA.contains(&lint)
         || SHORTENING.contains(&lint)
@@ -154,6 +217,7 @@ struct Workspace {
 struct CratePin {
     /// Repo-relative folder of its `Cargo.toml` ("" = repo root).
     dir: String,
+    name: Option<String>,
     edition: Option<String>,
     rust_version: Option<String>,
 }
@@ -168,7 +232,7 @@ impl Workspace {
             .filter(|c| c.dir.is_empty() || file.starts_with(&format!("{}/", c.dir)))
             .max_by_key(|c| c.dir.len())
             .cloned()
-            .unwrap_or_else(|| CratePin { dir: String::new(), edition: self.edition.clone(), rust_version: self.rust_version.clone() })
+            .unwrap_or_else(|| CratePin { dir: String::new(), name: None, edition: self.edition.clone(), rust_version: self.rust_version.clone() })
     }
 }
 
@@ -331,7 +395,16 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
     }
     let names = package_names(&base_copy, &sources);
     let cwd = change::safe_join(&base_copy, &ws.root).unwrap_or_else(|| base_copy.clone());
-    let base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false);
+    let mut packages = narrow(&base_copy, &sources, ws);
+    let mut base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false, &packages);
+    if !packages.is_empty() && base.as_ref().is_ok_and(|b| b.error.is_some()) {
+        // A crate may build only with the features the rest of the workspace turns on.
+        packages.clear();
+        base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false, &packages);
+    }
+    if !packages.is_empty() {
+        report.note(format!("{label}: clippy checked only the touched crate(s) {}.", packages.join(", ")));
+    }
     let unscanned = |report: &mut StackReport, why: &str| {
         for f in &ws.files {
             report.unscanned(f.clone(), format!("clippy did not finish in {label}: {why}"));
@@ -385,7 +458,7 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
             (true, false) => format!("edition {NEWEST_EDITION}"),
             _ => format!("rust-version {newest}"),
         };
-        match clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, true) {
+        match clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, true, &packages) {
             Ok(raised) if raised.error.is_none() => {
                 let mut added = 0usize;
                 for h in &raised.hits {
@@ -495,8 +568,10 @@ impl Hit {
     /// `HasPlaceholders`), is `low`. `allow_attributes` is always `low`: its
     /// `#[allow]` → `#[expect]` fix breaks `-D warnings` wherever a `cfg`
     /// (another target or feature) hides the code the lint would fire on.
+    /// `rustc::deprecated` is too: the replacement may need a newer Rust than
+    /// the crate's `rust-version`, which rustc does not look at.
     fn confidence(&self) -> Confidence {
-        let always_low = self.rule.trim_start_matches("clippy::") == "allow_attributes";
+        let always_low = ["clippy::allow_attributes", DEPRECATED].contains(&self.rule.as_str());
         if self.machine_applicable && !always_low { Confidence::High } else { Confidence::Low }
     }
 }
@@ -508,16 +583,87 @@ struct ClippyRun {
     error: Option<String>,
 }
 
-/// The arguments of `cargo clippy`. The raised run passes `--ignore-rust-version`:
+/// `#[path = ..]`, also inside a `cfg_attr` over several lines, and `include!`.
+static FOREIGN_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)#\s*!?\s*\[\s*path\b|cfg_attr.{0,400}?\bpath\s*=|\binclude\s*!").unwrap());
+
+/// The packages to name with `-p`: the touched crates, when the rest of a
+/// workspace cannot change what clippy sees in them; empty for `--workspace`.
+/// Every scan compiles the workspace's crates afresh (its copy is new), so
+/// leaving out the untouched ones is most of a large workspace's time.
+///
+/// The whole workspace is checked when another member could turn code on in
+/// a touched crate (it has `[features]` or an optional dependency) or compile
+/// one of its files as its own (`#[path]`, `include!`, a target `path` in
+/// another crate's folder, a crate inside another one's `src` or `examples`):
+/// a file must never go unseen without a word.
+fn narrow(copy: &Path, sources: &[String], ws: &Workspace) -> Vec<String> {
+    let crates: HashSet<&str> = sources.iter().filter(|s| change::file_name(s) == "Cargo.toml").map(|s| change::parent(s)).collect();
+    // A file is its nearest crate's, also where one crate lies inside another.
+    let owner = |file: &str| change::ancestors(change::parent(file)).into_iter().find(|d| crates.contains(d.as_str()));
+    let touched = |file: &str| owner(file).is_some_and(|d| ws.pins.iter().any(|c| c.dir == d));
+    let others: Vec<&String> = sources.iter().filter(|s| !touched(s)).collect();
+    if !others.iter().any(|s| change::file_name(s) == "Cargo.toml" && change::parent(s) != ws.root) {
+        return Vec::new();
+    }
+    let read = |file: &str| fs::read_to_string(copy.join(file));
+    let table = |file: &str| read(file).ok().and_then(|t| t.parse::<toml::Table>().ok());
+    let own_code_only = ws.pins.iter().all(|c| table(&change::join(&c.dir, "Cargo.toml")).is_some_and(|t| !t.contains_key("features") && !has_optional(&t)));
+    let reaches_in = |file: &str| match change::file_name(file) {
+        "Cargo.toml" => table(file).is_none_or(|t| {
+            let dir = change::parent(file);
+            let auto = ["src", "examples", "tests", "benches"].map(|d| format!("{}/", change::join(dir, d)));
+            ws.pins.iter().any(|c| auto.iter().any(|a| format!("{}/", c.dir).starts_with(a.as_str())))
+                || target_paths(&t).into_iter().any(|p| {
+                    let p = p.replace('\\', "/");
+                    p.contains("..") || Path::new(&p).is_absolute() || owner(&change::join(dir, p.trim_start_matches("./"))).is_none_or(|d| d != dir)
+                })
+        }),
+        name if change::extension(name) == "rs" => read(file).map_or(true, |t| FOREIGN_FILE.is_match(&t)),
+        _ => false,
+    };
+    if !own_code_only || others.iter().any(|s| reaches_in(s)) {
+        return Vec::new();
+    }
+    ws.pins.iter().map(|c| c.name.clone()).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// Whether a manifest has an optional dependency (a feature of its own name).
+fn has_optional(manifest: &toml::Table) -> bool {
+    let in_section = |section: &toml::Table| {
+        ["dependencies", "build-dependencies", "build_dependencies"]
+            .iter()
+            .filter_map(|k| section.get(*k)?.as_table())
+            .flat_map(toml::Table::values)
+            .any(|d| d.get("optional").and_then(toml::Value::as_bool) == Some(true))
+    };
+    in_section(manifest) || manifest.get("target").and_then(toml::Value::as_table).is_some_and(|t| t.values().filter_map(toml::Value::as_table).any(in_section))
+}
+
+/// The files a manifest names for its targets and its build script.
+fn target_paths(manifest: &toml::Table) -> Vec<&str> {
+    let mut paths: Vec<&str> = manifest.get("package").and_then(|p| p.get("build")).and_then(toml::Value::as_str).into_iter().collect();
+    for target in ["lib", "bin", "example", "test", "bench"].iter().filter_map(|k| manifest.get(*k)) {
+        let one_or_more = target.as_array().map_or_else(|| std::slice::from_ref(target), Vec::as_slice);
+        paths.extend(one_or_more.iter().filter_map(|t| t.get("path")?.as_str()));
+    }
+    paths
+}
+
+/// The arguments of `cargo clippy` over `packages` (empty: the workspace). The raised run passes `--ignore-rust-version`:
 /// its manifests name the newest Rust, which cargo refuses ("requires rustc
 /// 1.101") on an older toolchain. After `--`, `--force-warn` (stable) makes
 /// every lint we report show whatever `#[allow]`/`#[expect]` or `deny` says,
 /// and `--cap-lints warn` keeps a deny-by-default lint (clippy's `correctness`
 /// group, which `FORCE_GROUPS` leaves out) from becoming a build error that
 /// would leave the files unscanned. A real compile error stays an error.
-fn clippy_args(ignore_rust_version: bool) -> Vec<String> {
-    let mut args: Vec<String> =
-        ["clippy", "--message-format=json", "--workspace", "--all-targets", "--keep-going", "--color", "never"].map(String::from).into();
+fn clippy_args(ignore_rust_version: bool, packages: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["clippy", "--message-format=json", "--all-targets", "--keep-going", "--color", "never"].map(String::from).into();
+    if packages.is_empty() {
+        args.push("--workspace".into());
+    }
+    for package in packages {
+        args.extend(["-p".into(), package.clone()]);
+    }
     if ignore_rust_version {
         args.push("--ignore-rust-version".into());
     }
@@ -526,12 +672,21 @@ fn clippy_args(ignore_rust_version: bool) -> Vec<String> {
         args.push("--force-warn".into());
         args.push(format!("clippy::{lint}"));
     }
+    args.extend(["--force-warn", "deprecated"].map(String::from));
     args
 }
 
-fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: bool, ignore_rust_version: bool) -> Result<ClippyRun, String> {
+fn clippy_run(
+    ctx: &Ctx,
+    cargo: &Path,
+    cwd: &Path,
+    target_dir: &Path,
+    strip_cc: bool,
+    ignore_rust_version: bool,
+    packages: &[String],
+) -> Result<ClippyRun, String> {
     let mut cmd = Cmd::new(cargo)
-        .args(clippy_args(ignore_rust_version))
+        .args(clippy_args(ignore_rust_version, packages))
         .cwd(cwd)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
@@ -575,7 +730,8 @@ fn clippy_run(ctx: &Ctx, cargo: &Path, cwd: &Path, target_dir: &Path, strip_cc: 
                     }
                     continue;
                 }
-                if !code.starts_with("clippy::") || !(is_modern_lint(code, &text) || raised_only(code)) {
+                let code = if code == "deprecated" { DEPRECATED } else { code };
+                if !(code.starts_with("clippy::") || code == DEPRECATED) || !(is_modern_lint(code, &text) || raised_only(code)) {
                     continue;
                 }
                 if let Some((file, line, column)) = place {
@@ -673,7 +829,7 @@ fn locate(change: &Change, files: &[String]) -> (Vec<Workspace>, Vec<String>) {
         let crate_name = pins.name.clone().unwrap_or_else(|| crate_dir.clone());
         ws.crates.insert(crate_name, json!({"manifest": manifest, "edition": pins.edition, "rust-version": pins.rust_version}));
         if !ws.pins.iter().any(|c| c.dir == crate_dir) {
-            ws.pins.push(CratePin { dir: crate_dir.clone(), edition: pins.edition.clone(), rust_version: pins.rust_version.clone() });
+            ws.pins.push(CratePin { dir: crate_dir.clone(), name: pins.name.clone(), edition: pins.edition.clone(), rust_version: pins.rust_version.clone() });
         }
         // The oldest pins of the touched crates, for the report only.
         let edition = pins.edition.clone().unwrap_or_else(|| "2015".into());
@@ -892,6 +1048,80 @@ mod tests {
         assert!(r.contains("edition = \"2024\"") && r.contains("rust-version = \"1.100\""));
     }
 
+    /// Every lint named here is one the installed clippy knows, and named once.
+    #[test]
+    fn named_lints_exist_once() {
+        let out = crate::proc::which("clippy-driver", &[]).and_then(|driver| Cmd::new(&driver).args(["-W", "help"]).run().ok()).filter(crate::proc::Output::ok);
+        let Some(out) = out.map(|o| o.stdout_text()) else {
+            // The macOS jobs of ci.yml install the toolchain without clippy.
+            assert!(std::env::var_os("CI").is_none() || cfg!(target_os = "macos"), "clippy-driver does not run in CI");
+            return;
+        };
+        let known: HashSet<String> =
+            out.lines().filter_map(|l| l.trim().strip_prefix("clippy::")?.split_whitespace().next()).map(|l| l.replace('-', "_")).collect();
+        assert!(known.len() > 500, "{}", known.len());
+        let named: Vec<&str> = WARN.iter().chain(&MODERN_EXTRA).chain(&SHORTENING).chain(&RAISED_ONLY).copied().collect();
+        let unknown: Vec<&&str> = named.iter().filter(|l| !known.contains(**l)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(named.iter().collect::<HashSet<_>>().len(), named.len(), "a lint is named twice");
+    }
+
+    /// `narrow` on a copy with these files, `touched` the touched crates' folders.
+    fn narrowed(name: &str, files: &[(&str, &str)], touched: &[&str]) -> Vec<String> {
+        let copy = std::env::temp_dir().join(format!("mt-narrow-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&copy);
+        for (path, text) in files {
+            let path = copy.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let sources: Vec<String> = files.iter().map(|(p, _)| (*p).to_string()).collect();
+        let pins = touched.iter().map(|d| CratePin { dir: (*d).into(), name: Some(change::file_name(d).into()), edition: None, rust_version: None });
+        let ws = Workspace { root: String::new(), files: Vec::new(), edition: None, rust_version: None, crates: BTreeMap::new(), pins: pins.collect() };
+        let out = narrow(&copy, &sources, &ws);
+        let _ = fs::remove_dir_all(&copy);
+        out
+    }
+
+    /// Only the touched crates are checked, unless another member could turn
+    /// on code in one or compile one of its files.
+    #[test]
+    fn the_scan_narrows_to_touched_crates_only_when_it_misses_nothing() {
+        const NONE: [&str; 0] = [];
+        let root = ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+        let (a, b) = (("a/Cargo.toml", "[package]\nname = \"a\"\n"), ("b/Cargo.toml", "[package]\nname = \"b\"\n"));
+        let plain = ("b/src/lib.rs", "pub fn f() { let path = 1; drop(path); }\n");
+        assert_eq!(narrowed("plain", &[root, a, b, plain], &["a"]), ["a"]);
+        assert_eq!(narrowed("all", &[root, a, b, plain], &["a", "b"]), NONE, "every member is touched");
+        let feature = ("a/Cargo.toml", "[package]\nname = \"a\"\n[features]\nx = []\n");
+        assert_eq!(narrowed("feature", &[root, feature, b, plain], &["a"]), NONE);
+        let optional = ("a/Cargo.toml", "[package]\nname = \"a\"\n[target.'cfg(unix)'.dependencies]\nx = { version = \"1\", optional = true }\n");
+        assert_eq!(narrowed("optional", &[root, optional, b, plain], &["a"]), NONE);
+        for (i, code) in [
+            "#[path = \"../../a/src/x.rs\"]\nmod x;\n",
+            "#[cfg_attr(\n    unix,\n    path = \"../../a/src/x.rs\"\n)]\nmod x;\n",
+            "include!(\"../../a/src/x.rs\");\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(narrowed(&format!("code{i}"), &[root, a, b, ("b/src/lib.rs", code)], &["a"]), NONE, "{code}");
+        }
+        let target = ("b/Cargo.toml", "[package]\nname = \"b\"\n[[bin]]\nname = \"x\"\npath = \"../a/src/x.rs\"\n");
+        assert_eq!(narrowed("target", &[root, a, target, plain], &["a"]), NONE);
+        // A root package's target in a member's folder, with no `..` in its path.
+        let demo = ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n[package]\nname = \"r\"\n[[example]]\nname = \"d\"\npath = \"a/demo/main.rs\"\n");
+        assert_eq!(narrowed("demo", &[demo, a, b, plain], &["a"]), NONE);
+        let own = ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n[package]\nname = \"r\"\n[lib]\npath = \"./lib/r.rs\"\n");
+        assert_eq!(narrowed("own", &[own, a, b, plain], &["a"]), ["a"]);
+        // `examples/<name>/main.rs` is a target of the package around it, too.
+        let inside = ("examples/e/Cargo.toml", "[package]\nname = \"e\"\n");
+        assert_eq!(narrowed("inside", &[own, inside, b, plain], &["examples/e"]), NONE);
+        // A member inside the touched crate is still another crate.
+        let nested = ("a/in/Cargo.toml", "[package]\nname = \"in\"\n");
+        assert_eq!(narrowed("nested", &[root, a, nested, ("a/in/src/lib.rs", "#[path = \"../../src/x.rs\"]\nmod x;\n")], &["a"]), NONE);
+    }
+
     #[test]
     fn artifacts_matched_by_name() {
         let names = vec!["demo-tool".to_string(), "demo_tool".to_string()];
@@ -990,8 +1220,8 @@ mod tests {
 
     #[test]
     fn deny_by_default_lints_are_capped_and_only_the_raised_run_ignores_the_rust_version() {
-        let base = clippy_args(false);
-        let raised = clippy_args(true);
+        let base = clippy_args(false, &[]);
+        let raised = clippy_args(true, &["a".to_string()]);
         let after_dashes = |args: &[String]| args.iter().skip_while(|a| *a != "--").skip(1).take(2).cloned().collect::<Vec<_>>();
         assert_eq!(after_dashes(&base), ["--cap-lints", "warn"]);
         assert_eq!(after_dashes(&raised), ["--cap-lints", "warn"]);
@@ -1002,7 +1232,7 @@ mod tests {
     }
 
     fn crate_pin(dir: &str, edition: &str, rust_version: Option<&str>) -> CratePin {
-        CratePin { dir: dir.into(), edition: Some(edition.into()), rust_version: rust_version.map(String::from) }
+        CratePin { dir: dir.into(), name: None, edition: Some(edition.into()), rust_version: rust_version.map(String::from) }
     }
 
     fn workspace(pins: Vec<CratePin>) -> Workspace {

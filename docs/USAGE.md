@@ -126,7 +126,7 @@ How the tools end with the run:
 
 ```
 modern-tara scan [--repo <dir>] [--range <a>..<b> | <a>...<b> | --staged] [--files <f>...] [--all-lines]
-                 [--stacks csharp,rust,python,js,css,powershell,go,cpp] [--json <out.json>] [--sarif <out.sarif>]
+                 [--stacks csharp,rust,python,js,css,powershell,go,cpp,cargo] [--json <out.json>] [--sarif <out.sarif>]
                  [--format json|github|sarif|none] [--patch <FILE|->] [--quiet]
                  [--git-safe] [--timeout <seconds>] [--gate] [--allow-skipped <stack,...|all>]
                  [--waivers <file> | --no-waivers]
@@ -292,7 +292,8 @@ a package go cannot load or no GOOS and build-tag pass compiled, a file ESLint, 
 stylelint, @eslint/css or PSScriptAnalyzer could not parse (a fatal parse
 error is an unscanned file, never a clean one and never a finding; a missing
 module (`using module`) or type in PowerShell is only a note, and a file ruff
-cannot read, such as one that is not UTF-8, is unscanned), a file
+cannot read, such as one that is not UTF-8, is unscanned), a cargo file that
+is not valid TOML, a file
 over 8 MiB or unreadable, a file the temp copy cannot hold (see below), every
 file of a skipped stack, and the files of a workspace or project whose tool
 did not finish. A stack with touched files that `--stacks` left out stops
@@ -442,7 +443,7 @@ In the consuming repository's `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/bingoweb/modern-tara
-    rev: v0.10.0
+    rev: v0.11.0
     hooks:
       - id: modern-tara
 ```
@@ -452,13 +453,16 @@ Install the matching zip, then run `uvx pre-commit install` (or `pre-commit inst
 installed). Update the tag periodically: only the newest five stable
 releases and their tags are retained.
 
-Choose **one** hook. `modern-tara` scans all eight stacks. To avoid the
+Choose **one** hook. `modern-tara` scans all nine stacks. To avoid the
 Rust/C#/Go/C++ build and type-check passes, replace its id with
 `modern-tara-fast`, which runs:
 
 ```sh
 modern-tara scan --staged --gate --format none --stacks python,js,css,powershell --allow-skipped rust,csharp,go,cpp
 ```
+
+`rust` in `--stacks` and `--allow-skipped` also stands for `cargo` (cargo's own
+files), so a list written before that stack existed keeps its meaning.
 
 The fast hook explicitly accepts excluded Rust, C#, Go and C/C++ files, even in a
 mixed-language commit. Missing tools or unscanned files in the four selected
@@ -560,6 +564,8 @@ ends quietly:
   or C# (`.cs`) file. These three run only their own ast-grep catalogue
   (`rules/rust.yml`, `rules/go.yml`, `rules/csharp.yml`), without clippy,
   go vet/fix or dotnet format; the full scan remains in `scan`.
+  Cargo's own files (`Cargo.toml`, `.cargo/config.toml`, `rust-toolchain.toml`)
+  are scanned as in `scan`, because the `cargo` stack starts no tool.
   PowerShell has no high-confidence
   `modern` finding to report (`PSAvoidUsingWMICmdlet` is `low`,
   `PSUseCompatibleSyntax` is `baseline`), so its scan would only cost time;
@@ -742,7 +748,8 @@ against HEAD. Empty `stacks` is invalid. A relative `baseline` path resolves
 against `repo`; comparison never updates that file.
 
 When `stacks` is omitted, Python, JS/TS, CSS and PowerShell run normally,
-along with build-free Rust, Go and C# ast-grep catalogues. Native Clippy,
+along with the `cargo` stack and the build-free Rust, Go and C# ast-grep
+catalogues. Native Clippy,
 dotnet format, go vet/fix and clang-tidy do not run. C/C++ files are reported
 as excluded; Rust/Go/C# reports explicitly warn that only catalogue rules ran.
 The same choice is preserved during patch rechecking. Baseline comparisons
@@ -817,7 +824,7 @@ listener, MCP SDK or new runtime dependency is used.
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.10.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.11.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -879,7 +886,8 @@ job summaries are limited to five; JSON contains every group.
 
 `rules` lists the rule ids that ran, from the same constants the stack passes
 to its tool: ruff's `--select` codes, the clippy lints (`clippy::manual_*`
-stands for every `manual_*` lint), the IDE/CA/SYSLIB ids, the ESLint and
+stands for every `manual_*` lint) and `rustc::deprecated`, the `cargo/*` rules,
+the IDE/CA/SYSLIB ids, the ESLint and
 stylelint rules the generated configs turn on, the PSScriptAnalyzer rules,
 `go/<analyzer>` for `ANALYZERS`, and the stack's ast-grep catalogue rules
 (only when ast-grep ran). `allowed` is true when `--allow-skipped` names the
@@ -1050,7 +1058,7 @@ reason = "kiosk-only -webkit-text-size-adjust"
 | `rule` | required | the finding's `rule`, ASCII case-insensitive; or a prefix ending in `*` (`unicorn/prefer-*`), which then needs `stack`. A bare `*`, or `*` elsewhere, is refused |
 | `paths` | required | one or more globs ([`--files` syntax](#--files-patterns)) relative to the top level, `/` or `\`, a leading `./` dropped; `..` and absolute paths are refused; `**` waives the rule in the whole repository |
 | `reason` | required | why the old form stays; shown with every waived finding |
-| `stack` | optional | only findings of this stack (`csharp`, `rust`, `python`, `js`, `css`, `powershell`, `go`) |
+| `stack` | optional | only findings of this stack (`csharp`, `rust`, `python`, `js`, `css`, `powershell`, `go`, `cpp`, `cargo`) |
 | `card` | optional | the card or issue that removes the waiver |
 | `expires` | optional | `YYYY-MM-DD` (UTC); from the day after, the waiver is `expired` and waives nothing |
 
@@ -1150,7 +1158,7 @@ every clippy lint and every ESLint, stylelint and @eslint/css rule (see [JSON](#
 | stack | rules | `high` when | `low` otherwise |
 |---|---|---|---|
 | Python | ruff `PERF101 PERF102 PERF401 PERF403 C4 RUF005 RUF015 RUF017 PLR1714 PLR1730 PLR1733 PLR1736 FLY002` (and every other code) | the JSON record has a `fix` with `applicability: "safe"` | the fix is `unsafe` or `display`, or there is none (ruff makes a fix unsafe when a comment sits inside it) |
-| Rust | clippy `SHORTENING` in `src/stacks/rust.rs`: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, unnecessary_fold, iter_nth_zero, len_zero, single_char_pattern, implicit_clone, collapsible_else_if, unnecessary_lazy_evaluations, redundant_closure (and every other lint) | the message has a suggestion and every child span's `suggestion_applicability` is `"MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`), no suggestion at all, and `allow_attributes` always |
+| Rust | clippy `SHORTENING` in `src/stacks/rust.rs`, 39 lints: filter_next, map_clone, explicit_counter_loop, bool_comparison, needless_bool, len_zero, redundant_closure, needless_question_mark, bind_instead_of_map, search_is_some, map_entry, for_kv_map, … (and every other lint) | the message has a suggestion and every child span's `suggestion_applicability` is `"MachineApplicable"` | `MaybeIncorrect` and the rest (`explicit_counter_loop`), no suggestion at all, and `allow_attributes` and `rustc::deprecated` always |
 | C# | IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, CA1829 CA1865 CA1847 CA1858 CA1872 | always (Roslyn code fixes are mechanical) | - |
 | C# | CA1866 | never | always: its fix swaps a culture-aware string comparison for an ordinal char one (`"\u00ADabc".StartsWith("a")` is true, `StartsWith('a')` false) |
 | JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` and the rows below | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
@@ -1306,8 +1314,15 @@ line numbers.
 `[patch]` and `[replace]` paths outside it) are copied, together with any
 `clippy.toml` or `.clippy.toml` above a sub-workspace root, but `rust-toolchain*` is
 left out, so rustup never installs anything.
-The tool runs `cargo clippy --message-format=json --workspace --all-targets --keep-going -- --cap-lints warn --force-warn <groups and lints>`
-(`--workspace`: every member of a workspace whose root is also a package).
+The tool runs `cargo clippy --message-format=json --all-targets --keep-going <--workspace | -p <crate>...> -- --cap-lints warn --force-warn <groups and lints>`.
+In a workspace it names only the touched crates (`-p`), which is most of a large
+workspace's scan time, and `message` says which. It takes `--workspace` (every
+member, also where the root is a package itself) when leaving the others out
+could hide something: a touched crate has `[features]` or an optional
+dependency, which another member may turn on; another crate compiles a file
+that is not its own (`#[path]`, `include!`, a target `path` in another crate's
+folder, a crate inside another one's `src`, `examples`, `tests` or `benches`); or the
+touched crates do not build alone.
 `--cap-lints warn` keeps a deny-by-default lint (clippy's `correctness` group,
 for example `absurd_extreme_comparisons`) from becoming a build error: it is
 only a warning and the file is scanned. A real compile error is still an
@@ -1323,8 +1338,12 @@ own pins are in `crates`.
 It reports only modern-idiom lints: `WARN`, every `manual_*` lint,
 `MODERN_EXTRA` and `SHORTENING` in `src/stacks/rust.rs` (map_unwrap_or,
 io_other_error, legacy_numeric_constants, question_mark, ptr_as_ptr, …; the
-shortening lints are listed under [Shortening rules](#shortening-rules)), and
-any message that mentions stabilization or MSRV. A second copy gets `rust-version` raised to the
+shortening lints are listed under [Shortening rules](#shortening-rules)),
+any message that mentions stabilization or MSRV, and rustc's own `deprecated`
+lint as `rustc::deprecated`: a call to an item whose author marked it
+deprecated, with the note that names its replacement, also under
+`#[allow(deprecated)]`. It is always `low`, because the replacement may need a
+newer Rust than the crate's `rust-version`. A second copy gets `rust-version` raised to the
 newest Rust (the larger of the installed toolchain's version and `NEWEST_RUST`)
 and edition 2024 (if older), and clippy msrv is removed. That run passes
 `--ignore-rust-version` to cargo, because cargo refuses a `rust-version` above
@@ -1359,6 +1378,31 @@ the child environment on an `*-msvc` host. A `.rs` file that no `mod` declaratio
 reaches (a stray script next to `main.rs`) is not compiled by clippy, so only
 the ast-grep catalogue rules see it; the report does not list it as unscanned
 when a `Cargo.toml` is above it.
+
+**Cargo** (stack `cargo`: `Cargo.toml`, `.cargo/config.toml`, `.cargo/config`,
+`rust-toolchain.toml`, `rust-toolchain`). Available in v0.11.0 and newer. The
+files are parsed by modern-tara itself: nothing is built or started, so the
+stack takes milliseconds and also runs in the Claude Code hook and in the MCP
+server's default set. A file that is not valid TOML is unscanned (exit 2 under
+`--gate`). Pins: the manifest's `edition` and `rust-version`, inherited keys
+resolved. `rust` in `--stacks` or `--allow-skipped` covers this stack too.
+
+| rule | reports | confidence |
+|---|---|---|
+| `cargo/deprecated-key` | `[project]`, `dev_dependencies`, `build_dependencies`, `default_features`, `crate_type`, `proc_macro`: refused in edition 2024; `--patch` renames them, but not a table whose old name stands elsewhere in the file, such as in a second header | high (low when the new spelling is there as well) |
+| `cargo/edition` | an edition older than 2024 | low, `needs-newer` |
+| `cargo/rust-version` | a package without `rust-version` | low |
+| `cargo/resolver` | `resolver` 1 or 2, and a virtual workspace without one (it falls back to 1) | low; 1.84 |
+| `cargo/replace-table` | `[replace]` instead of `[patch]` | low |
+| `cargo/std-replaces-crate` | `lazy_static`, `once_cell` (1.80), `atty`, `is-terminal` (1.70), `num_cpus` (1.59), `fs2`, `fs4` (1.89), `memoffset` (1.77), `matches` (1.42), `static_assertions` (1.79), `async-trait` (1.75), `cfg-if` (1.95) | low |
+| `cargo/superseded-crate` | `tempdir`, `failure`, `ansi_term`, `dotenv`, `structopt`, `serde_yaml` | low |
+| `cargo/config-file-name` | `.cargo/config` without `.toml` | low |
+| `cargo/default-setting` | `registries.crates-io.protocol` (1.70) and `-fuse-ld=lld` on `x86_64-unknown-linux-gnu` (1.90), both the default now | low |
+| `cargo/toolchain` | the old file name `rust-toolchain`, and a pinned version older than the newest stable (`needs-newer`) | low |
+
+A rule with a version is `needs-newer` when the manifest's `rust-version` is
+older than it. A dependency inherited with `workspace = true` is judged once, in
+`[workspace.dependencies]`.
 
 **Python** (`.py .pyi .pyw`). Pins, in this order (the first that applies to the
 file wins; `pins.requires-python` in the JSON shows the one used):
@@ -1865,7 +1909,12 @@ code in another file (a body-less `mod x;`, `include!`), either of which
 may `.set()` it, one with a second `get_or_init`, and one used otherwise in
 the file, `&X` handed on or `.wait()`),
 `(std::time::)Duration::from_secs(x * 60 | 60 * x | x * 3600 | 3600 * x)` → `from_mins`/`from_hours` (1.91; no other `x * 60`;
-clippy's duration_suboptimal_units only fires on constants; high); Python
+clippy's duration_suboptimal_units only fires on constants; high),
+`std::mem::size_of`, `size_of_val`, `align_of`, `align_of_val` → the prelude
+name (1.80; high; not in a `use`, nor in a file where the bare name could be
+something else: an item, binding or foreign import of that name, a glob import),
+`a.partial_cmp(&b).unwrap()` → `total_cmp`/`cmp` (1.62, low), `cfg_if!` →
+`cfg_select!` (1.95, low); Python
 `asyncio.gather` → `TaskGroup` (3.11, low); JS/TS axios / node-fetch → global
 `fetch` (low); Go (`metadata.gate: go`, read from go.mod; a rule on
 `pkg.Name` text holds only in a file that imports the std package under its
@@ -2022,10 +2071,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.10.0
+  - uses: bingoweb/modern-tara@v0.11.0
 ```
 
-`@v0.10.0` runs release v0.10.0. `@<sha>`, the full 40-character id of a
+`@v0.11.0` runs release v0.11.0. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -2137,7 +2186,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.10.0
+      - uses: bingoweb/modern-tara@v0.11.0
         with:
           allow-pull-request-target: true
 ```
@@ -2227,7 +2276,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.10.0
+  - uses: bingoweb/modern-tara@v0.11.0
     with:
       sarif: modern-tara.sarif
   - uses: github/codeql-action/upload-sarif@v4
@@ -2284,7 +2333,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.10.0
+      - uses: bingoweb/modern-tara@v0.11.0
 ```
 
 If the file already exists, the command exits 2 without changing it; use
@@ -2300,6 +2349,9 @@ run, "warm" the second.
 | a .NET MCP server, a commit range | csharp | 6 | 31.5 s | 32.2 s |
 | a small Rust crate, `--files src/*.rs --all-lines` (fresh cache) | rust | 8 | 1.8 s | 1.5 s |
 | a Tauri app, last 5 `.rs` commits | rust | 5 | 129.8 s | 12.4 s |
+| a workspace of 17 manifests, one file of one crate (v0.11.0) | rust | 1 | 22.3 s | 2.2 s |
+| the same file with v0.10.0, which checked the whole workspace | rust | 1 | 21.6 s | 10.3 s |
+| the same workspace, every manifest | cargo | 17 | 0.1 s | 0.1 s |
 | a Python + JS app, 4 commits | python, js | 16 + 1 | 2.7 s | 2.8 s |
 | a Python + PowerShell tool, 10 commits | python, powershell | 2 + 2 | 11.9 s | 7.4 s |
 | a JS course repository, 10 commits (`--git-safe`) | js | 39 | 6.0 s | 5.9 s |
