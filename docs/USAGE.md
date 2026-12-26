@@ -454,7 +454,7 @@ In the consuming repository's `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/bingoweb/modern-tara
-    rev: v0.11.0
+    rev: v0.12.0
     hooks:
       - id: modern-tara
 ```
@@ -835,7 +835,7 @@ listener, MCP SDK or new runtime dependency is used.
 ## JSON
 
 ```json
-{ "tool": "modern-tara", "version": "0.11.0", "repo": "C:/...",
+{ "tool": "modern-tara", "version": "0.12.0", "repo": "C:/...",
   "change": { "mode": "range|staged|worktree|files", "from", "to", "all_lines", "files", "changed_lines", "git_safe",
               "merge_base", "unmatched": [] },
   "stacks": [ { "stack", "files": [], "pins": {}, "newest": {}, "tool": "ruff 0.17.6",
@@ -2110,10 +2110,10 @@ steps:
     with:
       go-version: "1.27.4"
       cache: false
-  - uses: bingoweb/modern-tara@v0.11.0
+  - uses: bingoweb/modern-tara@v0.12.0
 ```
 
-`@v0.11.0` runs release v0.11.0. `@<sha>`, the full 40-character id of a
+`@v0.12.0` runs release v0.12.0. `@<sha>`, the full 40-character id of a
 release tag's commit, runs the release that commit's `Cargo.toml` names and
 also checks that the release was built from that very commit
 (`--source-digest`, below); a commit that is not a release tag's commit fails
@@ -2225,7 +2225,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.11.0
+      - uses: bingoweb/modern-tara@v0.12.0
         with:
           allow-pull-request-target: true
 ```
@@ -2315,7 +2315,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: bingoweb/modern-tara@v0.11.0
+  - uses: bingoweb/modern-tara@v0.12.0
     with:
       sarif: modern-tara.sarif
   - uses: github/codeql-action/upload-sarif@v4
@@ -2372,7 +2372,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: bingoweb/modern-tara@v0.11.0
+      - uses: bingoweb/modern-tara@v0.12.0
 ```
 
 If the file already exists, the command exits 2 without changing it; use
