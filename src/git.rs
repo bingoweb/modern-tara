@@ -6,13 +6,11 @@
 //! removed, prefixes, colour, context, relative paths, external diffs and
 //! textconv are set on every diff command line.
 
+use crate::change::CASE_BLIND_PATHS;
 use crate::proc::{Cmd, Output};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// The empty tree, for diffs in a repository without commits.
-pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The oldest git modern-tara runs with: `rev-parse --end-of-options`
 /// ([`Git::resolve`], [`Git::request`]) came in git 2.30.
@@ -102,13 +100,11 @@ pub enum Top {
     Failed(String),
 }
 
+/// git's file mode of a symlink.
+const SYMLINK_MODE: &str = "120000";
+
 /// Options every diff gets, whatever the user's configuration says.
 const DIFF_FIXED: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-M", "--ignore-submodules"];
-
-/// Whether a path names its file in any letter case: on Windows and macOS,
-/// whose default file systems (NTFS, APFS) ignore case and where git sets
-/// `core.ignorecase`.
-const CASE_BLIND_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 
 impl Git {
     pub fn cmd(&self) -> Cmd {
@@ -149,6 +145,8 @@ impl Git {
     }
 
     /// The top level of the work tree containing `dir`, or `None` outside git.
+    /// A repository git cannot read (a broken config) is git's own error, not
+    /// a plain folder.
     /// With `safe`, `safe.directory` names the folder git will find (the
     /// nearest one holding `.git`): git compares it with the top level, so a
     /// subfolder would never be trusted.
@@ -156,7 +154,8 @@ impl Git {
         match Git::find_toplevel(exe, dir, safe)? {
             Top::Found(top) => Ok(Some(top)),
             Top::NotOwned => Err(format!("{}: owned by another user: pass --git-safe", dir.display())),
-            Top::Outside | Top::Failed(_) => Ok(None),
+            Top::Outside => Ok(None),
+            Top::Failed(why) => Err(format!("{}: git cannot read the repository: {why}", dir.display())),
         }
     }
 
@@ -177,6 +176,13 @@ impl Git {
         } else {
             Top::Failed(tail)
         })
+    }
+
+    /// The id of the empty tree, for diffs in a repository without commits: it
+    /// differs between SHA-1 and SHA-256 repositories.
+    pub fn empty_tree(&self) -> Result<String, String> {
+        let out = self.cmd().args(["hash-object", "-t", "tree", "--stdin"]).stdin(Vec::new()).run()?;
+        if out.ok() { Ok(out.stdout_text().trim().to_string()) } else { Err(format!("git hash-object failed: {}", out.tail(2))) }
     }
 
     pub fn has_head(&self) -> bool {
@@ -234,6 +240,16 @@ impl Git {
     fn list(&self, args: &[&str]) -> Result<Vec<String>, String> {
         let out = self.run(args)?;
         Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+    }
+
+    /// The symlinks of a commit, or of the index (`None`).
+    pub fn symlinks(&self, rev: Option<&str>) -> Result<HashSet<String>, String> {
+        let entries = match rev {
+            Some(rev) => self.list(&["ls-tree", "-r", "-z", "--full-tree", rev])?,
+            None => self.list(&["ls-files", "-z", "--cached", "--stage"])?,
+        };
+        // `<mode> <type> <id>\t<path>` and `<mode> <id> <stage>\t<path>`.
+        Ok(entries.iter().filter(|e| e.starts_with(SYMLINK_MODE)).filter_map(|e| e.split_once('\t')).map(|(_, path)| path.to_string()).collect())
     }
 
     pub fn ls_tree(&self, rev: &str) -> Result<Vec<String>, String> {
@@ -534,6 +550,8 @@ pub fn parse_numstat(bytes: &[u8]) -> (Vec<String>, Vec<(String, String)>) {
 pub fn parse_diff(text: &str) -> LineMap {
     let mut map: LineMap = BTreeMap::new();
     let mut current: Option<String> = None;
+    // A symlink's blob is the path it points to, no source code.
+    let mut symlink = false;
     let mut old_left: u64 = 0;
     let mut new_left: u64 = 0;
     let mut new_line: u32 = 0;
@@ -569,8 +587,11 @@ pub fn parse_diff(text: &str) -> LineMap {
         let line = raw.trim_suffix('\r');
         if line.starts_with("diff --git ") {
             current = None;
+            symlink = false;
+        } else if line.ends_with(SYMLINK_MODE) && ["new file mode ", "new mode ", "index "].iter().any(|p| line.starts_with(p)) {
+            symlink = true;
         } else if let Some(path) = line.strip_prefix("+++ ") {
-            current = diff_path(path);
+            current = diff_path(path).filter(|_| !symlink);
             if let Some(p) = &current {
                 map.entry(p.clone()).or_default();
             }
@@ -1108,5 +1129,18 @@ mod tests {
         assert_eq!(parse_hunk("@@ -10,0 +11,4 @@ ctx"), Some((0, 11, 4)));
         assert_eq!(parse_hunk("@@ -3,2 +2,0 @@"), Some((2, 2, 0)));
         assert_eq!(parse_hunk("@@ junk"), None);
+    }
+
+    #[test]
+    fn a_symlink_has_no_changed_lines() {
+        let hunk = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-old\n+new\n";
+        let lines = |head: &str| parse_diff(&format!("diff --git a/x.py b/x.py\n{head}\n{hunk}")).len();
+        assert_eq!(["index 1..2 120000", "new file mode 120000\nindex 0..2"].map(lines), [0, 0]);
+        assert_eq!(["index 1..2 100644", "new file mode 100644\nindex 0..2"].map(lines), [1, 1]);
+        // A link that becomes a file, then a file: the state does not leak.
+        let typed = format!(
+            "diff --git a/x.py b/x.py\ndeleted file mode 120000\n--- a/x.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\ndiff --git a/x.py b/x.py\nnew file mode 100644\n{hunk}"
+        );
+        assert_eq!(parse_diff(&typed).len(), 1);
     }
 }

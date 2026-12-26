@@ -700,3 +700,20 @@ fn powershell_file_the_copy_cannot_hold_is_unscanned() {
         assert_eq!(code, i32::from(high), "{v}");
     }
 }
+
+/// `MSBuild` names a file as the project spells it; the findings are git's file's.
+#[test]
+fn csharp_file_named_in_another_letter_case_keeps_its_findings() {
+    if !cfg!(windows) {
+        return;
+    }
+    let items = "<EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup><ItemGroup><Compile Include=\"SRC/Old.cs\" /></ItemGroup>";
+    let project = NET10_PROJECT.replacen("</PropertyGroup>", items, 1);
+    let r = repo("cs-casing", &[("App.csproj", &project), ("src/old.cs", &old_code("Old"))]);
+    let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "csharp", "--gate", "--quiet"]);
+    if usable(&v, "csharp").is_none() {
+        return;
+    }
+    assert!(has(&v, "src/old.cs", "CA1510"), "{v}");
+    assert_eq!(code, 1, "{v}");
+}

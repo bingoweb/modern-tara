@@ -147,12 +147,18 @@ Short forms: `-q` is `--quiet`, `-V` and the command `version` are
 | `--files f... --all-lines` | whole files (globs allowed, also outside git) | work tree / folder |
 | `--all-lines` alone | git: every tracked file and every untracked file that is not ignored; a plain folder: every file except under `.git`, `node_modules`, `target`, `bin` (but `src/bin`), `obj`, `.venv`, `__pycache__`, `dist`, `build` | as above |
 
-In a repository without a commit, `HEAD` is the empty tree. Two kinds of
+In a repository without a commit, `HEAD` is the empty tree (SHA-1 and SHA-256
+repositories alike). A repository git cannot read, such as one with a broken
+`.git/config`, is exit 2 with git's message, also with `--all-lines`. Two kinds of
 change have no lines to name, so a stack's file is then scanned **whole**: a
 file git compares as binary (UTF-16 with a BOM, NUL bytes, a `-diff` or
 `binary` attribute; `git diff --numstat` prints `-` `-` for it), and a file
 renamed into a stack (`git mv notes.txt tool.py`) from no stack or another
-one. A rename inside one stack adds only its changed lines. A binary file no
+one. A rename inside one stack adds only its changed lines. A symlink in git
+is no source file (its content is the path it points to) and is left out; its
+target is scanned under its own name. Named with `--files ... --all-lines` it is
+read through the link in the work tree; with `--staged` or `--range` it gives a
+warning, and exit 2 when nothing else is named. A binary file no
 stack takes is left out, as before.
 
 The user's git settings never shape the diff: `GIT_DIFF_OPTS` and
@@ -286,7 +292,8 @@ an exit 2 caused by stacks prints
 **No false green.** Under `--gate`, a stack that has at least one touched
 file and ends `skipped` (tool missing, `js/node_modules` missing) or leaves a
 touched file unscanned makes the exit 2. Unscanned means: a `.rs` file with
-no `Cargo.toml` above it (clippy never ran; catalogue rules only), a `.cs`
+no `Cargo.toml` above it, or one no clippy run compiled (no `mod` reaches it,
+or a feature or `cfg` leaves it out; catalogue rules only), a `.cs`
 file with no `.csproj` above it, a `.go` file with no `go.mod` above it or in
 a package go cannot load or no GOOS and build-tag pass compiled, a file ESLint, ruff,
 stylelint, @eslint/css or PSScriptAnalyzer could not parse (a fatal parse
@@ -296,7 +303,10 @@ cannot read, such as one that is not UTF-8, is unscanned), a cargo file that
 is not valid TOML, a file
 over 8 MiB or unreadable, a file the temp copy cannot hold (see below), every
 file of a skipped stack, and the files of a workspace or project whose tool
-did not finish. A stack with touched files that `--stacks` left out stops
+did not finish. A tool that ends well but prints something that is not its
+report is an error of its stack, never a clean result. Lines a `cfg` or an
+`#if` leaves out *inside* a compiled file are not known to be unchecked:
+the compilers do not say so. A stack with touched files that `--stacks` left out stops
 the gate the same way: its files were never scanned. `--allow-skipped
 <stack,...|all>` (every name is checked like `--stacks`, also next to `all`) accepts skipped,
 unscanned and left out for those stacks; it never accepts an `error`, which stays exit 2
@@ -330,7 +340,8 @@ CR, @eslint/css (CSSTree) at a lone CR and form feed, ESLint (acorn/espree,
 TypeScript) at a lone CR, U+2028 and U+2029, and Roslyn (`dotnet format`) also
 at U+0085. rustc, `go vet`, stylelint (PostCSS) and ast-grep (tree-sitter)
 count `\n` like git. Every tool counts `\r\n` once. `column` stays the tool's,
-counted from where the tool's line starts.
+counted from where the tool's line starts. A construct that spans several lines
+is reported when the line it starts on (the tool's own position) was changed.
 
 The summary counts findings per kind and confidence, per stack and in total:
 
@@ -1007,13 +1018,23 @@ the ESLint and /css configs set `linterOptions.noInlineConfig: true`, stylelint 
 with `ignoreDisables`, and clippy gets every reported lint (and the
 `pedantic`, `style`, `complexity`, `perf` and `suspicious` groups) as
 `--force-warn`, so `#[allow]`, `#[expect]` and `deny` do not change them.
+`--cap-lints` is always `warn`: `allow` in the `rustflags` of a repository's
+`.cargo/config.toml` (changed in the copy only), or in `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS` or
+`CARGO_TARGET_<triple>_RUSTFLAGS`, would turn every lint off. The other flags
+there stay, so a `--cfg` counts and `-D warnings` fails no build; only `-Z` flags
+in the variables are left out when the scan's toolchain is no nightly.
+`CLIPPY_CONF_DIR` is removed from clippy's environment.
 Waivers in `modern-tara.toml` are the only sanctioned suppression.
 PSScriptAnalyzer runs with `-IncludeSuppressed`, so `[SuppressMessageAttribute]`
 does not hide a finding either. `dotnet format` still honours the
 suppressions in the code: a `#pragma warning disable` or a
 `[SuppressMessage]` (also `[assembly: SuppressMessage]`, as in
 `GlobalSuppressions.cs`) hides the Roslyn findings (IDE, CA) it covers; only
-the ast-grep catalogue rules still see those lines. The project-level
+the ast-grep catalogue rules still see those lines. Generated code is left out
+by `dotnet format` in the same way: a file with an `<auto-generated>` header or
+a name such as `*.g.cs` or `*.Designer.cs`, which a report note lists, and one
+an `.editorconfig` marks `generated_code = true`. The project-level
 switches do not hide them: in the copy, `NoWarn`, `EnableNETAnalyzers=false`,
 `RunAnalyzers=false`, `WarningLevel` 0, a ruleset (`CodeAnalysisRuleSet`),
 `AnalysisLevel` `none` and a `dotnet_diagnostic.<id>.severity` in an
@@ -1374,10 +1395,26 @@ will not collapse an `if` whose block contains a comment. `CARGO_TARGET_DIR`
 is the [cache](#cache) folder for `fnv(repo|rust|workspace)`, with
 `CARGO_INCREMENTAL=0`. Local-crate artifacts older than the run are pruned,
 because each run's copy path makes a new hash. `CC` and `CXX` are removed from
-the child environment on an `*-msvc` host. A `.rs` file that no `mod` declaration
-reaches (a stray script next to `main.rs`) is not compiled by clippy, so only
-the ast-grep catalogue rules see it; the report does not list it as unscanned
-when a `Cargo.toml` is above it.
+the child environment on an `*-msvc` host. Every `.cargo/config.toml` above the
+workspace root is copied too.
+
+**Files the default build leaves out.** After the base run, rustc's dep-info
+files tell which sources were compiled. When a changed `.rs` file is not among
+them, clippy runs again over the crates the base run covered: with `--all-features` when one
+of them has features, then with `--target` for the other OS families the
+crates' `cfg`s speak of (Linux, macOS, Windows), as far as that target's
+standard library is installed (`rustup target add x86_64-unknown-linux-gnu`),
+without and with all features. Only findings on the files that were missing are
+taken from these runs, `message` names each run that helped, and the raised copy
+is checked the same way. An extra run that fails while files are still left is
+tried over the whole workspace (or only the touched crates) and
+then is no error (two features may exclude each other); the reason of a file it
+left out says so. No extra run starts for a file whose module name appears
+nowhere in the workspace. A file no run compiled (a stray script next to `main.rs`
+that no `mod` reaches, a `trybuild` case, code of an OS whose target is not
+installed) is unscanned, with the reason: exit 2 under `--gate` unless
+`--allow-skipped rust` accepts it. A `.rs` file that is only read with
+`include_str!` counts as compiled, because dep-info lists it as well.
 
 **Cargo** (stack `cargo`: `Cargo.toml`, `.cargo/config.toml`, `.cargo/config`,
 `rust-toolchain.toml`, `rust-toolchain`). Available in v0.11.0 and newer. The
@@ -1423,12 +1460,14 @@ file wins; `pins.requires-python` in the JSON shows the one used):
    python` (`^3.8`, `~3.9`, `~=3.9`, `>=3.8,<4.0`, `>=3.8 <4`, `3.11.*`, `3.11`,
    `^3.9 || ^3.11`, or `{ version = "..." }`; the lowest lower bound, and no pin
    when it has none, like `*` or `<4`); `setup.cfg` `[options] python_requires`;
-   `.python-version`.
+   `setup.py` `python_requires="..."` (a literal only, the file is not run);
+   `.python-version`. A specifier with only an upper bound (`<3.12`) is judged
+   on the newest Python it allows (3.11).
 3. otherwise unknown (assumed 3.15).
 
 `upgrade.pin` names the source: `ruff target-version` (with `to` like
-`py312`), `requires-python`, `poetry python`, `setup.cfg python_requires` or
-`.python-version` (the last four with `to` like `>=3.12`). The catalogue's
+`py312`), `requires-python`, `poetry python`, `setup.cfg python_requires`,
+`setup.py python_requires` or `.python-version` (all but the first with `to` like `>=3.12`). The catalogue's
 `asyncio.gather` rule uses the same pin; it reaches `.pyw` files and
 upper-case extensions too (`sgconfig.yml` `languageGlobs`: ast-grep alone
 would skip them without a word). A missing ast-grep, a missing

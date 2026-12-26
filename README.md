@@ -11,7 +11,7 @@ modern-tara bir değişikliğe bakar, hangi dillere dokunduğunu ve projenin sü
 | C# / .NET | `dotnet format` (IDE ve CA kuralları) | `TargetFramework`, `LangVersion` |
 | Rust | `cargo clippy` (pedantic ve modern deyim kuralları) | `edition`, `rust-version` |
 | Cargo dosyaları (`cargo`) | yerleşik denetim, derleme yapmaz | `edition`, `rust-version`, `rust-toolchain.toml` |
-| Python | `ruff` (UP, FURB, PTH, SIM) | ruff yapılandırmasındaki `target-version`, sonra `requires-python`, Poetry `python`, `setup.cfg` `python_requires`, `.python-version` (ilk bulunan; ayrıntı `docs/USAGE.md`) |
+| Python | `ruff` (UP, FURB, PTH, SIM) | ruff yapılandırmasındaki `target-version`, sonra `requires-python`, Poetry `python`, `setup.cfg` ve `setup.py` `python_requires`, `.python-version` (ilk bulunan; ayrıntı `docs/USAGE.md`) |
 | JavaScript / TypeScript | ESLint, eslint-plugin-unicorn, typescript-eslint, es-x | `engines.node` |
 | PowerShell | PSScriptAnalyzer | betiği çalıştıran kabuk |
 | CSS | stylelint, use-baseline, @eslint/css | `browserslist` |
@@ -65,7 +65,7 @@ modern-tara scan --repo . --range origin/main..HEAD --format sarif --json report
 modern-tara scan --repo . --range origin/main..HEAD --format github --sarif report.sarif
 ```
 
-`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
+`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa, Clippy onu hiç derlemediyse ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
 
 Kısa yazılışlar: `-q` (`--quiet`), `-V` ve `version` (`--version`), `-h` ve `help` (`--help`). Değer alan bir seçenek iki kez verilirse komut 2 ile çıkar; `--seçenek=değer` biçimi de kabul edilir.
 

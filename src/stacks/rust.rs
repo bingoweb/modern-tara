@@ -10,7 +10,7 @@ use crate::proc::Cmd;
 use crate::report::{Confidence, Finding, Kind, StackReport, Upgrade};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -331,9 +331,9 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
     }
     report.pin("workspaces", Value::Object(pin_json));
 
-    let strip_cc = host.ends_with("-msvc");
+    let clippy = Clippy { ctx, cargo: &cargo, rustc: &rustc, host: &host, nightly: toolchain.contains("nightly") || toolchain.contains("dev") };
     for (i, ws) in workspaces.iter().enumerate() {
-        run_workspace(ctx, &mut report, &cargo, ws, i, strip_cc, &newest);
+        run_workspace(&clippy, &mut report, ws, i, &newest);
     }
 
     catalogue(ctx, &mut report, files, &workspaces, &newest);
@@ -374,15 +374,16 @@ fn catalogue(ctx: &Ctx, report: &mut StackReport, files: &[String], workspaces: 
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one linear pipeline: copy, base run, raised run")]
-fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspace, index: usize, strip_cc: bool, newest: &str) {
+#[expect(clippy::too_many_lines, reason = "one linear pipeline: copy, base run, extra passes, raised run")]
+fn run_workspace(clippy: &Clippy, report: &mut StackReport, ws: &Workspace, index: usize, newest: &str) {
+    let ctx = clippy.ctx;
     let label = if ws.root.is_empty() { "." } else { ws.root.as_str() };
     let sources = copy_set(ctx.change, &ws.root);
     let target_dir = super::cache_dir(&ctx.change.root, &format!("rust|{}", ws.root));
     let _ = fs::create_dir_all(&target_dir);
     // Held while the folder is in use, so the cache pruning leaves it alone
     // (a second scan of the same workspace goes on without it: cargo locks too).
-    let _in_use = crate::copy::lock_file(&target_dir.join(super::CACHE_LOCK)).ok();
+    let in_use = crate::copy::lock_file(&target_dir.join(super::CACHE_LOCK)).ok();
     let _ = fs::write(target_dir.join(super::CACHE_SOURCE), format!("{}\n{}\n", ctx.change.root.display(), label));
     let started = SystemTime::now();
 
@@ -390,27 +391,27 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
         Ok(d) => d,
         Err(e) => return report.fail(e),
     };
-    if let Err(e) = ctx.change.materialize(&base_copy, &sources) {
+    if let Err(e) = ctx.change.materialize(&base_copy, &sources).and_then(|_| cap_configs_at_warn(&base_copy, &sources)) {
         return report.fail(e);
     }
     let names = package_names(&base_copy, &sources);
     let cwd = change::safe_join(&base_copy, &ws.root).unwrap_or_else(|| base_copy.clone());
-    let mut packages = narrow(&base_copy, &sources, ws);
-    let mut base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false, &packages);
-    if !packages.is_empty() && base.as_ref().is_ok_and(|b| b.error.is_some()) {
+    let mut pass = Pass { packages: narrow(&base_copy, &sources, ws), ..Pass::default() };
+    let mut base = clippy.run(&base_copy, &cwd, &target_dir, false, &pass);
+    if !pass.packages.is_empty() && base.as_ref().is_ok_and(|b| b.error.is_some()) {
         // A crate may build only with the features the rest of the workspace turns on.
-        packages.clear();
-        base = clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, false, &packages);
+        pass.packages.clear();
+        base = clippy.run(&base_copy, &cwd, &target_dir, false, &pass);
     }
-    if !packages.is_empty() {
-        report.note(format!("{label}: clippy checked only the touched crate(s) {}.", packages.join(", ")));
+    if !pass.packages.is_empty() {
+        report.note(format!("{label}: clippy checked only the touched crate(s) {}.", pass.packages.join(", ")));
     }
     let unscanned = |report: &mut StackReport, why: &str| {
         for f in &ws.files {
             report.unscanned(f.clone(), format!("clippy did not finish in {label}: {why}"));
         }
     };
-    let base = match base {
+    let mut base = match base {
         Ok(b) => b,
         Err(e) => {
             unscanned(report, &e);
@@ -421,17 +422,23 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
         unscanned(report, err);
         report.fail(format!("{label}: clippy did not finish: {err}"));
     }
+    // Every pass with the files it is there for; the base run is for all of them.
+    let mut passes: Vec<(Pass, Option<BTreeSet<String>>)> = vec![(pass.clone(), None)];
+    if base.error.is_none() {
+        let left = ws.files.iter().filter(|f| !base.compiled.contains(&path_key(f))).cloned().collect();
+        passes.extend(extra_passes(clippy, report, ws, (&mut base, &pass.packages), left, (&base_copy, &cwd, &target_dir), &sources));
+    }
     for mut fix in base.fixes {
-        fix.finding.file = change::join(&ws.root, &fix.finding.file);
+        fix.finding.file = ctx.change.listed_name(change::join(&ws.root, &fix.finding.file));
         for edit in &mut fix.edits {
-            edit.file = change::join(&ws.root, &edit.file);
+            edit.file = ctx.change.listed_name(change::join(&ws.root, &edit.file));
         }
         report.fixes.push(fix);
     }
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
     let confs = clippy_confs(&base_copy, &sources);
     for h in &base.hits {
-        let file = change::join(&ws.root, &h.file);
+        let file = ctx.change.listed_name(change::join(&ws.root, &h.file));
         seen.insert((file.clone(), h.line, h.rule.clone()));
         let own = Raise::of(ws, &file, &confs, newest);
         report.findings.extend(base_finding(h, file, &own));
@@ -446,7 +453,7 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
             Ok(d) => d,
             Err(e) => return report.fail(format!("{label}: raised copy: {e}")),
         };
-        if let Err(e) = ctx.change.materialize(&raised_copy, &sources) {
+        if let Err(e) = ctx.change.materialize(&raised_copy, &sources).and_then(|_| cap_configs_at_warn(&raised_copy, &sources)) {
             return report.fail(format!("{label}: raised copy: {e}"));
         }
         if let Err(e) = raise(&raised_copy, &sources, edition_old, rust_old, newest) {
@@ -458,48 +465,57 @@ fn run_workspace(ctx: &Ctx, report: &mut StackReport, cargo: &Path, ws: &Workspa
             (true, false) => format!("edition {NEWEST_EDITION}"),
             _ => format!("rust-version {newest}"),
         };
-        match clippy_run(ctx, cargo, &cwd, &target_dir, strip_cc, true, &packages) {
-            Ok(raised) if raised.error.is_none() => {
-                let mut added = 0usize;
-                for h in &raised.hits {
-                    let file = change::join(&ws.root, &h.file);
-                    if seen.contains(&(file.clone(), h.line, h.rule.clone())) {
-                        continue;
-                    }
-                    added += 1;
-                    let c = Raise::of(ws, &file, &confs, newest);
-                    let rust_upgrade = |note: String| Upgrade { pin: "rust-version".into(), from: c.rust_from(), to: newest.to_string(), note };
-                    let edition_upgrade = |note: String| Upgrade { pin: "edition".into(), from: c.edition_from(), to: NEWEST_EDITION.into(), note };
-                    let upgrade = if raised_only(&h.rule) {
-                        if c.edition_old || !c.rust_old() {
-                            edition_upgrade(format!(
-                                "let chains need edition 2024 and Rust 1.88+{}",
-                                if c.rv_old { format!("; also raise rust-version to 1.88+ (newest {newest})") } else { String::new() }
-                            ))
-                        } else {
-                            rust_upgrade("let chains need Rust 1.88+".into())
+        for (pass, only) in &passes {
+            let what = format!("{what}{}", pass.label());
+            match clippy.run(&raised_copy, &cwd, &target_dir, true, pass) {
+                Ok(raised) if raised.error.is_none() => {
+                    let mut added = 0usize;
+                    for h in &raised.hits {
+                        let file = ctx.change.listed_name(change::join(&ws.root, &h.file));
+                        if only.as_ref().is_some_and(|only| !only.contains(&file)) {
+                            continue;
                         }
-                    } else if c.rust_old() {
-                        rust_upgrade(if c.edition_old { format!("the raised run also used edition {NEWEST_EDITION}") } else { String::new() })
-                    } else {
-                        edition_upgrade(String::new())
-                    };
-                    report.findings.push(h.finding(file, Kind::NeedsNewer, Some(upgrade)));
+                        if seen.contains(&(file.clone(), h.line, h.rule.clone())) {
+                            continue;
+                        }
+                        added += 1;
+                        let c = Raise::of(ws, &file, &confs, newest);
+                        let rust_upgrade = |note: String| Upgrade { pin: "rust-version".into(), from: c.rust_from(), to: newest.to_string(), note };
+                        let edition_upgrade = |note: String| Upgrade { pin: "edition".into(), from: c.edition_from(), to: NEWEST_EDITION.into(), note };
+                        let upgrade = if raised_only(&h.rule) {
+                            if c.edition_old || !c.rust_old() {
+                                edition_upgrade(format!(
+                                    "let chains need edition 2024 and Rust 1.88+{}",
+                                    if c.rv_old { format!("; also raise rust-version to 1.88+ (newest {newest})") } else { String::new() }
+                                ))
+                            } else {
+                                rust_upgrade("let chains need Rust 1.88+".into())
+                            }
+                        } else if c.rust_old() {
+                            rust_upgrade(if c.edition_old { format!("the raised run also used edition {NEWEST_EDITION}") } else { String::new() })
+                        } else {
+                            edition_upgrade(String::new())
+                        };
+                        report.findings.push(h.finding(file, Kind::NeedsNewer, Some(upgrade)));
+                    }
+                    report.note(format!("{label}: raised copy ({what}) compiled; {added} clippy finding(s) appear only there (needs-newer)."));
                 }
-                report.note(format!("{label}: raised copy ({what}) compiled; {added} clippy finding(s) appear only there (needs-newer)."));
+                // The needs-newer check could not be made: a warning, not a note.
+                Ok(raised) => {
+                    report.warn(format!(
+                        "rust: the raised copy ({what}) of {label} did not compile, so there are no needs-newer findings: {}",
+                        raised.error.unwrap_or_default()
+                    ));
+                    report.note(format!("{label}: the raised copy ({what}) did not compile, so no needs-newer findings."));
+                }
+                Err(e) => report.fail(format!("{label}: raised run failed: {e}")),
             }
-            // The needs-newer check could not be made: a warning, not a note.
-            Ok(raised) => {
-                report.warn(format!(
-                    "rust: the raised copy ({what}) of {label} did not compile, so there are no needs-newer findings: {}",
-                    raised.error.unwrap_or_default()
-                ));
-                report.note(format!("{label}: the raised copy ({what}) did not compile, so no needs-newer findings."));
-            }
-            Err(e) => report.fail(format!("{label}: raised run failed: {e}")),
         }
     }
-    prune(&target_dir, &names, started);
+    // Another scan that holds the lock may still be reading older folders.
+    if in_use.is_some() {
+        prune(&target_dir, &names, started);
+    }
 }
 
 /// A base-run hit as a finding: `incompatible_msrv` is needs-newer (the
@@ -581,6 +597,248 @@ struct ClippyRun {
     fixes: Vec<crate::patch::Fix>,
     /// First compile error, if the build did not succeed.
     error: Option<String>,
+    /// The files of the copy that went into a crate this run compiled
+    /// ([`path_key`] of their repo-relative names), as rustc's dep-info lists them.
+    compiled: HashSet<String>,
+}
+
+/// What one clippy run covers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Pass {
+    /// The packages to name with `-p`; empty for the whole workspace.
+    packages: Vec<String>,
+    all_features: bool,
+    /// Another target than the host's (`--target`).
+    target: Option<String>,
+}
+
+impl Pass {
+    /// `, all features, target x`; empty for the base run.
+    fn label(&self) -> String {
+        let target = self.target.as_ref().map_or_default(|t| format!(", target {t}"));
+        format!("{}{target}", if self.all_features { ", all features" } else { "" })
+    }
+}
+
+/// The toolchain every run of the stack uses.
+struct Clippy<'a> {
+    ctx: &'a Ctx<'a>,
+    cargo: &'a Path,
+    rustc: &'a Path,
+    host: &'a str,
+    /// Whether the toolchain takes `-Z` flags.
+    nightly: bool,
+}
+
+/// `path` as a key: letter case folded where file systems ignore it.
+fn path_key(path: &str) -> String {
+    if change::CASE_BLIND_PATHS { change::fold_case(path) } else { path.to_string() }
+}
+
+/// `cfg(..)` / `cfg_attr(..)` conditions, up to the end of their line.
+static CFG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bcfg(?:_attr|_select)?\s*!?\s*[({][^\n]*(?:\n[^\n]*){0,3}").unwrap());
+
+/// The OS families, in the order they are tried, with the words a `cfg` that
+/// picks their code uses (`not(windows)` is code for the other two).
+const FAMILIES: [(&str, &[&str]); 3] =
+    [("linux", &["linux", "unix", "windows"]), ("darwin", &["macos", "darwin", "apple", "unix", "windows"]), ("windows", &["windows", "unix"])];
+
+/// The OS families other than the host's that the `cfg`s in `text` speak of.
+fn other_families(text: &str, host: &str) -> Vec<&'static str> {
+    let conditions: Vec<&str> = CFG.find_iter(text).map(|m| m.as_str()).collect();
+    let named = |words: &[&str]| conditions.iter().any(|c| words.iter().any(|w| c.contains(w)));
+    FAMILIES.iter().filter(|(family, words)| !host.contains(family) && named(words)).map(|(family, _)| *family).collect()
+}
+
+/// The installed target to check `family`'s code for: the host's processor
+/// first, then GNU before musl.
+fn target_of<'a>(installed: &'a [String], family: &str, host: &str) -> Option<&'a String> {
+    let arch = host.split('-').next().unwrap_or("");
+    installed.iter().filter(|t| t.contains(family)).min_by_key(|t| (!t.starts_with(&format!("{arch}-")), t.contains("musl"), t.len()))
+}
+
+/// Whether some clippy run could compile `file`: cargo finds it by its place
+/// (right in `tests/`, `examples/`, `benches/` or `src/bin/`, or a `main.rs`), or `text`, the [`path_key`] of all
+/// sources and manifests, holds its module's name (`mod name`, `#[path]`, a macro's argument).
+fn can_be_reached(file: &str, text: &str) -> bool {
+    let name = change::file_name(file);
+    let stem = name.trim_suffix(".rs");
+    let module = if stem == "mod" { change::file_name(change::parent(file)) } else { stem };
+    let placed = matches!(change::file_name(change::parent(file)), "tests" | "examples" | "benches" | "bin");
+    let named = |word: &str| {
+        let word = path_key(word);
+        let word = word.as_str();
+        text.match_indices(word).any(|(at, _)| {
+            let part = |c: char| c.is_alphanumeric() || c == '_';
+            !text[..at].ends_with(part) && !text[at + word.len()..].starts_with(part)
+        })
+    };
+    placed || matches!(stem, "main" | "lib" | "build") || named(module)
+}
+
+/// The targets whose standard library the toolchain in `sysroot` holds.
+fn installed_targets(sysroot: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(sysroot.join("lib").join("rustlib")) else { return Vec::new() };
+    let mut names: Vec<String> = entries.flatten().filter(|e| e.path().join("lib").is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort();
+    names
+}
+
+/// rustup's name of the toolchain in `sysroot` (`<rustup home>/toolchains/<name>`).
+fn toolchain_name(sysroot: &Path) -> Option<&str> {
+    let folder = sysroot.parent()?.file_name()?;
+    if folder == "toolchains" { sysroot.file_name()?.to_str() } else { None }
+}
+
+/// The changed files the base run compiled into nothing (`left`): behind a
+/// feature, another OS's `cfg`, or reached by no `mod`. More clippy runs with
+/// all features, then for installed targets of the OS families the sources
+/// speak of, check what they can; their findings on those files join `base`.
+/// They cover what the base run covered (`packages`); while files are left, a
+/// run that fails is tried once more over the touched crates or the whole workspace, the other
+/// of the two. One that still fails is no error (its features may exclude each
+/// other), and whatever no run compiled is unscanned with that reason, never
+/// clean. Returns the runs that compiled a file, with those files.
+fn extra_passes(
+    clippy: &Clippy,
+    report: &mut StackReport,
+    ws: &Workspace,
+    (base, packages): (&mut ClippyRun, &[String]),
+    left: BTreeSet<String>,
+    (copy, cwd, target_dir): (&Path, &Path, &Path),
+    sources: &[String],
+) -> Vec<(Pass, Option<BTreeSet<String>>)> {
+    let mut done = Vec::new();
+    if left.is_empty() {
+        return done;
+    }
+    let touched: Vec<String> = ws.pins.iter().map(|c| c.name.clone()).collect::<Option<_>>().unwrap_or_default();
+    let other = if packages.is_empty() { touched } else { Vec::new() };
+    let read = |file: &String| fs::read_to_string(copy.join(file)).unwrap_or_default();
+    let manifest = |c: &CratePin| read(&change::join(&c.dir, "Cargo.toml")).parse::<toml::Table>().ok();
+    let featured = ws.pins.iter().filter_map(manifest).any(|t| t.contains_key("features") || has_optional(&t));
+    let inside = |file: &str| ws.pins.iter().any(|c| c.dir.is_empty() || file.starts_with(&format!("{}/", c.dir)));
+    let code: String = sources.iter().filter(|s| change::extension(s) == "rs" && inside(s)).map(|s| read(s) + "\n").collect();
+    // A file nothing names cannot be reached by any run: no build for it.
+    let all: String = sources.iter().filter(|s| matches!(change::extension(s).as_str(), "rs" | "toml")).map(|s| path_key(&read(s)) + "\n").collect();
+    let (mut left, unnamed): (BTreeSet<String>, BTreeSet<String>) = left.into_iter().partition(|f| can_be_reached(f, &all));
+    let families = if left.is_empty() { Vec::new() } else { other_families(&code, clippy.host) };
+    let sysroot = if families.is_empty() { None } else { clippy.sysroot() };
+    let installed = sysroot.as_deref().map_or_default(installed_targets);
+
+    let pass = |all_features: bool, target: Option<&String>| Pass { packages: packages.to_vec(), all_features, target: target.cloned() };
+    let mut passes = Vec::new();
+    if featured {
+        passes.push(pass(true, None));
+    }
+    for target in families.iter().filter_map(|f| target_of(&installed, f, clippy.host)) {
+        passes.push(pass(false, Some(target)));
+        if featured {
+            passes.push(pass(true, Some(target)));
+        }
+    }
+    let mut failed = String::new();
+    let mut queue = VecDeque::from(passes);
+    while let Some(pass) = queue.pop_front() {
+        if left.is_empty() {
+            break;
+        }
+        let run = clippy.run(copy, cwd, target_dir, false, &pass);
+        if let Err(why) | Ok(ClippyRun { error: Some(why), .. }) = &run {
+            let _ = write!(failed, "; the extra clippy run{} failed: {}", pass.label(), why.lines().next().unwrap_or_default());
+            if pass.packages == packages && other != packages {
+                queue.push_front(Pass { packages: other.clone(), ..pass.clone() });
+            }
+        }
+        // A run that failed has still checked the crates that compiled.
+        let Ok(run) = run else { continue };
+        let found: BTreeSet<String> = left.iter().filter(|f| run.compiled.contains(&path_key(f))).cloned().collect();
+        if found.is_empty() {
+            continue;
+        }
+        left.retain(|f| !found.contains(f));
+        let keep = |file: &str| found.contains(&clippy.ctx.change.listed_name(change::join(&ws.root, file)));
+        base.hits.extend(run.hits.into_iter().filter(|h| keep(&h.file)));
+        base.fixes.extend(run.fixes.into_iter().filter(|f| keep(&f.finding.file)));
+        report.note(format!("{} file(s) the default build leaves out were checked by an extra clippy run{}.", found.len(), pass.label()));
+        done.push((pass, Some(found)));
+    }
+    let absent: Vec<&str> = families.iter().copied().filter(|f| target_of(&installed, f, clippy.host).is_none()).collect();
+    let hint = if absent.is_empty() {
+        String::new()
+    } else {
+        // The scan's own toolchain, which a `rust-toolchain.toml` does not change.
+        let toolchain = sysroot.as_deref().and_then(toolchain_name).map_or_default(|t| format!(" --toolchain {t}"));
+        format!("; to check code for {}, install that target's standard library with `rustup target add{toolchain} <target>`", absent.join(" or "))
+    };
+    for f in unnamed {
+        report.unscanned(f, "clippy did not compile it: nothing in the workspace names it, so no `mod` reaches it (catalogue rules only)");
+    }
+    for f in left {
+        report.unscanned(
+            f,
+            format!("clippy did not compile it: no `mod` reaches it, or a feature, target or other `cfg` leaves it out (catalogue rules only){failed}{hint}"),
+        );
+    }
+    done
+}
+
+/// `--cap-lints <level>` up to the level, as rustflags spell it: one item or
+/// two of a list, part of one string, or parted by cargo's `\x1f`.
+static CAP_LINTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(--cap-lints(?:=|\x1f|\s+|["']\s*,\s*["']))\w+"#).unwrap());
+
+/// `flags` with every `--cap-lints` at `warn`, the level the scan itself uses.
+fn cap_at_warn(flags: &str) -> String {
+    CAP_LINTS.replace_all(flags, "${1}warn").into_owned()
+}
+
+/// Sets `--cap-lints` in the copy's cargo configs to `warn`: rustc obeys the
+/// first one it gets, so `rustflags = ["--cap-lints", "allow"]` would turn every
+/// finding off. Other flags stay (a `--cfg` can decide what compiles).
+fn cap_configs_at_warn(copy: &Path, sources: &[String]) -> Result<(), String> {
+    for s in sources.iter().filter(|s| s.starts_with(".cargo/config") || s.contains("/.cargo/config")) {
+        let path = copy.join(s);
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        if CAP_LINTS.is_match(&text) {
+            fs::write(&path, cap_at_warn(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The sources ([`path_key`]) of one `compiler-artifact` message of cargo; none
+/// for a registry crate, which holds no changed file.
+fn compiled_sources(copy: &Path, cwd: &Path, artifact: &Value) -> HashSet<String> {
+    if artifact.get("manifest_path").and_then(Value::as_str).and_then(|p| super::rel_to(copy, p)).is_none() {
+        return HashSet::new();
+    }
+    let names = artifact.get("filenames").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let mut sources = HashSet::new();
+    for info in names.flat_map(|f| dep_info(Path::new(f))) {
+        let text = fs::read_to_string(&info).unwrap_or_default();
+        // Relative to the workspace root, where cargo starts rustc.
+        sources.extend(dep_info_sources(&text).filter_map(|s| super::rel_to(copy, &cwd.join(s).to_string_lossy())).map(|s| path_key(&s)));
+    }
+    sources
+}
+
+/// The dep-info files (`*.d`) rustc wrote for an artifact cargo names: next to
+/// it under its own name, without the `lib` of a library. A build script's
+/// program is renamed, so there every `.d` of its folder (its own) counts.
+fn dep_info(artifact: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (artifact.parent(), artifact.file_stem().and_then(|s| s.to_str())) else { return Vec::new() };
+    let named: Vec<PathBuf> =
+        [Some(stem), stem.strip_prefix("lib")].into_iter().flatten().map(|s| dir.join(format!("{s}.d"))).filter(|p| p.is_file()).collect();
+    if !named.is_empty() || !stem.starts_with("build") {
+        return named;
+    }
+    fs::read_dir(dir).map_or_default(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "d")).collect())
+}
+
+/// The sources a dep-info file lists: it ends with one `<path>:` line for
+/// each, a space in a path written as `\ `.
+fn dep_info_sources(text: &str) -> impl Iterator<Item = String> {
+    text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.strip_suffix(':')).map(|l| l.replace("\\ ", " "))
 }
 
 /// `#[path = ..]`, also inside a `cfg_attr` over several lines, and `include!`.
@@ -649,20 +907,26 @@ fn target_paths(manifest: &toml::Table) -> Vec<&str> {
     paths
 }
 
-/// The arguments of `cargo clippy` over `packages` (empty: the workspace). The raised run passes `--ignore-rust-version`:
+/// The arguments of `cargo clippy` for `pass`. The raised run passes `--ignore-rust-version`:
 /// its manifests name the newest Rust, which cargo refuses ("requires rustc
 /// 1.101") on an older toolchain. After `--`, `--force-warn` (stable) makes
 /// every lint we report show whatever `#[allow]`/`#[expect]` or `deny` says,
 /// and `--cap-lints warn` keeps a deny-by-default lint (clippy's `correctness`
 /// group, which `FORCE_GROUPS` leaves out) from becoming a build error that
 /// would leave the files unscanned. A real compile error stays an error.
-fn clippy_args(ignore_rust_version: bool, packages: &[String]) -> Vec<String> {
+fn clippy_args(ignore_rust_version: bool, pass: &Pass) -> Vec<String> {
     let mut args: Vec<String> = ["clippy", "--message-format=json", "--all-targets", "--keep-going", "--color", "never"].map(String::from).into();
-    if packages.is_empty() {
+    if pass.packages.is_empty() {
         args.push("--workspace".into());
     }
-    for package in packages {
+    for package in &pass.packages {
         args.extend(["-p".into(), package.clone()]);
+    }
+    if pass.all_features {
+        args.push("--all-features".into());
+    }
+    if let Some(target) = &pass.target {
+        args.extend(["--target".into(), target.clone()]);
     }
     if ignore_rust_version {
         args.push("--ignore-rust-version".into());
@@ -676,101 +940,147 @@ fn clippy_args(ignore_rust_version: bool, packages: &[String]) -> Vec<String> {
     args
 }
 
-fn clippy_run(
-    ctx: &Ctx,
-    cargo: &Path,
-    cwd: &Path,
-    target_dir: &Path,
-    strip_cc: bool,
-    ignore_rust_version: bool,
-    packages: &[String],
-) -> Result<ClippyRun, String> {
-    let mut cmd = Cmd::new(cargo)
-        .args(clippy_args(ignore_rust_version, packages))
-        .cwd(cwd)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_TERM_COLOR", "never")
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
-        .timeout(ctx.timeout_or(900));
-    if strip_cc {
-        // A user-wide CC (MinGW gcc) breaks MSVC links of crates with C code.
-        cmd = cmd.env_remove("CC").env_remove("CXX");
+/// The value a scan gives an environment variable that holds compiler flags
+/// (`RUSTFLAGS` in its spellings), `None` for any other variable. The flags
+/// stay, since a `--cfg` decides what compiles, but `--cap-lints allow` would turn
+/// every lint off and `-D warnings` make an old construct a build error, so the
+/// cap is always `warn`. `-Z` flags go unless the scan's own toolchain is a
+/// `nightly`: they are for the one `rust-toolchain.toml` names.
+fn compiler_flags(key: &str, value: &str, nightly: bool) -> Option<String> {
+    let key = key.to_ascii_uppercase();
+    let encoded = key == "CARGO_ENCODED_RUSTFLAGS";
+    let plain = matches!(key.as_str(), "RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS") || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
+    if !encoded && !plain {
+        return None;
     }
-    let out = cmd.run()?;
-    if out.timed_out {
-        return Err(format!("cargo clippy timed out after {}s (raise --timeout)", out.ms / 1000));
-    }
-    let mut hits = Vec::new();
-    let mut fixes = Vec::new();
-    let mut error: Option<String> = None;
-    let mut finished_ok = None;
-    for line in out.stdout_text().lines().filter(|l| l.starts_with('{')) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v.get("reason").and_then(Value::as_str) {
-            Some("build-finished") => finished_ok = v.get("success").and_then(Value::as_bool),
-            Some("compiler-message") => {
-                let Some(msg) = v.get("message") else { continue };
-                let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
-                let code = msg.pointer("/code/code").and_then(Value::as_str).unwrap_or("");
-                let text = msg.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-                let span =
-                    msg.get("spans").and_then(Value::as_array).and_then(|s| s.iter().find(|x| x.get("is_primary").and_then(Value::as_bool) == Some(true)));
-                let place = span.and_then(|s| {
-                    let file = super::rel_to(cwd, s.get("file_name")?.as_str()?)?;
-                    let n = |k: &str| s.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
-                    Some((file, n("line_start")?, n("column_start")?))
-                });
-                if level == "error" && !code.starts_with("clippy::") {
-                    if error.is_none() {
-                        let at = place.as_ref().map_or_default(|(f, l, _)| format!(" at {f}:{l}"));
-                        error = Some(format!("{text}{at}"));
-                    }
-                    continue;
-                }
-                let code = if code == "deprecated" { DEPRECATED } else { code };
-                if !(code.starts_with("clippy::") || code == DEPRECATED) || !(is_modern_lint(code, &text) || raised_only(code)) {
-                    continue;
-                }
-                if let Some((file, line, column)) = place {
-                    let machine_applicable = machine_applicable(msg);
-                    let let_chain = raised_only(code) && suggests_let_chain(msg);
-                    let hit = Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable, let_chain };
-                    if ctx.patch && hit.confidence() == Confidence::High {
-                        let spans = msg.get("children").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("spans")?.as_array()).flatten();
-                        let edits: Option<Vec<_>> = spans
-                            .filter(|s| s.get("suggested_replacement").is_some_and(|v| !v.is_null()))
-                            .map(|s| {
-                                if s.get("suggestion_applicability")?.as_str()? != "MachineApplicable" {
-                                    return None;
-                                }
-                                Some(crate::patch::Edit {
-                                    file: super::rel_to(cwd, s.get("file_name")?.as_str()?)?,
-                                    start: usize::try_from(s.get("byte_start")?.as_u64()?).ok()?,
-                                    end: usize::try_from(s.get("byte_end")?.as_u64()?).ok()?,
-                                    text: s.get("suggested_replacement")?.as_str()?.into(),
-                                })
-                            })
-                            .collect();
-                        if let Some(edits) = edits.filter(|e| !e.is_empty()) {
-                            fixes.push(crate::patch::Fix { finding: hit.finding(hit.file.clone(), Kind::Modern, None), edits });
-                        }
-                    }
-                    hits.push(hit);
-                }
-            }
-            _ => {}
+    let mut items: Vec<&str> = if encoded { value.split('\x1f').collect() } else { value.split_whitespace().collect() };
+    items.retain(|i| !i.is_empty());
+    let mut flags = Vec::new();
+    let mut rest = items.into_iter();
+    while let Some(item) = rest.next() {
+        if nightly || !item.starts_with("-Z") {
+            flags.push(item);
+        } else if item == "-Z" {
+            rest.next();
         }
     }
-    if finished_ok == Some(false) && error.is_none() {
-        error = Some(out.tail(2));
+    let separator = if encoded { "\x1f" } else { " " };
+    let kept = cap_at_warn(&flags.join(separator));
+    Some(if kept.is_empty() || CAP_LINTS.is_match(&kept) { kept } else { [&kept, "--cap-lints", "warn"].join(separator) })
+}
+
+/// Why a cargo run is no whole result, if it is not: cargo ends every build
+/// with a `build-finished` message, and without it nothing says so.
+fn unfinished(finished_ok: Option<bool>, exit_ok: bool, tail: String) -> Option<String> {
+    match finished_ok {
+        Some(true) => None,
+        None if exit_ok => Some("cargo printed no build-finished message".into()),
+        _ => Some(tail),
     }
-    if finished_ok.is_none() && !out.ok() {
-        error = Some(out.tail(3));
+}
+
+impl Clippy<'_> {
+    fn sysroot(&self) -> Option<PathBuf> {
+        let out = Cmd::new(self.rustc).args(["--print", "sysroot"]).cwd(&std::env::temp_dir()).run().ok().filter(crate::proc::Output::ok)?;
+        Some(PathBuf::from(out.stdout_text().trim()))
     }
-    Ok(ClippyRun { hits, fixes, error })
+
+    /// One `cargo clippy` run of `pass` in `cwd`, the workspace root in `copy`.
+    fn run(&self, copy: &Path, cwd: &Path, target_dir: &Path, ignore_rust_version: bool, pass: &Pass) -> Result<ClippyRun, String> {
+        let ctx = self.ctx;
+        let mut cmd = Cmd::new(self.cargo)
+            .args(clippy_args(ignore_rust_version, pass))
+            .cwd(cwd)
+            .env("CARGO_TARGET_DIR", target_dir)
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TERM_COLOR", "never")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .timeout(ctx.timeout_or(900));
+        // Flags from the caller's environment could turn lints off, and so could another clippy.toml.
+        cmd = cmd.env_remove("CLIPPY_CONF_DIR");
+        for (key, value) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))) {
+            if let Some(flags) = compiler_flags(&key, &value, self.nightly) {
+                cmd = cmd.env(&key, flags);
+            }
+        }
+        if self.host.ends_with("-msvc") {
+            // A user-wide CC (MinGW gcc) breaks MSVC links of crates with C code.
+            cmd = cmd.env_remove("CC").env_remove("CXX");
+        }
+        let out = cmd.run()?;
+        if out.timed_out {
+            return Err(format!("cargo clippy timed out after {}s (raise --timeout)", out.ms / 1000));
+        }
+        let mut hits = Vec::new();
+        let mut fixes = Vec::new();
+        let mut error: Option<String> = None;
+        let mut finished_ok = None;
+        let mut compiled = HashSet::new();
+        for line in out.stdout_text().lines().filter(|l| l.starts_with('{')) {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            match v.get("reason").and_then(Value::as_str) {
+                Some("build-finished") => finished_ok = v.get("success").and_then(Value::as_bool),
+                Some("compiler-artifact") => compiled.extend(compiled_sources(copy, cwd, &v)),
+                Some("compiler-message") => {
+                    let Some(msg) = v.get("message") else { continue };
+                    let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
+                    let code = msg.pointer("/code/code").and_then(Value::as_str).unwrap_or("");
+                    let text = msg.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                    let span =
+                        msg.get("spans").and_then(Value::as_array).and_then(|s| s.iter().find(|x| x.get("is_primary").and_then(Value::as_bool) == Some(true)));
+                    let place = span.and_then(|s| {
+                        let file = super::rel_to(cwd, s.get("file_name")?.as_str()?)?;
+                        let n = |k: &str| s.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                        Some((file, n("line_start")?, n("column_start")?))
+                    });
+                    if level == "error" && !code.starts_with("clippy::") {
+                        if error.is_none() {
+                            let at = place.as_ref().map_or_default(|(f, l, _)| format!(" at {f}:{l}"));
+                            error = Some(format!("{text}{at}"));
+                        }
+                        continue;
+                    }
+                    let code = if code == "deprecated" { DEPRECATED } else { code };
+                    if !(code.starts_with("clippy::") || code == DEPRECATED) || !(is_modern_lint(code, &text) || raised_only(code)) {
+                        continue;
+                    }
+                    if let Some((file, line, column)) = place {
+                        let machine_applicable = machine_applicable(msg);
+                        let let_chain = raised_only(code) && suggests_let_chain(msg);
+                        let hit = Hit { file, line, column, rule: code.to_string(), message: text, machine_applicable, let_chain };
+                        if ctx.patch && hit.confidence() == Confidence::High {
+                            let spans =
+                                msg.get("children").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("spans")?.as_array()).flatten();
+                            let edits: Option<Vec<_>> = spans
+                                .filter(|s| s.get("suggested_replacement").is_some_and(|v| !v.is_null()))
+                                .map(|s| {
+                                    if s.get("suggestion_applicability")?.as_str()? != "MachineApplicable" {
+                                        return None;
+                                    }
+                                    Some(crate::patch::Edit {
+                                        file: super::rel_to(cwd, s.get("file_name")?.as_str()?)?,
+                                        start: usize::try_from(s.get("byte_start")?.as_u64()?).ok()?,
+                                        end: usize::try_from(s.get("byte_end")?.as_u64()?).ok()?,
+                                        text: s.get("suggested_replacement")?.as_str()?.into(),
+                                    })
+                                })
+                                .collect();
+                            if let Some(edits) = edits.filter(|e| !e.is_empty()) {
+                                fixes.push(crate::patch::Fix { finding: hit.finding(hit.file.clone(), Kind::Modern, None), edits });
+                            }
+                        }
+                        hits.push(hit);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if error.is_none() || finished_ok.is_none() {
+            error = unfinished(finished_ok, out.ok(), out.tail(3)).or(error);
+        }
+        Ok(ClippyRun { hits, fixes, error, compiled })
+    }
 }
 
 /// Whether a clippy message carries a suggestion and every part of it is
@@ -866,9 +1176,14 @@ fn copy_set(change: &Change, root: &str) -> Vec<String> {
     }
     let mut out: Vec<String> =
         dirs.iter().flat_map(|d| change.under(d, |p| !matches!(change::file_name(p), "rust-toolchain" | "rust-toolchain.toml"))).collect();
-    // clippy reads the nearest clippy.toml up the tree, also above a sub-workspace root.
+    // clippy reads the nearest clippy.toml up the tree and cargo every config, also above a sub-workspace root.
     for dir in change::ancestors(root).into_iter().skip(1) {
-        out.extend(["clippy.toml", ".clippy.toml"].map(|name| change::join(&dir, name)).into_iter().filter(|p| change.exists(p)));
+        out.extend(
+            ["clippy.toml", ".clippy.toml", ".cargo/config.toml", ".cargo/config"]
+                .map(|name| change::join(&dir, name))
+                .into_iter()
+                .filter(|p| change.exists(p)),
+        );
     }
     out.sort();
     out.dedup();
@@ -876,6 +1191,8 @@ fn copy_set(change: &Change, root: &str) -> Vec<String> {
 }
 
 fn path_dependencies(text: &str) -> Vec<String> {
+    // The underscore names are the old spelling, valid before edition 2024.
+    const SECTIONS: [&str; 5] = ["dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"];
     let Ok(table) = text.parse::<toml::Table>() else { return Vec::new() };
     let mut out = Vec::new();
     let mut visit = |deps: Option<&toml::Value>| {
@@ -883,13 +1200,13 @@ fn path_dependencies(text: &str) -> Vec<String> {
             out.extend(t.values().filter_map(|d| d.get("path").and_then(toml::Value::as_str).map(String::from)));
         }
     };
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+    for key in SECTIONS {
         visit(table.get(key));
         visit(table.get("workspace").and_then(|w| w.get(key)));
     }
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
         for t in targets.values() {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            for key in SECTIONS {
                 visit(t.get(key));
             }
         }
@@ -959,7 +1276,8 @@ pub fn raise_manifest(text: &str, edition: bool, rust_version: bool, newest: &st
         }
         if section == "package" || section == "workspace.package" {
             let key = trimmed.split(['=', ' ', '.', '\t']).next().unwrap_or("");
-            let inherited = trimmed.contains("workspace");
+            // In the value or a dotted key, not in a comment after it.
+            let inherited = trimmed.split('#').next().is_some_and(|l| l.contains("workspace"));
             if key == "edition" {
                 if section == "package" {
                     package_has_edition = true;
@@ -987,7 +1305,9 @@ pub fn raise_manifest(text: &str, edition: bool, rust_version: bool, newest: &st
 
 /// Removes this repo's local-crate artifacts older than `since` from the
 /// cache. The copy path changes every run, so each run leaves a new hash
-/// behind; registry dependencies are kept.
+/// behind; registry dependencies are kept. Cargo's newer layout keeps all of
+/// one unit in `build/<package>/<16 hex>`, the older one spreads it over
+/// folders by kind with the hash in each name.
 fn prune(target: &Path, names: &[String], since: SystemTime) {
     if names.is_empty() {
         return;
@@ -996,7 +1316,14 @@ fn prune(target: &Path, names: &[String], since: SystemTime) {
     if let Ok(entries) = fs::read_dir(target) {
         profiles.extend(entries.flatten().map(|e| e.path().join("debug")).filter(|p| p.is_dir()));
     }
+    let stale = |entry: &fs::DirEntry| entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
     for profile in profiles {
+        for name in names {
+            let Ok(units) = fs::read_dir(profile.join("build").join(name)) else { continue };
+            for unit in units.flatten().filter(|u| is_unit_hash(&u.file_name().to_string_lossy()) && stale(u)) {
+                let _ = fs::remove_dir_all(unit.path());
+            }
+        }
         for sub in [".fingerprint", "build", "deps", "examples", "incremental"] {
             let Ok(entries) = fs::read_dir(profile.join(sub)) else { continue };
             for entry in entries.flatten() {
@@ -1004,8 +1331,7 @@ fn prune(target: &Path, names: &[String], since: SystemTime) {
                 if !artifact_of(&name, names) {
                     continue;
                 }
-                let stale = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
-                if stale {
+                if stale(&entry) {
                     let p = entry.path();
                     let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
                 }
@@ -1014,11 +1340,15 @@ fn prune(target: &Path, names: &[String], since: SystemTime) {
     }
 }
 
+fn is_unit_hash(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `lib<name>-<16 hex>.rmeta`, `<name>-<16 hex>` and the like.
 fn artifact_of(file: &str, names: &[String]) -> bool {
     let stem = file.split('.').next().unwrap_or(file);
     let Some((name, hash)) = stem.rsplit_once('-') else { return false };
-    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_unit_hash(hash) {
         return false;
     }
     let name = name.strip_prefix("lib").filter(|n| names.iter().any(|x| x == n)).unwrap_or(name);
@@ -1220,8 +1550,8 @@ mod tests {
 
     #[test]
     fn deny_by_default_lints_are_capped_and_only_the_raised_run_ignores_the_rust_version() {
-        let base = clippy_args(false, &[]);
-        let raised = clippy_args(true, &["a".to_string()]);
+        let base = clippy_args(false, &Pass::default());
+        let raised = clippy_args(true, &Pass { packages: vec!["a".to_string()], ..Pass::default() });
         let after_dashes = |args: &[String]| args.iter().skip_while(|a| *a != "--").skip(1).take(2).cloned().collect::<Vec<_>>();
         assert_eq!(after_dashes(&base), ["--cap-lints", "warn"]);
         assert_eq!(after_dashes(&raised), ["--cap-lints", "warn"]);
@@ -1277,5 +1607,125 @@ mod tests {
         // The nearest config decides: sub/ has one without msrv.
         let ws = workspace(vec![crate_pin("sub", "2024", Some("1.100"))]);
         assert!(!Raise::of(&ws, "sub/src/lib.rs", &confs, "1.100").msrv_file);
+    }
+
+    #[test]
+    fn raise_ignores_the_word_workspace_in_a_comment() {
+        let r = raise_manifest("[package]\nedition = \"2021\" # as the workspace\nrust-version = \"1.70\" # workspace\n", true, true, "1.100");
+        assert!(r.contains("edition = \"2024\"") && r.contains("rust-version = \"1.100\""), "{r}");
+    }
+
+    #[test]
+    fn old_dependency_section_names_are_path_dependencies() {
+        let d = path_dependencies("[dev_dependencies]\na = { path = \"../a\" }\n[target.x.build_dependencies]\nb = { path = \"../b\" }\n");
+        assert_eq!(d, vec!["../a", "../b"]);
+    }
+
+    /// Cargo 1.100 keeps a unit in `build/<package>/<hash>`; those folders
+    /// were never pruned and the cache grew with every scan.
+    #[test]
+    fn prune_removes_stale_units_of_both_cargo_layouts() {
+        let target = std::env::temp_dir().join(format!("mt-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&target);
+        let (own, dep) = (target.join("debug/build/demo-tool/0123456789abcdef"), target.join("debug/build/serde/0123456789abcdef"));
+        let cross = target.join("x86_64-unknown-linux-gnu/debug/build/demo-tool/00000000000000aa");
+        let old = target.join("debug/deps/libdemo_tool-0123456789abcdef.rmeta");
+        for dir in [&own, &dep, &cross, &target.join("debug/deps")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(&old, "").unwrap();
+        let names = ["demo-tool".to_string(), "demo_tool".to_string()];
+        prune(&target, &names, SystemTime::now() - std::time::Duration::from_secs(3600));
+        assert!(own.is_dir() && cross.is_dir() && old.is_file(), "this run's units stay");
+        prune(&target, &names, SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert!(!own.exists() && !cross.exists() && !old.exists(), "stale local units go");
+        assert!(dep.is_dir(), "registry crates stay");
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn dep_info_lists_its_sources() {
+        let text = "/t/out/a-1.d: src\\lib.rs src/my\\ file.rs\n\n/t/out/liba-1.rmeta: src\\lib.rs\n\nsrc\\lib.rs:\nsrc/my\\ file.rs:\n\n# env-dep:X=a:\n";
+        assert_eq!(dep_info_sources(text).collect::<Vec<_>>(), vec!["src\\lib.rs", "src/my file.rs"]);
+    }
+
+    #[test]
+    fn other_families_come_from_the_cfgs() {
+        let (win, linux) = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu");
+        assert_eq!(other_families("#[cfg(unix)]\nmod nix;", win), vec!["linux", "darwin"]);
+        assert_eq!(other_families("#[cfg(not(windows))]\nmod nix;", win), vec!["linux", "darwin"]);
+        assert_eq!(other_families("#[cfg(\n    target_os = \"macos\"\n)]\nmod mac;", linux), vec!["darwin"]);
+        assert_eq!(other_families("#[cfg(windows)]\nmod win;", linux), vec!["darwin", "windows"]);
+        assert_eq!(other_families("// linux\n#[cfg(test)]\nmod tests;", win), Vec::<&str>::new());
+        let installed = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"].map(String::from);
+        assert_eq!(target_of(&installed, "linux", win).map(String::as_str), Some(linux));
+        assert_eq!(target_of(&installed, "darwin", win), None);
+    }
+
+    #[test]
+    fn cap_lints_go_and_other_flags_stay() {
+        for (config, capped) in [
+            (r#"rustflags = ["--cap-lints", "allow", "--cfg", "a"]"#, r#"rustflags = ["--cap-lints", "warn", "--cfg", "a"]"#),
+            ("rustflags = ['--cfg', 'a',\n  '--cap-lints', 'allow']", "rustflags = ['--cfg', 'a',\n  '--cap-lints', 'warn']"),
+            (r#"rustflags = ["--cap-lints=allow"]"#, r#"rustflags = ["--cap-lints=warn"]"#),
+            ("rustflags = \"--cap-lints=allow\"\n[net]\n", "rustflags = \"--cap-lints=warn\"\n[net]\n"),
+            (r#"rustflags = "--cfg a --cap-lints allow -Dx""#, r#"rustflags = "--cfg a --cap-lints warn -Dx""#),
+        ] {
+            assert_eq!(cap_at_warn(config), capped);
+        }
+        for key in ["RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"] {
+            assert_eq!(compiler_flags(key, "--cap-lints allow --cfg a", false).as_deref(), Some("--cap-lints warn --cfg a"), "{key}");
+            assert_eq!(compiler_flags(key, "-D warnings -Zthreads=8 -Z x", false).as_deref(), Some("-D warnings --cap-lints warn"), "{key}");
+            assert_eq!(compiler_flags(key, "", false).as_deref(), Some(""), "{key}");
+            assert_eq!(compiler_flags(key, "-Zthreads=8 -Z x", true).as_deref(), Some("-Zthreads=8 -Z x --cap-lints warn"), "{key}");
+        }
+        let encoded = |flags: &str| compiler_flags("CARGO_ENCODED_RUSTFLAGS", flags, false);
+        assert_eq!(encoded("--cap-lints\u{1f}allow").as_deref(), Some("--cap-lints\u{1f}warn"));
+        assert_eq!(encoded("--cfg\u{1f}a").as_deref(), Some("--cfg\u{1f}a\u{1f}--cap-lints\u{1f}warn"));
+        assert_eq!((compiler_flags("CARGO_TARGET_DIR", "x", false), compiler_flags("RUSTC_WRAPPER", "x", false)), (None, None));
+    }
+
+    #[test]
+    fn a_run_without_its_last_message_is_no_result() {
+        assert_eq!(unfinished(Some(true), true, "t".into()), None);
+        assert_eq!(unfinished(Some(false), false, "t".into()).as_deref(), Some("t"));
+        assert_eq!(unfinished(None, false, "t".into()).as_deref(), Some("t"));
+        assert!(unfinished(None, true, "t".into()).is_some_and(|e| e.contains("build-finished")));
+    }
+
+    #[test]
+    fn dep_info_is_found_in_every_cargo_layout() {
+        let dir = std::env::temp_dir().join(format!("modern-tara-depinfo-{}", std::process::id()));
+        let write = |file: &str| {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        };
+        let (old, build, new) =
+            ("debug/deps/a-0123456789abcdef.d", "debug/build/a-0123456789abcdef/build_script_build-0123.d", "debug/build/a/0123456789abcdef/out/a-0123.d");
+        for file in [old, build, new, "debug/deps/b-0123456789abcdef.d"] {
+            write(file);
+        }
+        for (artifact, info) in [
+            ("debug/deps/liba-0123456789abcdef.rmeta", old),
+            ("debug/build/a-0123456789abcdef/build-script-build", build),
+            ("debug/build/a/0123456789abcdef/out/liba-0123.rmeta", new),
+        ] {
+            assert_eq!(dep_info(&dir.join(artifact)), vec![dir.join(info)], "{artifact}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_nothing_names_cannot_be_reached() {
+        let text = "#[cfg(unix)]\nmod nix;\nos_mods!(win);\nmod foo_bar;";
+        for file in ["src/nix.rs", "src/nix/mod.rs", "src/win.rs", "tests/it.rs", "a/src/bin/y.rs", "a/src/bin/x/main.rs", "src/main.rs"] {
+            assert!(can_be_reached(file, &path_key(text)), "{file}");
+        }
+        for file in ["src/foo.rs", "src/orphan.rs", "src/old/mod.rs", "tests/ui/case.rs"] {
+            assert!(!can_be_reached(file, &path_key(text)), "{file}");
+        }
+        let home = Path::new("/home/x/.rustup/toolchains/stable-x86_64-unknown-linux-gnu");
+        assert_eq!((toolchain_name(home), toolchain_name(Path::new("/usr"))), (Some("stable-x86_64-unknown-linux-gnu"), None));
     }
 }

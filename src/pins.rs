@@ -1,7 +1,9 @@
 //! Version pins read from project files. Pure text functions, so each one is
 //! unit-tested without a repository.
 
+use regex::Regex;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// Newest stable releases (STS included) as of this build. C# and .NET come
 /// from this table because only SDK 10 is installed.
@@ -84,8 +86,9 @@ fn strip_xml_comments(text: &str) -> String {
 
 /// Includes of `<ProjectReference Include="...">`, as written.
 pub fn project_references(text: &str) -> Vec<String> {
+    let text = strip_xml_comments(text);
     let mut out = Vec::new();
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(at) = rest.find("<ProjectReference") {
         let after = &rest[at..];
         let end = after.find('>').unwrap_or(after.len());
@@ -310,6 +313,30 @@ pub fn requires_python_min(spec: &str) -> Option<(u32, u32)> {
         }
     }
     best
+}
+
+/// Newest Python a specifier without a lower bound allows: `<3.12` is 3.11,
+/// `<=3.12` and `<3.12.4` 3.12. `None` without an upper bound inside a major
+/// version (`<4`).
+pub fn requires_python_max(spec: &str) -> Option<(u32, u32)> {
+    let newest_below = |clause: &str| {
+        let bound = clause.trim().strip_prefix('<')?;
+        let (inclusive, version) = bound.strip_prefix('=').map_or((false, bound), |v| (true, v));
+        let version = version.trim().trim_end_matches(".*");
+        let (major, minor) = major_minor(version)?;
+        let patch = version.split('.').nth(2).is_some_and(|p| !p.trim_start_matches('0').is_empty());
+        if inclusive || patch { version.contains('.').then_some((major, minor)) } else { Some((major, minor.checked_sub(1)?)) }
+    };
+    spec.split([',', '|']).filter_map(newest_below).min()
+}
+
+/// The literal `python_requires="..."` a `setup.py` passes to `setup()`; a
+/// value computed at run time is not read.
+pub fn setup_py_python_requires(text: &str) -> Option<String> {
+    static REQUIRES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?m)^[^#\n]*?\bpython_requires\s*=\s*(?:"([^"\n]+)"|'([^'\n]+)')\s*(?:[,)#]|$)"#).unwrap());
+    let found = REQUIRES.captures(text)?;
+    found.get(1).or_else(|| found.get(2)).map(|m| m.as_str().trim().to_string())
 }
 
 /// `.python-version`: the first `X.Y` on a non-comment line.
@@ -838,6 +865,7 @@ mod tests {
 
     #[test]
     fn project_reference_paths() {
+        assert_eq!(project_references("<!-- <ProjectReference Include=\"gone.csproj\" /> -->"), Vec::<String>::new());
         let r = project_references(
             "<ItemGroup><ProjectReference Include=\"..\\A\\A.csproj\" /><ProjectReference Include='../B/B.csproj'></ProjectReference></ItemGroup>",
         );
@@ -889,6 +917,15 @@ mod tests {
         assert_eq!(requires_python_min("~=3.11"), Some((3, 11)));
         assert_eq!(requires_python_min("==3.10.*"), Some((3, 10)));
         assert_eq!(requires_python_min("<3.13"), None);
+        assert_eq!(requires_python_min(">=3"), Some((3, 0)));
+        let max = ["<3.13", "<=3.12", "<3.12.4", "<3.13.0", "!=3.9, <3.13, <3.14", "<4", "<=3", "*", ">=3.8"].map(requires_python_max);
+        assert_eq!(max, [Some((3, 12)), Some((3, 12)), Some((3, 12)), Some((3, 12)), Some((3, 12)), None, None, None, None]);
+        let setup = |line: &str| setup_py_python_requires(&format!("setup(\n    name='p',\n{line}\n)\n"));
+        assert_eq!(setup("    python_requires='>=3.8',").as_deref(), Some(">=3.8"));
+        assert_eq!(setup("    python_requires = \">=3.8, <4\"").as_deref(), Some(">=3.8, <4"));
+        assert_eq!(setup("    # python_requires='>=3.8',"), None);
+        assert_eq!(setup("    python_requires=REQUIRES,"), None);
+        assert_eq!(setup("    python_requires=\">=\" + OLDEST,"), None);
         assert_eq!(python_version_file("# x\ncpython@3.13.1\n"), Some((3, 13)));
         assert_eq!(python_version_file("3.12\n"), Some((3, 12)));
     }

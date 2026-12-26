@@ -468,6 +468,11 @@ fn run_stack(ctx: &stacks::Ctx, stack: &'static str, files: &[String]) -> StackR
             r
         }
     };
+    // A finding is looked up by git's name of the file, which a tool may spell in another letter case.
+    let fixed = r.fixes.iter_mut().flat_map(|fix| std::iter::once(&mut fix.finding.file).chain(fix.edits.iter_mut().map(|e| &mut e.file)));
+    for file in r.findings.iter_mut().map(|f| &mut f.file).chain(fixed) {
+        *file = ctx.change.listed_name(std::mem::take(file));
+    }
     r.duration_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
     r
 }
@@ -523,15 +528,15 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
         let from = if o.merge_base { g.merge_base(a, b)? } else { from };
         (Source::Rev(g.clone(), to.clone()), from, Some(to), "range")
     } else if o.staged {
-        let from = if has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
+        let from = if has_head() { "HEAD".to_string() } else { g.empty_tree()? };
         (Source::Index(g.clone()), from, Some(String::new()), "staged")
     } else {
-        let from = if has_head() { "HEAD".to_string() } else { git::EMPTY_TREE.to_string() };
+        let from = if has_head() { "HEAD".to_string() } else { g.empty_tree()? };
         (Source::WorkTree(g.clone()), from, None, "worktree")
     };
     let mut change = Change::new(top.clone(), source, BTreeMap::new(), json!({}));
     change.on_disk = o.hook.is_some();
-    let (wanted, unmatched): (Option<Vec<String>>, Vec<String>) = if o.hook.is_some() {
+    let (wanted, mut unmatched): (Option<Vec<String>>, Vec<String>) = if o.hook.is_some() {
         // git's own name for the file, from its `git status`: nothing to resolve.
         (Some(o.files.clone()), Vec::new())
     } else if o.files.is_empty() {
@@ -553,7 +558,9 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
             },
             None => change.listing()?.to_vec(),
         };
-        list.into_iter().map(|f| (f, Lines::All)).collect()
+        let (kept, named) = without_links(&change, list, wanted.is_some())?;
+        unmatched.extend(named);
+        kept.into_iter().map(|f| (f, Lines::All)).collect()
     } else {
         let mut map = changed_lines(o, &g, (&base, target.as_deref()), mode == "worktree")?;
         if let Some(w) = &wanted {
@@ -584,6 +591,22 @@ fn build_change(o: &cli::Opts, dir: &Path) -> Result<Change, String> {
     Ok(change)
 }
 
+/// `list` without the symlinks git tracks (their content is a path, no code).
+/// One the user `named` is still read through the link in the work tree; where
+/// the scan has only git's blob it is returned apart, to be warned about, and
+/// is an error when nothing else is left.
+fn without_links(change: &Change, list: Vec<String>, named: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    let links = change.symlinks()?;
+    let on_disk = |f: &str| {
+        named && matches!(change.source, Source::WorkTree(_)) && std::fs::symlink_metadata(change.root.join(f)).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let (dropped, kept): (Vec<String>, Vec<String>) = list.into_iter().partition(|f| links.contains(f) && !on_disk(f));
+    if named && kept.is_empty() && !dropped.is_empty() {
+        return Err(format!("--files: only symlinks ({}); name the files they point to", dropped.join(", ")));
+    }
+    Ok((kept, if named { dropped.into_iter().map(|f| format!("{f} (a symlink)")).collect() } else { Vec::new() }))
+}
+
 /// The changed lines from `base` to `target` (`None`: the work tree, which
 /// adds its untracked files whole). `hook` knows its file's state: an
 /// untracked file needs no diff, a file changed in place a diff of its path
@@ -602,12 +625,15 @@ fn changed_lines(o: &cli::Opts, g: &Git, (base, target): (&str, Option<&str>), w
     for f in diff.binary.into_iter().filter(|f| !stacks::stacks_of(f).is_empty()) {
         map.insert(f, Lines::All);
     }
-    for (old, new) in diff.renames {
+    let mut moved = diff.renames;
+    moved.retain(|(old, new)| {
         // `a.js` to `a.vue` moves into css too.
-        let from = stacks::stacks_of(&old);
-        if stacks::stacks_of(&new).iter().any(|to| !from.contains(to)) {
-            map.insert(new, Lines::All);
-        }
+        let from = stacks::stacks_of(old);
+        stacks::stacks_of(new).iter().any(|to| !from.contains(to))
+    });
+    if !moved.is_empty() {
+        let links = g.symlinks(target.filter(|t| !t.is_empty()))?;
+        map.extend(moved.into_iter().filter(|(_, new)| !links.contains(new)).map(|(_, new)| (new, Lines::All)));
     }
     if worktree {
         let untracked = match hook {

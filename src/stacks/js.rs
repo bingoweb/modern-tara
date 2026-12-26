@@ -493,7 +493,14 @@ fn run_driver(ctx: &Ctx, node: &Path, job: &Value, name: &str, default_timeout: 
     if !out.ok() {
         return Err(format!("{name} driver failed: {}", out.tail(4)));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("{name} driver output: {e}: {}", out.tail(2)))
+    driver_report(name, &out.stdout).map_err(|e| format!("{e}: {}", out.tail(2)))
+}
+
+/// The driver's report, which always has its `results` list: anything else is
+/// no report, and must not pass for a clean one.
+fn driver_report(name: &str, stdout: &[u8]) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(stdout).map_err(|e| format!("{name} driver output: {e}"))?;
+    if v.get("results").is_some_and(Value::is_array) { Ok(v) } else { Err(format!("{name} driver output has no results list")) }
 }
 
 /// The driver's `unscanned` files, `rules`, `notes` and `warnings`, and its
@@ -1416,5 +1423,13 @@ mod tests {
         assert!(!names_newer_shorthand("Expected shorthand property \"margin\""));
         assert!(!names_newer_shorthand("Expected shorthand property \"list-style\""));
         assert!(!names_newer_shorthand("Expected shorthand property"));
+    }
+
+    #[test]
+    fn output_without_results_is_an_error_not_clean() {
+        assert!(driver_report("eslint", b"{\"results\":[]}").is_ok());
+        for text in ["", "[]", "{}", "null", "{\"results\":null}"] {
+            assert!(driver_report("eslint", text.as_bytes()).is_err(), "{text}");
+        }
     }
 }

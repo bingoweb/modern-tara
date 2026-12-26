@@ -53,11 +53,11 @@ pub(crate) const COOLDOWN: Duration = Duration::from_secs(600);
 /// file per stack the budget stopped, per repository.
 const COOLDOWN_DIR: &str = "hook-cooldown";
 
-/// The repository top level and the stacks of the scan under way, for the
-/// cooldown the budget starts.
 /// The scan thread's name.
 const WORKER: &str = "modern-tara-hook";
 
+/// The repository top level and the stacks of the scan under way, for the
+/// cooldown the budget starts.
 static RUNNING: Mutex<Option<(PathBuf, Vec<&'static str>)>> = Mutex::new(None);
 
 /// How much longer than what is left of the budget a stack tool may run: the

@@ -595,3 +595,253 @@ fn let_chain_collapsible_if_is_modern_when_the_crate_can_use_it() {
         assert_eq!(exit, 1, "{name}: {v}");
     }
 }
+
+/// `map_unwrap_or` in every edition and version: old code clippy must see.
+const OLD_CODE: &str = "pub fn next(o: Option<u32>) -> u32 {\n    o.map(|v| v + 1).unwrap_or(0)\n}\n";
+
+fn unscanned_reason(v: &Value, name: &str, file: &str) -> Option<String> {
+    let list = stack(v, name)["unscanned"].as_array().unwrap();
+    list.iter().find(|u| u["file"] == file).and_then(|u| u["reason"].as_str()).map(String::from)
+}
+
+/// A changed file no target compiles used to pass as clean: a module behind a
+/// feature is now compiled with `--all-features`, and one that nothing
+/// reaches is unscanned.
+#[test]
+fn rust_files_clippy_never_compiled_are_not_clean() {
+    if !have_rust() {
+        return;
+    }
+    let m = format!("{}\n[features]\nextra = []\n", manifest("gates", "2024", Some("1.100")));
+    let lib = "#[cfg(feature = \"extra\")]\npub mod gated;\npub mod used;\n";
+    let base = [("Cargo.toml", &m[..]), ("src/lib.rs", lib), ("src/used.rs", TRIVIAL), ("src/gated.rs", TRIVIAL), ("src/orphan.rs", TRIVIAL)];
+    let r = repo("gates", &base, &[("src/gated.rs", OLD_CODE), ("src/orphan.rs", OLD_CODE)]);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(findings(&v, "src/gated.rs", "map_unwrap_or").len(), 1, "{v}");
+    assert_eq!(unscanned_reason(&v, "rust", "src/gated.rs"), None, "{v}");
+    let why = unscanned_reason(&v, "rust", "src/orphan.rs").unwrap_or_else(|| panic!("orphan.rs passed as clean: {v}"));
+    assert!(why.contains("clippy did not compile it"), "{why}");
+    assert_eq!(code, 1, "{v}");
+    // Without the finding, the unscanned file alone stops the gate.
+    let (code, v) = scan_with(&r.0, &["--files", "src/orphan.rs", "--all-lines", "--stacks", "rust", "--gate"], &[]);
+    assert_eq!(code, 2, "{v}");
+}
+
+/// A module of another OS is checked for an installed target of that OS, else
+/// it is unscanned: never clean without a word.
+#[test]
+fn a_module_of_another_os_is_checked_or_unscanned() {
+    if !have_rust() {
+        return;
+    }
+    let m = manifest("osgate", "2024", Some("1.100"));
+    let os = if cfg!(windows) { "unix" } else { "windows" };
+    let lib = format!("#[cfg({os})]\npub mod other;\n");
+    let base = [("Cargo.toml", &m[..]), ("src/lib.rs", &lib[..]), ("src/other.rs", TRIVIAL)];
+    let r = repo("osgate", &base, &[("src/other.rs", OLD_CODE)]);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    let found = findings(&v, "src/other.rs", "map_unwrap_or").len();
+    if let Some(why) = unscanned_reason(&v, "rust", "src/other.rs") {
+        assert!(found == 0 && why.contains("rustup target add"), "{why}");
+        assert_eq!(code, 2, "{v}");
+    } else {
+        assert_eq!((found, code), (1, 1), "{v}");
+    }
+}
+
+/// Integration tests, examples, build scripts and `#[path]` modules are
+/// compiled by clippy: they must not be called unscanned.
+#[test]
+fn every_kind_of_target_counts_as_compiled() {
+    if !have_rust() {
+        return;
+    }
+    let m = manifest("kinds", "2024", Some("1.100"));
+    let lib = "#[path = \"../shared/deep one.rs\"]\npub mod deep;\n";
+    let files = ["shared/deep one.rs", "src/bin/tool.rs", "tests/it.rs", "examples/ex.rs", "benches/b.rs", "build.rs"];
+    let main = |body: &str| format!("fn main() {{\n    {body}\n}}\n");
+    let (old, new) = (main("println!(\"a\");"), main("println!(\"b\");"));
+    let mut base = vec![("Cargo.toml", &m[..]), ("src/lib.rs", lib)];
+    base.extend(files.iter().map(|f| (*f, if f.starts_with("shared") { TRIVIAL } else { &old[..] })));
+    let change: Vec<(&str, &str)> = files.iter().map(|f| (*f, if f.starts_with("shared") { TRIVIAL_EDITED } else { &new[..] })).collect();
+    let r = repo("kinds", &base, &change);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(stack(&v, "rust")["unscanned"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(code, 0, "{v}");
+}
+
+/// The compiler names a file as the source spells it (`#[path = "Foo.rs"]`);
+/// where paths ignore letter case that is git's `foo.rs`.
+#[test]
+fn a_file_named_in_another_letter_case_keeps_its_findings() {
+    if !cfg!(any(windows, target_os = "macos")) || !have_rust() {
+        return;
+    }
+    let m = manifest("casing", "2024", Some("1.100"));
+    let base = [("Cargo.toml", &m[..]), ("src/lib.rs", "#[path = \"Foo.rs\"]\npub mod foo;\n"), ("src/foo.rs", TRIVIAL)];
+    let r = repo("casing", &base, &[("src/foo.rs", OLD_CODE)]);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(findings(&v, "src/foo.rs", "map_unwrap_or").len(), 1, "{v}");
+    assert_eq!(code, 1, "{v}");
+}
+
+/// Compiler flags from the caller's environment or the repository's cargo
+/// config must not silence the lints.
+#[test]
+fn cap_lints_outside_the_scan_hides_nothing() {
+    if !have_rust() {
+        return;
+    }
+    let m = manifest("caps", "2024", Some("1.100"));
+    let config = "[build]\nrustflags = [\"--cap-lints\", \"allow\", \"--cfg\", \"kept\"]\n";
+    let lib = "#[cfg(kept)]\npub mod kept;\n";
+    let base = [("Cargo.toml", &m[..]), ("src/lib.rs", lib), ("src/kept.rs", TRIVIAL), (".cargo/config.toml", config)];
+    let r = repo("caps", &base, &[("src/kept.rs", OLD_CODE)]);
+    let (code, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!((findings(&v, "src/kept.rs", "map_unwrap_or").len(), code), (1, 1), "{v}");
+
+    let r = repo("caps-env", &[("Cargo.toml", &m[..]), ("src/lib.rs", TRIVIAL)], &[("src/lib.rs", OLD_CODE)]);
+    for (key, value) in [("CARGO_ENCODED_RUSTFLAGS", "--cap-lints\u{1f}allow"), ("CARGO_BUILD_RUSTFLAGS", "--cap-lints allow")] {
+        let (code, v) = scan_with(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "rust", "--gate"], &[(key, Path::new(value))]);
+        assert_eq!((findings(&v, "src/lib.rs", "map_unwrap_or").len(), code), (1, 1), "{key}: {v}");
+    }
+}
+
+/// `python_requires` in setup.py and a pin with only an upper bound used to be
+/// read as the newest Python: false alarms that stopped the gate.
+#[test]
+fn setup_py_and_an_upper_bound_are_pins() {
+    if !have_python() {
+        return;
+    }
+    let setup = "from setuptools import setup\n\nsetup(\n    name=\"p\",\n    python_requires=\">=3.8\",\n)\n";
+    let (k, from, _) = up040(&[("setup.py", setup)]);
+    assert_eq!((k.as_deref(), from.as_deref()), (Some("needs-newer"), Some(">=3.8")));
+    let (path, text) = pyproject("[project]\nname = \"p\"\nversion = \"0\"\nrequires-python = \"<3.12\"\n");
+    let (k, from, _) = up040(&[(path, &text)]);
+    assert_eq!((k.as_deref(), from.as_deref()), (Some("needs-newer"), Some("<3.12")));
+}
+
+/// A repository git cannot read is that error, never "not a git repository"
+/// and never a scan of the plain folder.
+#[test]
+fn a_broken_repository_is_gits_error() {
+    let r = repo("broken-git", &[("a.py", "x = 1\n")], &[]);
+    let config = r.0.join(".git").join("config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("[broken\n");
+    fs::write(&config, text).unwrap();
+    for extra in [&[][..], &["--all-lines"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_modern-tara")).args(["scan", "--stacks", "python", "--repo"]).arg(&r.0).args(extra).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
+        assert!(err.contains("bad config") && !err.contains("is not a git repository"), "{extra:?}: {err}");
+    }
+}
+
+/// The empty tree of a SHA-256 repository has another id.
+#[test]
+fn a_sha256_repository_without_commits_is_scanned() {
+    if !have_python() {
+        return;
+    }
+    let r = repo("sha256", &[("a.py", "x = str(\"a\")\n")], &[]);
+    fs::remove_dir_all(r.0.join(".git")).unwrap();
+    git(&r.0, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+    git(&r.0, &["add", "-A"]);
+    for extra in [&["--stacks", "python"][..], &["--stacks", "python", "--staged"][..]] {
+        let (_, v) = scan_with(&r.0, extra, &[]);
+        assert_eq!(findings(&v, "a.py", "UP018").len(), 1, "{v}");
+    }
+}
+
+/// A symlink's blob is the path it points to: read as code, a link named
+/// `link.py` gave findings (or a syntax error) for that text.
+#[test]
+fn a_symlink_is_no_source_file() {
+    if !have_python() {
+        return;
+    }
+    let r = repo("symlink", &[("ok.py", "x = 1\n")], &[]);
+    fs::write(r.0.join("target.txt"), "str(\"a\")").unwrap();
+    let blob = Command::new("git").args(["hash-object", "-w", "target.txt"]).current_dir(&r.0).output().unwrap();
+    let entry = format!("120000,{},link.py", String::from_utf8_lossy(&blob.stdout).trim());
+    git(&r.0, &["update-index", "--add", "--cacheinfo", &entry]);
+    write_all(&r.0, &[("new.py", "x = str(\"a\")\n")]);
+    git(&r.0, &["add", "new.py"]);
+    for extra in [&["--staged"][..], &["--staged", "--all-lines"][..]] {
+        let (_, v) = scan_with(&r.0, extra, &[]);
+        assert_eq!((findings(&v, "link.py", "").len(), findings(&v, "new.py", "UP018").len()), (0, 1), "{extra:?}: {v}");
+        assert!(!stack(&v, "python")["files"].as_array().unwrap().iter().any(|f| f == "link.py"), "{extra:?}: {v}");
+    }
+    // Named on its own, the link is an error, never a clean scan of nothing.
+    let out = Command::new(env!("CARGO_BIN_EXE_modern-tara"))
+        .args(["scan", "--staged", "--all-lines", "--gate", "--files", "link.py", "--repo"])
+        .arg(&r.0)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only symlinks (link.py)"));
+    // Renamed into a stack, it is still no source.
+    git(&r.0, &["update-index", "--add", "--cacheinfo", &entry.replace("link.py", "plain")]);
+    git(&r.0, &["commit", "-q", "--no-verify", "-m", "link"]);
+    git(&r.0, &["rm", "-q", "--cached", "plain"]);
+    git(&r.0, &["update-index", "--add", "--cacheinfo", &entry.replace("link.py", "moved.py")]);
+    let (_, v) = scan_with(&r.0, &["--staged"], &[]);
+    assert_eq!(findings(&v, "moved.py", "").len(), 0, "{v}");
+    git(&r.0, &["reset", "-q"]);
+    for extra in [&["--range", "HEAD~1..HEAD"][..], &["--range", "HEAD~1..HEAD", "--all-lines"][..]] {
+        let (_, v) = scan_with(&r.0, extra, &[]);
+        assert_eq!((findings(&v, "link.py", "").len(), findings(&v, "new.py", "UP018").len()), (0, 1), "{extra:?}: {v}");
+    }
+}
+
+/// A flag string in one piece stays valid TOML, and a `--cfg` from the
+/// caller's `RUSTFLAGS` still decides what compiles; `-D warnings` there is no
+/// build error.
+#[test]
+fn compiler_flags_keep_their_cfgs() {
+    if !have_rust() {
+        return;
+    }
+    let m = manifest("flags", "2024", Some("1.100"));
+    let config = "[build]\nrustflags = \"--cap-lints=allow\"\n";
+    let base = [("Cargo.toml", &m[..]), ("src/lib.rs", "#[cfg(kept)]\npub mod kept;\n"), ("src/kept.rs", TRIVIAL), (".cargo/config.toml", config)];
+    let r = repo("flags", &base, &[("src/kept.rs", OLD_CODE)]);
+    let args = ["--range", "HEAD~1..HEAD", "--stacks", "rust", "--gate"];
+    let (code, v) = scan_with(&r.0, &args, &[("RUSTFLAGS", Path::new("-D warnings --cfg kept"))]);
+    assert_eq!((findings(&v, "src/kept.rs", "map_unwrap_or").len(), code), (1, 1), "{v}");
+    let (code, v) = scan_with(&r.0, &args, &[]);
+    assert_eq!((stack(&v, "rust")["status"].as_str(), code), (Some("ok"), 2), "{v}");
+}
+
+/// The extra runs cover what the base run needed: a crate that builds only
+/// with its whole workspace is checked behind its feature too, and the raised
+/// copy repeats the extra run.
+#[test]
+fn an_extra_run_falls_back_to_the_workspace_and_is_raised_too() {
+    if !have_rust() {
+        return;
+    }
+    let ma = format!("{}[features]\nmore = []\n\n[dependencies]\nc = {{ path = \"../c\" }}\n", manifest("a", "2021", Some("1.85")));
+    let mb = format!("{}[dependencies]\nc = {{ path = \"../c\", features = [\"x\"] }}\n", manifest("b", "2024", Some("1.100")));
+    let mc = format!("{}[features]\nx = []\n", manifest("c", "2024", Some("1.85")));
+    let lib = "#[cfg(feature = \"more\")]\npub mod more;\npub fn b() -> u32 {\n    c::gated()\n}\n";
+    let base = [
+        ("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n"),
+        ("a/Cargo.toml", &ma[..]),
+        ("a/src/lib.rs", lib),
+        ("a/src/more.rs", TRIVIAL),
+        ("b/Cargo.toml", &mb[..]),
+        ("b/src/lib.rs", TRIVIAL),
+        ("c/Cargo.toml", &mc[..]),
+        ("c/src/lib.rs", "#[cfg(feature = \"x\")]\npub fn gated() -> u32 {\n    1\n}\n"),
+    ];
+    let code = "pub fn chained(a: Option<u32>, b: bool) -> u32 {\n    if let Some(x) = a {\n        if b {\n            return x;\n        }\n    }\n    a.map(|v| v + 1).unwrap_or(0)\n}\n";
+    let r = repo("extra-ws", &base, &[("a/src/more.rs", code)]);
+    let (_, v) = gate_last_commit(&r.0, "rust");
+    assert_eq!(stack(&v, "rust")["unscanned"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(findings(&v, "a/src/more.rs", "map_unwrap_or").len(), 1, "{v}");
+    let raised = findings(&v, "a/src/more.rs", "collapsible_if");
+    assert_eq!((raised.len(), raised[0]["kind"].as_str()), (1, Some("needs-newer")), "{v}");
+}

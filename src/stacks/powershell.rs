@@ -54,11 +54,10 @@ pub fn host_from_requires(script: &str) -> Option<Host> {
     for line in script.lines() {
         let l = line.trim().to_ascii_lowercase();
         let Some(rest) = l.strip_prefix("#requires") else { continue };
-        if rest.contains("-psedition core") {
-            return Some(Host::Pwsh7);
-        }
-        if rest.contains("-psedition desktop") {
-            return Some(Host::Desktop51);
+        match rest.split_once("-psedition").map(|(_, value)| value.trim_start()) {
+            Some(edition) if edition.starts_with("core") => return Some(Host::Pwsh7),
+            Some(edition) if edition.starts_with("desktop") => return Some(Host::Desktop51),
+            _ => {}
         }
         if let Some(i) = rest.find("-version") {
             let v = rest[i + 8..].trim_start();
@@ -224,10 +223,9 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
             report.unscanned(file, "PSScriptAnalyzer failed on it");
         }
     }
-    let results: Vec<Value> = match v.get("results") {
-        Some(Value::Array(a)) => a.clone(),
-        Some(o @ Value::Object(_)) => vec![o.clone()],
-        _ => Vec::new(),
+    let Some(results) = results_of(&v) else {
+        fail_unscanned(&mut report, "PSScriptAnalyzer output has no results list");
+        return report;
     };
     let host_of: BTreeMap<&String, Host> = groups.iter().flat_map(|(h, fs)| fs.iter().map(move |f| (f, *h))).collect();
     for r in results {
@@ -264,6 +262,16 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
         });
     }
     report
+}
+
+/// The runner's results; it always writes them (one alone as a plain
+/// object), so `None` means nothing says the files were analysed.
+fn results_of(report: &Value) -> Option<Vec<Value>> {
+    match report.get("results")? {
+        Value::Array(a) => Some(a.clone()),
+        o @ Value::Object(_) => Some(vec![o.clone()]),
+        _ => None,
+    }
 }
 
 /// The runner did not analyse anything: every file is unscanned and the stack fails.
@@ -318,6 +326,8 @@ mod tests {
         assert_eq!(host_from_requires("#Requires -Version 7.2\n"), Some(Host::Pwsh7));
         assert_eq!(host_from_requires("#requires -PSEdition Core"), Some(Host::Pwsh7));
         assert_eq!(host_from_requires("#Requires -PSEdition Desktop"), Some(Host::Desktop51));
+        assert_eq!(host_from_requires("#Requires  -PSEdition   Core"), Some(Host::Pwsh7));
+        assert_eq!(host_from_requires("#Requires -PSEdition\tDesktop"), Some(Host::Desktop51));
         assert_eq!(host_from_requires("#Requires -Version 5.1"), None);
         assert_eq!(host_from_requires("Write-Output 1"), None);
     }
@@ -338,5 +348,12 @@ mod tests {
         for dropped in ["PSAvoidUsingPositionalParameters", "PSAvoidUsingCmdletAliases", "PSAvoidUsingWriteHost"] {
             assert!(!RULES.contains(&dropped), "{dropped}");
         }
+    }
+
+    #[test]
+    fn output_without_results_is_an_error_not_clean() {
+        let count = |v: Value| results_of(&v).map(|r| r.len());
+        assert_eq!([json!({"results": []}), json!({"results": {"RuleName": "x"}})].map(count), [Some(0), Some(1)]);
+        assert_eq!([json!({}), json!({"results": null}), json!([])].map(count), [None, None, None]);
     }
 }

@@ -2,7 +2,7 @@
 //! the work tree, or a plain folder. Stacks only see this through `Change`.
 
 use crate::git::Git;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -112,6 +112,15 @@ impl Change {
         }
         copy.overrides = bytes;
         copy
+    }
+
+    /// The symlinks git tracks in the source.
+    pub fn symlinks(&self) -> Result<HashSet<String>, String> {
+        match &self.source {
+            Source::Rev(g, rev) => g.symlinks(Some(rev)),
+            Source::Index(g) | Source::WorkTree(g) => g.symlinks(None),
+            Source::Dir => Ok(HashSet::new()),
+        }
     }
 
     /// Every file the source holds (repo-relative, `/`), skip dirs left out.
@@ -327,6 +336,17 @@ impl Change {
         self.files.keys().filter(|p| crate::stacks::takes(stack, p)).cloned().collect()
     }
 
+    /// The changed file a tool means by `file`: `file` itself when git has it, or, where paths
+    /// ignore letter case, the one git spells differently (`#[path = "Foo.rs"]`
+    /// or `<Compile Include="Src/Foo.cs">` for `src/foo.cs`).
+    pub fn listed_name(&self, file: String) -> String {
+        if !CASE_BLIND_PATHS || self.files.contains_key(&file) || self.exists(&file) {
+            return file;
+        }
+        let key = fold_case(&file);
+        self.files.keys().find(|f| fold_case(f) == key).cloned().unwrap_or(file)
+    }
+
     /// Listing entries under `dir` ("" = root) passing `keep`.
     pub fn under(&self, dir: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
@@ -484,6 +504,11 @@ pub fn invalid_name(rel: &str) -> Option<String> {
     }
     None
 }
+
+/// Whether a path names its file in any letter case: on Windows and macOS,
+/// whose default file systems (NTFS, APFS) ignore case and where git sets
+/// `core.ignorecase`.
+pub const CASE_BLIND_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 
 /// `path` as a file system that ignores letter case compares it: every
 /// character's simple uppercase (when that is one character), so `ı`, `i`

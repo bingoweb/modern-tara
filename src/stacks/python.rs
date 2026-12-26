@@ -25,6 +25,7 @@ enum PinKind {
     RequiresPython,
     Poetry,
     SetupCfg,
+    SetupPy,
     PythonVersionFile,
     Unknown,
 }
@@ -36,6 +37,7 @@ impl PinKind {
             PinKind::RequiresPython | PinKind::Unknown => "requires-python",
             PinKind::Poetry => "poetry python",
             PinKind::SetupCfg => "setup.cfg python_requires",
+            PinKind::SetupPy => "setup.py python_requires",
             PinKind::PythonVersionFile => ".python-version",
         }
     }
@@ -52,6 +54,8 @@ struct Pin {
     source: String,
     kind: PinKind,
     spec: String,
+    /// The Python the file is judged on: the lowest the pin allows, or the
+    /// newest one when it has only an upper bound.
     min: Option<(u32, u32)>,
 }
 
@@ -237,7 +241,7 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
         for (file, why) in lint_failures(&out.stderr_text(), files) {
             broken.entry(file).or_insert_with(|| format!("ruff could not read it: {why}"));
         }
-        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ruff output: {e}"))?;
+        let v = report_of(&out.stdout)?;
         let (h, b) = parse_ruff(copy, &v, ctx.patch);
         hits.extend(h);
         for (file, why) in b {
@@ -245,6 +249,13 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
         }
     }
     Ok((hits, broken))
+}
+
+/// ruff's JSON report: a list, empty when it found nothing. Anything else is
+/// no report, and must not pass for a clean one.
+fn report_of(stdout: &[u8]) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(stdout).map_err(|e| format!("ruff output: {e}"))?;
+    if v.is_array() { Ok(v) } else { Err("ruff output: not a list of diagnostics".into()) }
 }
 
 /// The hits of one ruff JSON report, and the files it could not check (with
@@ -332,11 +343,13 @@ fn lint_failures(stderr: &str, files: &[String]) -> Vec<(String, String)> {
 ///    `ruff --isolated` would not read it.
 /// 2. then folder by folder from the file's own up: `pyproject.toml`
 ///    `project.requires-python`, `[tool.poetry.dependencies] python`,
-///    `setup.cfg` `[options] python_requires`, `.python-version`.
+///    `setup.cfg` `[options] python_requires`, a literal `python_requires` in
+///    `setup.py`, `.python-version`.
 ///
 /// A value that cannot be read falls through to the next source; no source
 /// at all is "unknown" (assumed newest).
 fn pin_for(change: &Change, file: &str) -> Pin {
+    let version = |spec: &str| pins::requires_python_min(spec).or_else(|| pins::requires_python_max(spec));
     let dirs = change::ancestors(change::parent(file));
     if let Some(pin) = ruff_target_pin(change, &dirs) {
         return pin;
@@ -346,12 +359,12 @@ fn pin_for(change: &Change, file: &str) -> Pin {
         let table = change.exists(&pyproject).then(|| change.read_text(&pyproject)).flatten().and_then(|t| t.parse::<toml::Table>().ok());
         if let Some(table) = &table {
             if let Some(spec) = table.get("project").and_then(|p| p.get("requires-python")).and_then(|v| v.as_str()) {
-                return Pin { source: pyproject, kind: PinKind::RequiresPython, spec: spec.to_string(), min: pins::requires_python_min(spec) };
+                return Pin { source: pyproject, kind: PinKind::RequiresPython, spec: spec.to_string(), min: version(spec) };
             }
             let python = table.get("tool").and_then(|t| t.get("poetry")).and_then(|p| p.get("dependencies")).and_then(|d| d.get("python"));
             let spec = python.and_then(|v| v.as_str().or_else(|| v.get("version")?.as_str()));
             if let Some(spec) = spec
-                && let Some(min) = pins::poetry_python_min(spec)
+                && let Some(min) = pins::poetry_python_min(spec).or_else(|| pins::requires_python_max(spec))
             {
                 return Pin { source: pyproject, kind: PinKind::Poetry, spec: spec.to_string(), min: Some(min) };
             }
@@ -359,9 +372,16 @@ fn pin_for(change: &Change, file: &str) -> Pin {
         let setup_cfg = change::join(dir, "setup.cfg");
         if change.exists(&setup_cfg)
             && let Some(spec) = change.read_text(&setup_cfg).and_then(|t| pins::setup_cfg_python_requires(&t))
-            && let Some(min) = pins::requires_python_min(&spec)
+            && let Some(min) = version(&spec)
         {
             return Pin { source: setup_cfg, kind: PinKind::SetupCfg, spec, min: Some(min) };
+        }
+        let setup_py = change::join(dir, "setup.py");
+        if change.exists(&setup_py)
+            && let Some(spec) = change.read_text(&setup_py).and_then(|t| pins::setup_py_python_requires(&t))
+            && let Some(min) = version(&spec)
+        {
+            return Pin { source: setup_py, kind: PinKind::SetupPy, spec, min: Some(min) };
         }
         let pv = change::join(dir, ".python-version");
         if change.exists(&pv)
@@ -580,5 +600,13 @@ mod tests {
         let stderr = "warning: Failed to lint src\\b.py: stream did not contain valid UTF-8\nwarning: Failed to lint other.py: x\nwarning: Failed to lint a.pyi: y\nunrelated\n";
         let named = |f: &str, why: &str| (f.to_string(), why.to_string());
         assert_eq!(lint_failures(stderr, &files), vec![named("src/b.py", "stream did not contain valid UTF-8"), named("a.pyi", "y")]);
+    }
+
+    #[test]
+    fn output_that_is_no_list_is_an_error_not_clean() {
+        assert!(report_of(b"[]").is_ok());
+        for text in ["", "{}", "null", "\"x\""] {
+            assert!(report_of(text.as_bytes()).is_err(), "{text}");
+        }
     }
 }

@@ -63,14 +63,24 @@ fn scan_with(ctx: &Ctx, copy: &Path, files: &[&String], stack: Option<&str>) -> 
             return Err("ast-grep timed out".into());
         }
         check(&out)?;
-        for line in out.stdout_text().lines().filter(|l| l.starts_with('{')) {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            if let Some(m) = parse_match(&v) {
-                matches.push(m);
-            }
-        }
+        matches.extend(parse_stream(&out.stdout_text())?);
     }
     Ok(Some(matches))
+}
+
+/// The matches of `--json=stream`, one JSON object per line and nothing else.
+/// A line that is no match is an error: dropped, its finding would be lost
+/// without a word.
+fn parse_stream(text: &str) -> Result<Vec<Match>, String> {
+    let lines = text.lines().filter(|l| !l.trim().is_empty());
+    lines
+        .map(|line| {
+            let v: Option<Value> = serde_json::from_str(line).ok();
+            v.as_ref()
+                .and_then(parse_match)
+                .ok_or_else(|| format!("ast-grep printed something that is no match: {}", line.chars().take(200).collect::<String>()))
+        })
+        .collect()
 }
 
 /// A build-free hook scan. Unknown pins never make gated rules modern.
@@ -373,7 +383,7 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         check(&out).unwrap();
-        let mut found: Vec<Match> = out.stdout_text().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| parse_match(&v)).collect();
+        let mut found = parse_stream(&out.stdout_text()).unwrap();
         found.sort_by(|a, b| (&a.rule, a.line).cmp(&(&b.rule, b.line)));
         Some(found)
     }
@@ -760,5 +770,13 @@ pub fn f(x: u64, y: u64) -> u64 {
         let f = to_finding("python", m, Some(">=3.12"), false, "");
         assert_eq!((f.kind, f.confidence), (Kind::Modern, Confidence::Low));
         assert!(!f.stops_gate());
+    }
+
+    #[test]
+    fn output_that_is_no_match_is_an_error_not_clean() {
+        assert!(parse_stream("").is_ok_and(|m| m.is_empty()));
+        for text in ["garbage", "{}", "null", "[]", "{\"file\":\"a.rs\""] {
+            assert!(parse_stream(text).is_err(), "{text}");
+        }
     }
 }

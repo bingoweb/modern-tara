@@ -18,7 +18,8 @@ fn hook_help() -> String {
     format!(
         "A Claude Code PostToolUse hook for Edit, Write and MultiEdit. Reads the hook's JSON on
 stdin and scans the edited file's changed lines against HEAD (an untracked file whole),
-with the repository's waivers, when the file is a js, css or python file in
+with the repository's waivers, when the file is a js, css, python, Rust, Go, C# or cargo
+file (Rust, Go and C#: only the catalogue rules, nothing is built) in
 a git work tree and not ignored; an untracked file must also lie outside dependency
 folders (node_modules, .venv, ...) and build output (target, bin, obj of a Rust or
 .NET project), as in scan. TypeScript is linted without type information.
@@ -152,9 +153,9 @@ struct ScanArgs {
     #[arg(long, overrides_with = "git_safe")]
     git_safe: bool,
     /// Seconds each child process may run before it is killed (not per stack: a stack starts
-    /// several; Go has one budget for all its calls). Defaults: rust 900; csharp 300 for the
+    /// several; Go and C/C++ have one budget for all their calls). Defaults: rust 900; csharp 300 for the
     /// restore, 300 for the inventory, 600 for the format; js 300 (eslint), 120 (stylelint);
-    /// python 120; powershell 180; ast-grep 60; go 600 for the whole stack
+    /// python 120; powershell 180; ast-grep 60; go 600 and cpp 300 for the whole stack
     #[arg(long, value_name = "SECONDS", value_parser = timeout_secs)]
     timeout: Option<Duration>,
     /// Exit 1 only for high-confidence `modern` findings, the others are warnings; exit 2 also
@@ -521,6 +522,7 @@ mod tests {
     fn hook_help_states_the_hooks_real_defaults() {
         let (help, _, _) = refused(&["help", "hook"]);
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("js, css, python, Rust, Go, C# or cargo file"), "{help}");
         assert!(flat.contains(&format!("MODERN_TARA_HOOK_TIMEOUT the whole run's budget in seconds (default {DEFAULT_BUDGET_SECS});")), "{help}");
         assert!(
             flat.contains(&format!("MODERN_TARA_HOOK_SLOW seconds after which a run is logged with its phases' times (default {DEFAULT_SLOW_SECS};")),
@@ -561,6 +563,6 @@ mod tests {
     fn the_timeout_help_says_per_child_process() {
         let (help, _, _) = refused(&["scan", "--help"]);
         assert!(!help.contains("per-stack timeout") && help.contains("child process"), "{help}");
-        assert!(help.contains("csharp 300") && help.contains("600 for the format"), "{help}");
+        assert!(help.contains("csharp 300") && help.contains("600 for the format") && help.contains("cpp 300"), "{help}");
     }
 }
