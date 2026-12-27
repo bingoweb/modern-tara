@@ -531,7 +531,15 @@ mod tests {
         removed.sort();
         let left = (live.is_dir(), held.is_dir(), other.is_dir());
         drop(lock);
-        let after = prune_cache(&base, SystemTime::now());
+        // A program another test starts at this moment has the lock too, until it runs.
+        let mut after = Vec::new();
+        for _ in 0..100 {
+            after = prune_cache(&base, SystemTime::now());
+            if !after.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = fs::remove_dir_all(&base);
         assert_eq!(removed, [gone, stale]);
         assert_eq!(left, (true, true, true));

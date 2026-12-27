@@ -1060,7 +1060,17 @@ fn chained(original: Option<std::ffi::OsString>) -> String {
 
 /// The part of [`targets`] that builds the generators of the repository, and
 /// what the compilation of a project consists of.
+///
+/// Outside Windows `MSBuild` turns the backslashes of `_MyType=\"Empty\"` in the
+/// arguments a load reads into slashes. The Visual Basic project then has
+/// errors, and `dotnet format` leaves its types out of the projects that use it
+/// without a word. Visual Basic takes a typographic quote for a quote.
 const GENERATORS: &str = "\
+  <Target Name=\"_ModernTaraQuotes\" BeforeTargets=\"CoreCompile\" Condition=\"'$(OS)' != 'Windows_NT' and '$(DesignTimeBuild)' == 'true' and '$(MSBuildProjectExtension)' == '.vbproj'\">
+    <PropertyGroup>
+      <FinalDefineConstants>$(FinalDefineConstants.Replace('\"', '“'))</FinalDefineConstants>
+    </PropertyGroup>
+  </Target>
   <PropertyGroup>
     <_ModernTaraSteps>PrepareForBuild;ResolveReferences;PrepareResources;Compile</_ModernTaraSteps>
     <_ModernTaraSteps Condition=\"'$(DesignTimeBuild)' == 'true'\">Compile</_ModernTaraSteps>
