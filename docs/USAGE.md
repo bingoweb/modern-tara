@@ -2176,6 +2176,9 @@ To move a pin: edit `tools.toml` (and, for npm, the exact versions in
 `no-array-for-each` is `no-for-each` in unicorn 80; stylelint 18 needs
 stylelint-plugin-use-baseline 1.5.0 and Node ^22.22.2, ^24.15 or 26+), and raise the `NEWEST_*` constants in
 `src/pins.rs` when a new stable ships.
+`overrides` in `js/package.json` lifts `domutils` to a release without known
+advisories: `htmlparser2` 9, which `postcss-html` 2.0.1 needs, asks for the old
+one. Drop it once `postcss-html` takes a newer `htmlparser2`.
 
 
 clang-tidy is pinned to **LLVM 23.1.7**, verified on 2026-12-13 against the
