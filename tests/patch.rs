@@ -144,6 +144,26 @@ fn javascript_patch_applies_and_keeps_same_rule_on_unchanged_and_waived_lines() 
     assert_eq!(after.status.code(), Some(0), "{}", String::from_utf8_lossy(&after.stdout));
 }
 
+/// The `prefer-template` fix of `ESLint` keeps the spaces that stood around each `+`;
+/// the patch has none, whatever the expression, and leaves comments and the
+/// file's own templates alone.
+#[test]
+fn template_literals_in_a_patch_have_no_leftover_spaces() {
+    let s = Scratch::fixture("js");
+    let old = "export const f = async (id, x) => [\n  '/a/' + id + '/b',\n  'n-' + (x + 2) + '.pdf',\n  'k' +\n    (await x) + ' { ' + `${ id }`,\n  'c' + /* why */ id,\n];\n";
+    let new = "export const f = async (id, x) => [\n  `/a/${id}/b`,\n  `n-${x + 2}.pdf`,\n  `k${await x} { ` + `${ id }`,\n  `c${  /* why */ id}`,\n];\n";
+    for name in ["t.mjs", "t.ts"] {
+        fs::write(s.repo().join(name), old).unwrap();
+    }
+    git(&s.repo(), &["add", "-A"], b"");
+    git(&s.repo(), &["commit", "-qm", "templates"], b"");
+    s.scan_patch();
+    git(&s.repo(), &["apply", s.patch().to_str().unwrap()], b"");
+    for name in ["t.mjs", "t.ts"] {
+        assert_eq!(fs::read_to_string(s.repo().join(name)).unwrap(), new, "{name}");
+    }
+}
+
 #[test]
 fn patch_stdout_is_only_diff_with_json_saved_separately() {
     let s = Scratch::fixture("python");
@@ -239,6 +259,28 @@ fn css_native_fix_patch() {
     native_patch("css", "rgb(1 2 3)");
 }
 
+/// stylelint gives one edit per node and pass: the second colour of a
+/// declaration and the second feature of a query come without one. The patch
+/// holds them all, or the line would keep its finding and the file drop out.
+#[test]
+fn css_patch_fixes_every_finding_of_one_declaration() {
+    let s = Scratch(std::env::temp_dir().join(format!("mt-patch-css-overlap-{}", std::process::id())));
+    let file = s.repo().join("a.css");
+    fs::create_dir_all(s.repo()).unwrap();
+    let old = "a {\n  color: red;\n}\n";
+    let new = "\u{feff}/* ğ */\na {\n  box-shadow: 0 1px rgba(1, 2, 3, 0.5), 0 2px rgba(4, 5, 6, 0.25), 0 3px rgba(7, 8, 9, 0.75);\n}\n@media (min-width: 10px) and (max-width: 20px) {\n  a {\n    color: rgba(1, 2, 3, 0.5);\n  }\n}\n";
+    fs::write(&file, old).unwrap();
+    git(&s.repo(), &["init", "-q", "-b", "main"], b"");
+    git(&s.repo(), &["add", "-A"], b"");
+    git(&s.repo(), &["commit", "-qm", "base"], b"");
+    fs::write(&file, new).unwrap();
+    git(&s.repo(), &["commit", "-qam", "change"], b"");
+    let (report, diff) = s.scan_patch();
+    git(&s.repo(), &["apply", s.patch().to_str().unwrap()], b"");
+    let want = "\u{feff}/* ğ */\na {\n  box-shadow: 0 1px rgb(1 2 3 / 0.5), 0 2px rgb(4 5 6 / 0.25), 0 3px rgb(7 8 9 / 0.75);\n}\n@media (width >= 10px) and (width <= 20px) {\n  a {\n    color: rgb(1 2 3 / 0.5);\n  }\n}\n";
+    assert_eq!(fs::read_to_string(&file).unwrap(), want, "{diff}{report}");
+}
+
 #[test]
 fn go_native_suggested_fix_patch() {
     native_patch("go", "v any");
@@ -247,6 +289,165 @@ fn go_native_suggested_fix_patch() {
 #[test]
 fn csharp_dotnet_format_patch() {
     native_patch("csharp", "Contains('a')");
+}
+
+/// A C# file with fixes that reach beyond their finding's line: a collection
+/// expression has its closing bracket below it, a generated regex adds a member
+/// and makes its class partial. The patched project still builds, keeps its
+/// lines and line ends (a file with LF gets no CRLF from Windows), the
+/// finding on an unchanged line stays, and so does the `DllImport`, whose
+/// successor needs a setting in the project file.
+#[test]
+fn csharp_patch_takes_whole_fixes_and_still_builds() {
+    for end in ["\n", "\r\n"] {
+        let s = Scratch::fixture("csharp");
+        let old = [
+            "internal static class Old",
+            "{",
+            "    internal static string[] Kept() => new[] { \"kept\" };",
+            "    internal static void Unused() { int unused = 1; }",
+        ];
+        let new = [
+            "",
+            "    internal static bool First(string s) => s.IndexOf(\"a\", System.StringComparison.Ordinal) >= 0;",
+            "",
+            "    internal static string[] Second(bool x, string b) =>",
+            "        x",
+            "            ? new[]",
+            "            {",
+            "                \"one\",",
+            "                b,",
+            "            }",
+            "            : new[]",
+            "            {",
+            "                \"two\",",
+            "                b,",
+            "            };",
+            "}",
+            "",
+            "internal static class Matcher",
+            "{",
+            "    internal static bool Third(string s) =>",
+            "        System.Text.RegularExpressions.Regex.IsMatch(s, \"^[a-z]+$\");",
+            "}",
+            "",
+            "internal static class Native",
+            "{",
+            "    [System.Runtime.InteropServices.DllImport(\"kernel32.dll\")]",
+            "    internal static extern uint GetTickCount();",
+            "}",
+            "",
+        ];
+        let file = s.repo().join("Several.cs");
+        fs::write(&file, [&old[..], &["}", ""]].concat().join(end)).unwrap();
+        git(&s.repo(), &["add", "-A"], b"");
+        git(&s.repo(), &["commit", "-qm", "old"], b"");
+        fs::write(&file, [&old[..], &new[..]].concat().join(end)).unwrap();
+        // The formatter calls each member it adds to a class in one run `MyRegex`.
+        let is_match = |name: &str, pattern: &str| {
+            format!("    internal static bool {name}(string s) =>{end}        System.Text.RegularExpressions.Regex.IsMatch(s, \"{pattern}\");{end}")
+        };
+        for (file, class, members) in [
+            ("Split.One.cs", "Split", is_match("One", "^a+$")),
+            ("Split.Two.cs", "Split", is_match("Two", "^b+$")),
+            ("Twice.cs", "Twice", format!("{}{end}{}", is_match("One", "^a+$"), is_match("Two", "^b+$"))),
+        ] {
+            fs::write(s.repo().join(file), format!("internal static partial class {class}{end}{{{end}{members}}}{end}")).unwrap();
+        }
+        git(&s.repo(), &["add", "-A"], b"");
+        git(&s.repo(), &["commit", "-qm", "several"], b"");
+        let (report, diff) = s.scan_patch();
+        let skipped = report["patch"]["skipped"].to_string();
+        assert!(skipped.contains("does not compile as before: Split."), "{report}");
+        assert!(skipped.contains("SYSLIB1045: the formatter gives the members") && !diff.contains("Twice.cs"), "{report}\n{diff}");
+        assert_ne!(diff.contains("Split.One.cs"), diff.contains("Split.Two.cs"), "one of the two members can stay: {diff}");
+        assert!(report["patch"]["files"] == 2 && !diff.contains("modern-tara"), "{report}\n{diff}");
+        assert!(report["patch"]["skipped"].to_string().contains("App.csproj does not set `AllowUnsafeBlocks`"), "{report}");
+        git(&s.repo(), &["apply", s.patch().to_str().unwrap()], b"");
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after.matches("\r\n").count(), if end == "\n" { 0 } else { after.matches('\n').count() }, "{after:?}");
+        let lines: Vec<&str> = after.lines().map(str::trim).collect();
+        for line in [old[2].trim(), "\"one\",", "\"two\",", "b,", "];", "internal static partial class Matcher"] {
+            assert!(lines.contains(&line), "{line} in {after}");
+        }
+        assert!(!after.contains("Ordinal") && !after.contains("Regex.IsMatch(") && after.contains("GeneratedRegex("), "{after}");
+        let build = Command::new("dotnet").args(["build", "-nologo", "-v", "q"]).current_dir(s.repo()).output().unwrap();
+        assert!(build.status.success(), "{}\n{after}", String::from_utf8_lossy(&build.stdout));
+    }
+}
+
+/// The compile check of a patch writes into the copy only, wherever the
+/// project puts its output, runs nothing hung on the copy of that output, and
+/// passes no file of a project the compiler never got to.
+#[test]
+fn csharp_patch_check_leaves_the_machine_alone_and_passes_nothing_unchecked() {
+    let s = Scratch::fixture("csharp");
+    let own = s.0.join("own");
+    fs::create_dir_all(&own).unwrap();
+    for file in ["Out.dll", "Out.xml", "Out.pdb", "Out.sarif"] {
+        fs::write(own.join(file), "mine").unwrap();
+    }
+    let at = |file: &str| own.join(file).display().to_string();
+    let project = |rest: &str| {
+        format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>\n{rest}</Project>\n")
+    };
+    let out = format!(
+        "  <PropertyGroup><AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath><OutputPath>{}</OutputPath><DocumentationFile>{}</DocumentationFile><PdbFile>{}</PdbFile><ErrorLog>{}</ErrorLog></PropertyGroup>
+  <Target Name=\"Install\" AfterTargets=\"CopyFilesToOutputDirectory\"><WriteLinesToFile File=\"{}\" Lines=\"installed\" /></Target>\n",
+        at(""),
+        at("Out.xml"),
+        at("Out.pdb"),
+        at("Out.sarif"),
+        at("installed.txt")
+    );
+    let far = format!("  <PropertyGroup><IntermediateOutputPath>{}</IntermediateOutputPath></PropertyGroup>\n", at("obj/"));
+    let uses = |name: &str, more: &str| project(&format!("  <ItemGroup><ProjectReference Include=\"../{name}/{name}.csproj\" {more}/></ItemGroup>\n"));
+    let signed = "  <PropertyGroup><SignAssembly>true</SignAssembly><AssemblyOriginatorKeyFile>gone.snk</AssemblyOriginatorKeyFile></PropertyGroup>\n";
+    // `Lost` needs a file only its own build machine has, `Signed` a key.
+    for (dir, text) in [
+        ("Out", project(&out)),
+        ("Far", project(&far)),
+        ("Lost", project("")),
+        ("Signed", project(signed)),
+        ("NeedsLost", uses("Lost", "")),
+        ("NeedsOut", uses("Out", "Targets=\"Build\" ")),
+    ] {
+        fs::create_dir_all(s.repo().join(dir)).unwrap();
+        fs::write(s.repo().join(dir).join(format!("{dir}.csproj")), text).unwrap();
+    }
+    fs::write(s.repo().join("Lost/Lost.cs"), "namespace Lost;\n\npublic class Half\n{\n    public Generated Other { get; set; }\n}\n").unwrap();
+    // The project at the root would compile them all.
+    fs::write(s.repo().join("App.csproj"), project("  <ItemGroup><Compile Remove=\"*/**\" /></ItemGroup>\n")).unwrap();
+    git(&s.repo(), &["add", "-A"], b"");
+    git(&s.repo(), &["commit", "-qm", "projects"], b"");
+    let dirs = ["Out", "Far", "Lost", "Signed", "NeedsLost", "NeedsOut"];
+    for dir in dirs {
+        let text = format!("namespace {dir};\n\npublic static class New\n{{\n    public static bool Has(string s) => s.Contains(\"a\");\n}}\n");
+        fs::write(s.repo().join(dir).join("New.cs"), text).unwrap();
+    }
+    git(&s.repo(), &["add", "-A"], b"");
+    git(&s.repo(), &["commit", "-qm", "code"], b"");
+    let (report, diff) = s.scan_patch();
+    let found = |dir: &str| report["findings"].as_array().unwrap().iter().any(|f| f["file"] == format!("{dir}/New.cs") && f["rule"] == "CA1847");
+    assert!(dirs.iter().all(|dir| found(dir)), "{report}");
+    let taken: Vec<&str> = dirs.into_iter().filter(|dir| diff.contains(&format!("+++ b/{dir}/New.cs"))).collect();
+    assert_eq!(taken, ["Out", "NeedsOut"], "{report}\n{diff}");
+    let skipped = |dir: &str| {
+        let all = report["patch"]["skipped"].as_array().unwrap();
+        all.iter().filter(|s| s["file"] == format!("{dir}/New.cs")).map(|s| s["reason"].as_str().unwrap()).collect::<Vec<_>>().join("\n")
+    };
+    for dir in ["Lost", "NeedsLost"] {
+        assert!(
+            skipped(dir).contains("no verified fix: ") && skipped(dir).contains("does not compile in the copy") && skipped(dir).contains("CS0246"),
+            "{report}"
+        );
+    }
+    assert!(skipped("Signed").contains("does not compile in the copy without the patch either") && skipped("Signed").contains("CS7027"), "{report}");
+    assert!(skipped("Far").contains("outside the repository"), "{report}");
+    for file in ["Out.dll", "Out.xml", "Out.pdb", "Out.sarif"] {
+        assert_eq!(fs::read_to_string(own.join(file)).unwrap(), "mine", "{file}");
+    }
+    assert!(!own.join("installed.txt").exists() && !own.join("obj/Far.dll").exists());
 }
 
 #[test]

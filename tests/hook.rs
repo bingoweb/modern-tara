@@ -850,6 +850,31 @@ fn the_budget_ends_a_slow_scan_and_its_tools() {
     assert!(!s.0.join("filter-ran").exists(), "the filter outlived the hook");
 }
 
+/// The suggested patch is checked with a second scan inside the same budget.
+/// When that one runs out (or panics), the findings of the first are printed
+/// all the same, without the patch, and the stack is not left out afterwards.
+/// Debug builds only: the stall and the panic are the hook's own test switches.
+#[test]
+fn the_budget_or_a_panic_in_the_patch_keeps_the_findings() {
+    if !have_python() || !cfg!(debug_assertions) {
+        return;
+    }
+    let s = Scratch::new("budget-patch");
+    committed(&s.repo(), &[("app.py", OLD_PY)]);
+    write(&s.repo(), &[("app.py", &format!("{OLD_PY}print(str(\"y\"))\n"))]);
+    let event = payload("Edit", &s.file("app.py").to_string_lossy(), &s.repo());
+    for (switch, value) in [("MODERN_TARA_HOOK_STALL", "patch"), ("MODERN_TARA_HOOK_PANIC", "patch")] {
+        let run = s.run(&[], &event, &[("MODERN_TARA_HOOK_TIMEOUT", OsStr::new("12")), (switch, OsStr::new(value))]);
+        assert_eq!(run.code, Some(0), "{switch}: {}", run.stderr);
+        let text = run.context();
+        assert!(text.contains("1 high-confidence modern finding(s) in app.py") && !text.contains("Suggested patch"), "{switch}: {text}");
+    }
+    let log = s.log();
+    assert!(log.contains("app.py: stopped: the suggested patch took longer than the 12s budget (MODERN_TARA_HOOK_TIMEOUT)"), "{log}");
+    assert!(!log.contains("left out in this repository"), "{log}");
+    assert!(s.edit("Edit", "app.py").context().contains("Suggested patch"), "{}", s.log());
+}
+
 /// After the budget stops a stack in a repository, edits there leave it out
 /// for ten minutes, logging that once; then it runs again. The clean filter
 /// (git takes 6 s) is gone after the first edit, so only the cooldown keeps

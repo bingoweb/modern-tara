@@ -264,6 +264,9 @@ pub struct StackReport {
     pub fixes: Vec<crate::patch::Fix>,
     /// Touched files the stack could not scan, with the reason.
     pub unscanned: BTreeMap<String, String>,
+    /// Scanned files a pass for newer versions did not get to in time: what
+    /// was found there cannot be compared with another scan.
+    pub partial: BTreeSet<String>,
     /// The rule ids that ran (tool rules and catalogue rules).
     pub rules: Vec<String>,
     /// `--allow-skipped` names this stack: skipped or unscanned does not fail `--gate`.
@@ -285,6 +288,7 @@ impl StackReport {
             findings: Vec::new(),
             fixes: Vec::new(),
             unscanned: BTreeMap::new(),
+            partial: BTreeSet::new(),
             rules: Vec::new(),
             allowed: false,
         }

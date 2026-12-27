@@ -538,6 +538,334 @@ fn csharp_project_whose_design_time_build_fails_is_unscanned() {
     assert_ne!(code, 0, "{v}");
 }
 
+/// `NuGet` warns about a package on its own: one that is in the framework
+/// already (NU1510), one with a known vulnerability (NU1903, which can appear
+/// overnight). In a project that treats warnings as errors that failed the
+/// restore of the copy, and every file was unscanned. It says nothing about
+/// the code: the files are scanned.
+#[test]
+fn csharp_package_warnings_as_errors_do_not_stop_the_scan() {
+    let project = |framework: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    {framework}\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"System.Text.Json\" Version=\"10.0.0\" />\n  </ItemGroup>\n</Project>\n"
+        )
+    };
+    let r = repo(
+        "cs-nuwarn",
+        &[
+            (
+                "Directory.Build.props",
+                "<Project>\n  <PropertyGroup>\n    <NuGetAudit>true</NuGetAudit>\n    <NuGetAuditMode>all</NuGetAuditMode>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n",
+            ),
+            ("App/App.csproj", &project("<TargetFramework>net10.0</TargetFramework>")),
+            ("App/Old.cs", &old_code("Old")),
+            ("Multi/Multi.csproj", &project("<TargetFrameworks>net10.0</TargetFrameworks>")),
+            ("Multi/Old.cs", &old_code("Old")),
+        ],
+    );
+    let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "csharp", "--gate", "--quiet"]);
+    let Some(report) = usable(&v, "csharp") else { return };
+    assert_eq!(unscanned(&v, "csharp"), vec![], "{report}");
+    for file in ["App/Old.cs", "Multi/Old.cs"] {
+        assert!(has(&v, file, "CA1510") && has(&v, file, "IDE0161"), "{file}: {:?}", findings_in(&v, file));
+    }
+    assert!(!report["message"].as_str().unwrap().contains("restore failed"), "{report}");
+    assert_eq!(code, 1, "{report}");
+}
+
+/// A managed DLL of the newest installed SDK.
+fn sdk_dll(name: &str) -> Option<PathBuf> {
+    let out = Command::new("dotnet").arg("--list-sdks").output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (version, folder) = text.lines().last()?.split_once(" [")?;
+    Some(Path::new(folder.trim_end_matches(']')).join(version).join(name)).filter(|p| p.is_file())
+}
+
+/// `dotnet format` prints a warning of a project's design-time build in the
+/// words of a failure ("Msbuild failed when processing the file"). A project
+/// that got through its build was analysed, in every target framework; one
+/// whose build stopped in one framework was not, nor one that got through it
+/// with an error or without one of its references.
+#[test]
+fn csharp_build_warning_is_no_failed_load() {
+    let project = |frameworks: &str, task: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    {frameworks}\n  </PropertyGroup>\n  <Target Name=\"Talk\" BeforeTargets=\"ResolveReferences\">\n    {task}\n  </Target>\n</Project>\n"
+        )
+    };
+    let one = "<TargetFramework>net10.0</TargetFramework>";
+    let dll = |name: &str, path: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    {one}\n  </PropertyGroup>\n  <ItemGroup>\n    <Reference Include=\"{name}\"><HintPath>{path}</HintPath></Reference>\n  </ItemGroup>\n</Project>\n"
+        )
+    };
+    let two = "<TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks>";
+    let r = repo(
+        "cs-warn",
+        &[
+            ("Warn/Warn.csproj", &project(one, "<Warning Text=\"only a warning\" />")),
+            ("Warn/Old.cs", &old_code("Old")),
+            ("Two/Two.csproj", &project(two, "<Warning Text=\"only a warning\" />")),
+            ("Two/Old.cs", &old_code("Old")),
+            (
+                "Half/Half.csproj",
+                &project(
+                    two,
+                    "<Warning Text=\"a warning first\" /><Error Text=\"boom in one framework\" Condition=\"'$(TargetFramework)' == 'netstandard2.0'\" />",
+                ),
+            ),
+            ("Half/Old.cs", &old_code("Old")),
+            // Neither stops the build: a DLL that is not there is a warning, and
+            // the build host goes on after the error of such a task.
+            ("Dll/Dll.csproj", &dll("Vendor", "libs/Vendor.dll")),
+            ("Dll/Old.cs", &old_code("Old")),
+            ("Soft/Soft.csproj", &project(one, "<Error Text=\"soft boom\" ContinueOnError=\"$(ContinueOnError)\" /><Warning Text=\"a warning last\" />")),
+            ("Soft/Old.cs", &old_code("Old")),
+            // One the repository holds, beside the projects.
+            ("Held/Held.csproj", &dll("Newtonsoft.Json", "../libs/Newtonsoft.Json.dll")),
+            ("Held/Old.cs", &old_code("Old")),
+        ],
+    );
+    let Some(held) = sdk_dll("Newtonsoft.Json.dll") else { return };
+    fs::create_dir_all(r.0.join("libs")).unwrap();
+    fs::copy(held, r.0.join("libs/Newtonsoft.Json.dll")).unwrap();
+    git(&r.0, &["add", "-Af"]);
+    git(&r.0, &["commit", "-qm", "dll"]);
+    let (code, v) = scan(&r.0, &["--all-lines", "--stacks", "csharp", "--gate", "--quiet"]);
+    let Some(report) = usable(&v, "csharp") else { return };
+    let left: Vec<String> = unscanned(&v, "csharp").into_iter().map(|(f, _)| f).collect();
+    assert_eq!(left, ["Dll/Old.cs", "Half/Old.cs", "Soft/Old.cs"], "{report}");
+    let why = |file: &str| reason_for(&v, "csharp", file).unwrap();
+    assert!(why("Soft/Old.cs").contains("soft boom") && why("Dll/Old.cs").contains("Vendor"), "{report}");
+    let reason = reason_for(&v, "csharp", "Half/Old.cs").unwrap();
+    assert!(reason.contains("MSBuild failed on Half/Half.csproj") && reason.contains("boom in one framework"), "{reason}");
+    assert!(has(&v, "Warn/Old.cs", "CA1510") && has(&v, "Two/Old.cs", "IDE0161"), "{v}");
+    assert!(report["message"].as_str().unwrap().contains("MSBuild warned on Warn/Warn.csproj"), "{report}");
+    assert_eq!(code, 1, "the findings stop the gate: {report}");
+}
+
+/// A project for net10.0 with `rest` in it.
+fn cs_project(rest: &str) -> String {
+    format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n  </PropertyGroup>\n{rest}</Project>\n")
+}
+
+/// A [`cs_project`] with these items.
+fn cs_items(items: &str) -> String {
+    cs_project(&format!("  <ItemGroup>\n    {items}\n  </ItemGroup>\n"))
+}
+
+/// Has an IDE0090 when the type of [`CS_SHARED`] is known.
+const CS_USES: &str = "namespace App;\n\npublic static class Uses\n{\n    public static string M()\n    {\n        Shared.Settings s = new Shared.Settings();\n        return s.Name;\n    }\n}\n";
+const CS_SHARED: &str = "namespace Shared;\n\npublic class Settings\n{\n    public string Name { get; set; } = \"\";\n}\n";
+
+/// What a project uses from the rest of the repository is in the copy: a
+/// linked source (without it a rule about its types says nothing, and no tool
+/// complains), an import, a shared project, a project in another language.
+/// `Old s = new Old();` is only an IDE0090 when `Old` is known. The mark of a
+/// loaded project stays in the copy, also for one named by an absolute path.
+#[test]
+fn csharp_projects_find_what_they_use_elsewhere_in_the_repository() {
+    let (project, items, uses, shared) = (cs_project, cs_items, CS_USES, CS_SHARED);
+    let shared_items = "<Project>\n  <ItemGroup>\n    <Compile Include=\"$(MSBuildThisFileDirectory)Settings.cs\" />\n  </ItemGroup>\n</Project>\n";
+    // A generator in small: a source made of an input the project names or not.
+    let make = |input: &str| {
+        project(&format!(
+            "  <Target Name=\"Make\" BeforeTargets=\"CoreCompile\">\n    <ReadLinesFromFile File=\"{input}\">\n      <Output TaskParameter=\"Lines\" ItemName=\"Made\" />\n    </ReadLinesFromFile>\n    <WriteLinesToFile File=\"$(IntermediateOutputPath)Made.g.cs\" Lines=\"@(Made)\" Overwrite=\"true\" />\n    <ItemGroup>\n      <Compile Include=\"$(IntermediateOutputPath)Made.g.cs\" />\n    </ItemGroup>\n  </Target>\n"
+        ))
+    };
+    let basic = "Namespace Global.Shared\n    Public Class Settings\n        Public Property Name As String = \"\"\n    End Class\nEnd Namespace\n";
+    let r = repo(
+        "cs-elsewhere",
+        &[
+            ("shared/one/Settings.cs", shared),
+            ("shared/items/Settings.cs", shared),
+            ("shared/items/Shared.projitems", shared_items),
+            ("build/common.props", "<Project>\n  <PropertyGroup>\n    <Common>true</Common>\n  </PropertyGroup>\n</Project>\n"),
+            ("vb/Words.vbproj", &project("")),
+            ("vb/Settings.vb", basic),
+            ("client/client.esproj", "<Project Sdk=\"Microsoft.VisualStudio.JavaScript.Sdk/1.0.0-none\" />\n"),
+            ("Link/Link.csproj", &items("<Compile Include=\"../shared/one/Settings.cs\" Link=\"Settings.cs\" />")),
+            ("Link/Uses.cs", uses),
+            ("Wild/Wild.csproj", &items("<Compile Include=\"../shared/one/**/*.cs\" />")),
+            ("Wild/Uses.cs", uses),
+            ("Gone/Gone.csproj", &items("<Compile Include=\"Made.cs\" />")),
+            ("Gone/Uses.cs", uses),
+            ("Items/Items.csproj", &project("  <Import Project=\"../shared/items/Shared.projitems\" Label=\"Shared\" />\n")),
+            ("Items/Uses.cs", uses),
+            ("Import/Import.csproj", &project("  <Import Project=\"../build/common.props\" />\n")),
+            (
+                "Import/Uses.cs",
+                &format!(
+                    "{shared}\npublic class Old\n{{\n    public Settings Make()\n    {{\n        Settings s = new Settings();\n        return s;\n    }}\n}}\n"
+                ),
+            ),
+            ("Basic/Basic.csproj", &items("<ProjectReference Include=\"../vb/Words.vbproj\" />")),
+            ("Basic/Uses.cs", uses),
+            (
+                "Web/Web.csproj",
+                &items(
+                    "<ProjectReference Include=\"../client/client.esproj\" ReferenceOutputAssembly=\"false\" />\n    <Compile Include=\"../shared/one/Settings.cs\" />",
+                ),
+            ),
+            ("Web/Uses.cs", uses),
+            ("fs/Words.fsproj", &items("<Compile Include=\"Words.fs\" />")),
+            ("fs/Words.fs", "namespace Words\n\ntype Word = { Text: string }\n"),
+            (
+                "Both/Both.csproj",
+                &items(
+                    "<ProjectReference Include=\"../client/client.esproj\" ReferenceOutputAssembly=\"false\" />\n    <ProjectReference Include=\"../fs/Words.fsproj\" />\n    <Compile Include=\"../shared/one/Settings.cs\" />",
+                ),
+            ),
+            ("Both/Uses.cs", uses),
+            (
+                "Order/Order.csproj",
+                &items(
+                    "<ProjectReference Include=\"../fs/Words.fsproj\" ReferenceOutputAssembly=\"false\" />\n    <Compile Include=\"../shared/one/Settings.cs\" />",
+                ),
+            ),
+            ("Order/Uses.cs", uses),
+            ("Near/Near.csproj", &make("Settings.axaml")),
+            ("Near/Settings.axaml", shared),
+            ("Near/Uses.cs", uses),
+            ("Named/Named.csproj", &make("../protos/Settings.proto")),
+            ("protos/Settings.proto", shared),
+            ("Named/Uses.cs", uses),
+            ("List/List.csproj", &items("<AdditionalFiles Include=\"Made.txt\" />")),
+            ("List/Uses.cs", uses),
+            // References no path in the project file gives.
+            ("lib/Lib.csproj", &project("")),
+            ("lib/Settings.cs", shared),
+            ("Prop/Prop.csproj", &items("<ProjectReference Include=\"$(MSBuildThisFileDirectory)../lib/Lib.csproj\" />")),
+            ("Prop/Uses.cs", uses),
+            ("Two/Two.csproj", &items("<ProjectReference Include=\"../vb/Words.vbproj;../lib2/Lib2.csproj\" />")),
+            ("Two/Uses.cs", &uses.replace("Shared.", "Second.")),
+            ("lib2/Lib2.csproj", &project("")),
+            ("lib2/Settings.cs", &shared.replace("Shared", "Second")),
+            (
+                "Above/Directory.Build.targets",
+                "<Project>\n  <ItemGroup>\n    <ProjectReference Include=\"$(MSBuildThisFileDirectory)../lib/*.csproj\" />\n  </ItemGroup>\n</Project>\n",
+            ),
+            ("Above/Above.csproj", &project("")),
+            ("Above/Uses.cs", uses),
+            // Two solutions, each with its own `$(SolutionDir)`.
+            ("sol/All.slnx", "<Solution>\n  <Project Path=\"App/App.csproj\" />\n</Solution>\n"),
+            ("sol/App/App.csproj", &items("<Compile Include=\"$(SolutionDir)Shared/*.cs\" />")),
+            ("sol/App/Uses.cs", uses),
+            ("sol/Shared/Settings.cs", shared),
+            ("sol2/All.slnx", "<Solution>\n  <Project Path=\"App/App.csproj\" />\n</Solution>\n"),
+            ("sol2/App/App.csproj", &items("<Compile Include=\"$(SolutionDir)Other/Settings.cs\" />")),
+            ("sol2/App/Uses.cs", uses),
+            ("sol2/Other/Settings.cs", shared),
+        ],
+    );
+    let apart = temp("cs-apart");
+    fs::write(apart.0.join("Apart.csproj"), project("")).unwrap();
+    fs::write(apart.0.join("Settings.cs"), shared).unwrap();
+    let there = apart.0.join("Apart.csproj").display().to_string();
+    fs::create_dir_all(r.0.join("Far")).unwrap();
+    fs::write(r.0.join("Far/Far.csproj"), items(&format!("<ProjectReference Include=\"{there}\" />"))).unwrap();
+    fs::write(r.0.join("Far/Uses.cs"), uses).unwrap();
+    git(&r.0, &["add", "-A"]);
+    git(&r.0, &["commit", "-qm", "far"]);
+    let (_, v) = scan(&r.0, &["--all-lines", "--stacks", "csharp", "--gate", "--quiet"]);
+    let Some(report) = usable(&v, "csharp") else { return };
+    let left: Vec<String> = unscanned(&v, "csharp").into_iter().map(|(f, _)| f).collect();
+    // The shared files have no project of their own, one input of `Gone` and
+    // of `List` is in no commit, and `Both` needs a project behind one it does not.
+    let apart_from_a_project = ["shared/items/Settings.cs", "shared/one/Settings.cs", "sol/Shared/Settings.cs", "sol2/Other/Settings.cs"];
+    assert_eq!(left, [&["Both/Uses.cs", "Gone/Uses.cs", "List/Uses.cs"][..], &apart_from_a_project].concat(), "{report}");
+    assert!(reason_for(&v, "csharp", "Both/Uses.cs").unwrap().contains("dotnet format loads no F# project"), "{report}");
+    assert!(reason_for(&v, "csharp", "Gone/Uses.cs").unwrap().contains("Gone/Gone.csproj needs Gone/Made.cs"), "{report}");
+    assert!(reason_for(&v, "csharp", "List/Uses.cs").unwrap().contains("List/List.csproj needs List/Made.txt"), "{report}");
+    let missed: Vec<&str> = ["Link", "Wild", "Items", "Import", "Basic", "Web", "Far", "Order", "Near", "Named", "Prop", "Two", "Above", "sol/App", "sol2/App"]
+        .into_iter()
+        .filter(|dir| !has(&v, &format!("{dir}/Uses.cs"), "IDE0090"))
+        .collect();
+    assert_eq!(missed, Vec::<&str>::new(), "{v}");
+    let marks: Vec<_> = fs::read_dir(&apart.0).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains("modern-tara")).collect();
+    assert!(marks.is_empty(), "{marks:?}");
+}
+
+/// A type a source generator of the repository makes is known. One that nothing
+/// in the copy gives, or only a real build, leaves its file unscanned: the
+/// rules say nothing about it, only the compiler does.
+#[test]
+fn csharp_types_that_nothing_gives_leave_a_file_unscanned() {
+    let (project, items, uses, shared) = (cs_project, cs_items, CS_USES, CS_SHARED);
+    let generator = items(
+        "<Reference Include=\"$(RoslynTargetsPath)/bincore/Microsoft.CodeAnalysis.dll\" />\n    <Reference Include=\"$(RoslynTargetsPath)/bincore/Microsoft.CodeAnalysis.CSharp.dll\" />",
+    );
+    // A target a design-time build does not run.
+    let made_late = |before: &str, items: &str| {
+        let list = if items.is_empty() { "<ItemGroup><Compile Include=\"obj/Made.g.cs\" /></ItemGroup>" } else { "" };
+        project(&format!(
+            "{items}  <Target Name=\"Make\" BeforeTargets=\"{before}\" Condition=\"'$(DesignTimeBuild)' != 'true'\">\n    <Copy SourceFiles=\"Settings.txt\" DestinationFiles=\"obj/Made.g.cs\" />\n    {list}\n  </Target>\n"
+        ))
+    };
+    let make_settings = format!(
+        "using Microsoft.CodeAnalysis;\n\nnamespace Gen;\n\n[Generator]\npublic class Maker : IIncrementalGenerator\n{{\n    public void Initialize(IncrementalGeneratorInitializationContext context) =>\n        context.RegisterPostInitializationOutput(static c => c.AddSource(\"Settings.g.cs\", {shared:?}));\n}}\n"
+    );
+    let r = repo(
+        "cs-types",
+        &[
+            // Its `Shared` is nowhere: generated, not in git, in a submodule.
+            ("Lost/Lost.csproj", &project("")),
+            ("Lost/Uses.cs", uses),
+            // The key of a signed project is not in git: that takes no type away.
+            ("Signed/Signed.csproj", &project("  <PropertyGroup>\n    <SignAssembly>true</SignAssembly>\n    <AssemblyOriginatorKeyFile>gone.snk</AssemblyOriginatorKeyFile>\n  </PropertyGroup>\n")),
+            ("Signed/Settings.cs", shared),
+            ("Signer/Signer.csproj", &items("<ProjectReference Include=\"../Signed/Signed.csproj\" />")),
+            ("Signer/Uses.cs", uses),
+            // A source only a real build makes: nobody names it, or the project does.
+            ("Late/Late.csproj", &made_late("CoreCompile", "")),
+            ("Late/Settings.txt", shared),
+            ("Late/Uses.cs", uses),
+            ("Early/Early.csproj", &made_late("PrepareForBuild", "  <ItemGroup>\n    <Compile Include=\"obj/Made.g.cs\" />\n  </ItemGroup>\n")),
+            ("Early/Settings.txt", shared),
+            ("Early/Uses.cs", uses),
+            // A source generator of the repository, one that does not compile.
+            ("gen/Gen.csproj", &generator),
+            ("gen/Gen.cs", &make_settings),
+            ("Made/Made.csproj", &items("<ProjectReference Include=\"../gen/Gen.csproj\" OutputItemType=\"Analyzer\" ReferenceOutputAssembly=\"false\" />")),
+            ("Made/Uses.cs", uses),
+            // One that needs a library, which it hands on as such projects do.
+            (
+                "gen2/Gen2.csproj",
+                &generator.replace(
+                    "</Project>",
+                    "  <ItemGroup>\n    <ProjectReference Include=\"../dep/Dep.csproj\" />\n  </ItemGroup>\n  <PropertyGroup>\n    <GetTargetPathDependsOn>$(GetTargetPathDependsOn);AddNeeded</GetTargetPathDependsOn>\n  </PropertyGroup>\n  <Target Name=\"AddNeeded\">\n    <ItemGroup>\n      <TargetPathWithTargetPlatformMoniker Include=\"$(TargetDir)Dep.dll\" IncludeRuntimeDependency=\"false\" />\n    </ItemGroup>\n  </Target>\n</Project>",
+                ),
+            ),
+            ("gen2/Gen2.cs", &make_settings.replace("namespace Gen;", "namespace Gen2;").replace("));\n}", " + Dep.Words.End));\n}")),
+            ("dep/Dep.csproj", &project("")),
+            ("dep/Words.cs", "namespace Dep;\n\npublic static class Words\n{\n    public static string End => \"\";\n}\n"),
+            ("Rich/Rich.csproj", &items("<ProjectReference Include=\"../gen2/Gen2.csproj\" OutputItemType=\"Analyzer\" ReferenceOutputAssembly=\"false\" />")),
+            ("Rich/Uses.cs", uses),
+            ("bad/Bad.csproj", &generator),
+            ("bad/Bad.cs", "namespace Bad;\n\npublic class Maker : Missing\n{\n}\n"),
+            (
+                "Unmade/Unmade.csproj",
+                &items("<ProjectReference Include=\"../bad/Bad.csproj\" OutputItemType=\"Analyzer\" ReferenceOutputAssembly=\"false\" />"),
+            ),
+            ("Unmade/Uses.cs", uses),
+        ],
+    );
+    let (_, v) = scan(&r.0, &["--all-lines", "--stacks", "csharp", "--gate", "--quiet"]);
+    let Some(report) = usable(&v, "csharp") else { return };
+    let left: Vec<String> = unscanned(&v, "csharp").into_iter().map(|(f, _)| f).collect();
+    assert_eq!(left, ["Early/Uses.cs", "Late/Uses.cs", "Lost/Uses.cs", "Unmade/Uses.cs", "bad/Bad.cs"], "{report}");
+    let reason = |file: &str| reason_for(&v, "csharp", file).unwrap();
+    assert!(reason("Lost/Uses.cs").contains("Lost/Uses.cs CS0246") && reason("Late/Uses.cs").contains("Late/Uses.cs CS0246"), "{report}");
+    assert!(reason("Early/Uses.cs").contains("Early/Early.csproj needs Early/obj/Made.g.cs"), "{report}");
+    assert!(reason("Unmade/Uses.cs").contains("bad/Bad.csproj"), "{report}");
+    for known in ["Made", "Rich", "Signer"] {
+        assert!(has(&v, &format!("{known}/Uses.cs"), "IDE0090"), "{known}: {v}");
+    }
+    let message = report["message"].as_str().unwrap();
+    assert!(message.contains("Signed/Signed.csproj could not be built in the copy") && message.contains("CS7027"), "{message}");
+    assert!(message.contains("Signer/Signer.csproj could not be built in the copy"), "{message}");
+}
+
 // ---------- PowerShell ----------
 
 /// `Invoke-ScriptAnalyzer -Path` takes a wildcard: `a[1].ps1` used to match

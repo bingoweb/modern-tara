@@ -51,6 +51,36 @@ const isFile = (p) => {
 // ESLint/stylelint ranges are UTF-16; Rust patches use UTF-8 byte offsets.
 const nativeEdit = (code, fix) => fix ? [{ start: Buffer.byteLength(code.slice(0, fix.range[0])), end: Buffer.byteLength(code.slice(0, fix.range[1])), text: fix.text }] : [];
 
+/**
+ * What ESLint's prefer-template writes for `old`, without the spaces it carries
+ * over from around each `+` (`${  id  }`). As it is where it does not parse.
+ */
+function tidyTemplates(text, old) {
+  // Loaded here, for a patch with such a fix, and not for every run.
+  const compiler = require('typescript');
+  const head = 'async function* f() { return ';
+  const file = compiler.createSourceFile('t.tsx', `${head}${text}; }`, compiler.ScriptTarget.Latest, false, compiler.ScriptKind.TSX);
+  if (file.parseDiagnostics.length > 0) return text;
+  const gaps = [];
+  const visit = (node) => {
+    if (compiler.isBinaryExpression(node)) {
+      visit(node.left);
+      visit(node.right);
+    } else if (compiler.isTemplateExpression(node) && !old.includes(node.getText(file))) {
+      for (const { expression, literal } of node.templateSpans) {
+        gaps.push([expression.pos, expression.getStart(file)], [expression.end, literal.getStart(file)]);
+      }
+    }
+  };
+  const written = file.statements[0]?.body?.statements[0]?.expression;
+  if (written) visit(written);
+  let out = text;
+  for (const [from, to] of gaps.toReversed()) {
+    if (/^\s+$/.test(file.text.slice(from, to))) out = out.slice(0, from - head.length) + out.slice(to - head.length);
+  }
+  return out;
+}
+
 const inCopy = (rel) => `${norm(job.root).replace(/\/+$/, '')}/${rel}`;
 
 function relative(root, filePath) {
@@ -408,7 +438,7 @@ async function runEslint() {
   overlayNodeModules(ts, job.root, job.repo);
   const browserslist = require('browserslist');
   const { ESLint } = await import('eslint');
-  const { astroScan, buildConfig, loadFor, ruleIds, NULLISH, SAFE_NAMESPACE, SAFE_NULLISH, FALSY_LEFT } = await import('./modern-tara.eslint.mjs');
+  const { astroScan, buildConfig, loadFor, ruleIds, NULLISH, SAFE_NAMESPACE, SAFE_NULLISH, FALSY_LEFT, NO_TYPES } = await import('./modern-tara.eslint.mjs');
   const parsers = await loadFor(job.files);
   const wanted = ruleIds();
   const results = [];
@@ -417,6 +447,8 @@ async function runEslint() {
   const rules = new Set();
   const seen = new Set();
   const commonjsClassic = new Set();
+  const lostModules = new Set();
+  let lostIn = 0;
 
   // TypeScript's view of each file and its browserslist targets, before linting:
   // a file tsc emits as CommonJS gets no module rules.
@@ -527,6 +559,9 @@ async function runEslint() {
       const reportsOf = (id, key) => new Set(r.messages.filter((m) => m.ruleId === id).map(key));
       const safe = reportsOf(SAFE_NULLISH, (m) => `${place(m)}:${m.messageId}`);
       const falsy = reportsOf(FALSY_LEFT, place);
+      const lost = reportsOf(NO_TYPES, (m) => m.message);
+      if (lost.size > 0) lostIn++;
+      for (const name of lost) lostModules.add(name);
       const originalCode = job.patch ? r.source ?? fs.readFileSync(r.filePath, 'utf8') : '';
       for (const m of r.messages) {
         if (!m.ruleId || !(wanted.has(m.ruleId) || m.ruleId.startsWith('es-x/'))) continue;
@@ -545,7 +580,9 @@ async function runEslint() {
         const out = { file: entry?.path ?? file, line: m.line, column: m.column, rule: m.ruleId, messageId: m.messageId ?? null, message: m.message, fixable: Boolean(m.fix), client };
         if (job.patch) {
           const bom = originalCode.startsWith('\uFEFF') ? 1 : 0;
-          out.edits = nativeEdit(originalCode, m.fix && m.fix.range[0] >= 0 ? { range: m.fix.range.map((n) => n + bom), text: m.fix.text } : null);
+          const range = m.fix && m.fix.range[0] >= 0 ? m.fix.range.map((n) => n + bom) : null;
+          const text = range && m.ruleId === 'prefer-template' ? tidyTemplates(m.fix.text, originalCode.slice(...range)) : m.fix?.text;
+          out.edits = nativeEdit(originalCode, range && { range, text });
         }
         if (m.ruleId === NULLISH) out.nullishSafe = safe.has(`${place(m)}:${m.messageId}`) && !falsy.has(place(m));
         results.push(out);
@@ -562,6 +599,10 @@ async function runEslint() {
   }
   for (const file of commonjsClassic) {
     warnings.push(`${file} is in classic-scripts but uses require/module/exports/__dirname (CommonJS): unicorn/prefer-module still applies`);
+  }
+  if (lostIn > 0) {
+    const names = [...lostModules].slice(0, 3).join(', ') + (lostModules.size > 3 ? ', ...' : '');
+    notes.push(`no types were found for ${lostModules.size} module(s) that ${lostIn} TypeScript file(s) import (${names}): the type-aware rules say nothing about values that come from there${[...lostModules].every((n) => n.startsWith('.')) ? '' : ' (are the packages installed?)'}.`);
   }
   if (strictNullNote) notes.push('prefer-nullish-coalescing needs strictNullChecks; it was skipped where the tsconfig lacks it.');
   const components = job.files.filter((f) => COMPONENT_KINDS.has(f.kind)).length;
@@ -633,6 +674,22 @@ function smallestEdit(code, { range: [start, end], text }) {
   let tail = 0;
   while (tail < old.length - head && tail < text.length - head && old.at(-1 - tail) === text.at(-1 - tail)) tail++;
   return { start: start + head, end: end - tail, text: text.slice(head, text.length - tail) };
+}
+
+/**
+ * `edit`, found in a text that already holds the `applied` edits (offsets in the
+ * code they were made for), as an edit of that code; null where it touches one.
+ */
+function editOfOriginal(edit, applied) {
+  let { start, end } = edit;
+  for (const a of applied.toSorted((x, y) => x.start - y.start)) {
+    if (end <= a.start) break;
+    if (start < a.start + a.text.length) return null;
+    const grown = a.text.length - (a.end - a.start);
+    start -= grown;
+    end -= grown;
+  }
+  return { start, end, text: edit.text };
 }
 
 /** The deepest node of a postcss root (or document) whose source range holds line:column. */
@@ -745,6 +802,9 @@ async function runStylelint() {
       if (!(await stylelint.rules[rule])?.meta?.fixable) continue;
       // Lines, columns and edits all count from after a BOM.
       let text = code.replace(/^\uFEFF/, '');
+      const bom = code.length - text.length;
+      const applied = [];
+      let placed = Boolean(job.patch); // whether an edit's place in the file is known
       let open = outs.map((out) => ({ out, at: offsetOf(text, out.line, out.column) }));
       for (let round = 0; round < 8 && open.length > 0; round++) {
         const res = await stylelint.lint({ ...options, code: text, config: { ...options.config, rules: { [rule]: options.config.rules[rule] } } });
@@ -753,11 +813,17 @@ async function runStylelint() {
         open = open.filter(({ out, at }) => {
           const w = found.get(at);
           if (w?.text !== out.message) return false;
-          if (w.fix) out.fixable = true;
-          return !w.fix;
+          if (!w.fix) return true;
+          out.fixable = true;
+          const e = placed && editOfOriginal(smallestEdit(text, w.fix), applied);
+          if (e) out.edits = nativeEdit(code, { range: [e.start + bom, e.end + bom], text: e.text });
+          return false;
         });
         const edits = warnings.filter((w) => w.fix).map((w) => smallestEdit(text, w.fix)).toSorted((a, b) => b.start - a.start);
         if (edits.length === 0) break;
+        const originals = edits.map((e) => editOfOriginal(e, applied));
+        if (originals.includes(null)) placed = false;
+        else applied.push(...originals);
         for (const e of edits) text = text.slice(0, e.start) + e.text + text.slice(e.end);
         open = open.flatMap(({ out, at }) => {
           let moved = at;

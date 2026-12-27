@@ -13,13 +13,14 @@
 //! It always exits 0 (exit 2 would block Claude Code) and never writes to
 //! stderr. Whatever goes wrong (unreadable input, a git or `modern-tara.toml`
 //! error, a stack that fails, the time budget running out, a panic) ends in
-//! no output and a line in the hook log.
+//! no output and a line in the hook log; once the scan is done and only its
+//! patch is missing, the findings are still printed.
 
 use crate::change;
 use crate::cli;
 use crate::copy;
 use crate::git::{self, Git, PathState, PathStatus, Top};
-use crate::report::{Confidence, Finding, Kind, Status};
+use crate::report::{Confidence, Finding, Kind, StackReport, Status};
 use crate::stacks;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -60,6 +61,14 @@ const WORKER: &str = "modern-tara-hook";
 /// cooldown the budget starts.
 static RUNNING: Mutex<Option<(PathBuf, Vec<&'static str>)>> = Mutex::new(None);
 
+/// When the run started and when its budget ends.
+static SPAN: OnceLock<(Instant, Option<Instant>)> = OnceLock::new();
+
+/// What the hook says once the scan is through and only the suggested patch,
+/// checked with a second scan, is missing: the budget, an error or a panic
+/// may take the patch away then, not the findings.
+static FOUND: Mutex<Option<String>> = Mutex::new(None);
+
 /// How much longer than what is left of the budget a stack tool may run: the
 /// budget always runs out first, so its log line names the cause (a tool's
 /// own timeout would say "raise --timeout", which the hook has not).
@@ -76,8 +85,12 @@ const LOG_LIMIT: u64 = 1 << 20;
 const LOG_LINE_CHARS: usize = 4000;
 
 /// Debug builds only, for the tests: `main` or `worker` makes that thread
-/// panic, to show where a panic ends up.
+/// panic, to show where a panic ends up; `patch` the patch's part of the scan.
 const PANIC_ENV: &str = "MODERN_TARA_HOOK_PANIC";
+
+/// Debug builds only, for the tests: `patch` makes that part of the scan wait
+/// until the budget ends it.
+const STALL_ENV: &str = "MODERN_TARA_HOOK_STALL";
 
 /// Findings listed one per line; the rest are counted.
 const LISTED: usize = 10;
@@ -123,6 +136,7 @@ fn guarded(extra: &[String], started: Instant) {
         log(&note);
     }
     let deadline = started.checked_add(budget);
+    let _ = SPAN.set((started, deadline));
     let (tx, rx) = mpsc::channel();
     let worker = std::thread::Builder::new().name(WORKER.into()).spawn(move || {
         test_panic("worker");
@@ -132,13 +146,23 @@ fn guarded(extra: &[String], started: Instant) {
         log(&format!("cannot start the scan thread: {e}"));
         return;
     }
-    match rx.recv_timeout(budget) {
-        Ok(Some(text)) => emit(&text),
-        // Nothing to say, or the scan thread panicked (the panic hook logged it).
-        Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+    let found = || FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let text = match rx.recv_timeout(budget) {
+        Ok(Some(text)) => Some(text),
+        // Nothing to say, or an error or a panic (both logged) after the findings, if any.
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => found(),
         Err(RecvTimeoutError::Timeout) => {
             STOPPED.store(true, Ordering::SeqCst);
             crate::proc::stop_children();
+            let text = found();
+            if let Some(text) = text {
+                log(&format!(
+                    "stopped: the suggested patch took longer than the {}s budget ({BUDGET_ENV}); the findings are printed without it",
+                    budget.as_secs()
+                ));
+                emit(&text);
+                return;
+            }
             let cooled = cool_down();
             let also = if cooled.is_empty() {
                 String::new()
@@ -146,8 +170,33 @@ fn guarded(extra: &[String], started: Instant) {
                 format!("; {} left out in this repository for {} minutes", cooled.join(", "), COOLDOWN.as_secs() / 60)
             };
             log(&format!("stopped: the scan took longer than the {}s budget ({BUDGET_ENV}){also}", budget.as_secs()));
+            None
         }
+    };
+    if let Some(text) = text {
+        emit(&text);
     }
+}
+
+/// Called by the scan between its findings and their patch: keeps what there
+/// is to say in [`FOUND`]. False when the patch is not worth starting: its
+/// check is a second scan, and less is left of the budget than the first took.
+pub(crate) fn found(file: &str, findings: &[Finding], reports: &[StackReport]) -> bool {
+    if reports.iter().all(|r| r.status != Status::Error) {
+        let findings: Vec<&Finding> = findings.iter().filter(|f| f.file == file).collect();
+        *FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = context(file, &findings);
+    }
+    test_panic("patch");
+    if cfg!(debug_assertions) && std::env::var_os(STALL_ENV).is_some_and(|v| v == "patch") {
+        std::thread::sleep(Duration::from_secs(600));
+    }
+    let Some((started, Some(deadline))) = SPAN.get() else { return true };
+    room_for_a_second_scan(*started, *deadline, Instant::now())
+}
+
+/// Whether as much is left at `now` as the scan took since `started`.
+fn room_for_a_second_scan(started: Instant, deadline: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(started) <= deadline.saturating_duration_since(now)
 }
 
 /// The text to print, or `None`; every failure is logged here.
@@ -581,6 +630,15 @@ fn clip(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_starts_only_with_time_for_a_second_scan() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert!(room_for_a_second_scan(start, after(15), after(7)));
+        assert!(!room_for_a_second_scan(start, after(15), after(8)));
+        assert!(!room_for_a_second_scan(start, after(15), after(20)));
+    }
 
     #[test]
     fn patch_context_limit_includes_headers_and_never_truncates() {

@@ -294,7 +294,8 @@ fn run_scan(o: &cli::Opts) -> Result<Scanned, String> {
     warnings.extend(reports.iter().flat_map(|r| r.warnings.iter().cloned()));
     warnings.extend(waivers.warnings(today, o.all_lines));
 
-    let patch = if ctx.patch { Some(patch::generate(&ctx, &findings, &before, &reports)?) } else { None };
+    let worth_a_patch = o.hook.is_none() || hook::found(o.files.first().map_or("", String::as_str), &findings, &reports);
+    let patch = if ctx.patch && worth_a_patch { Some(patch::generate(&ctx, &findings, &before, &reports)?) } else { None };
     if let Some(patch) = &patch {
         warnings.extend(patch.warnings());
     }

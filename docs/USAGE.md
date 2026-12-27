@@ -23,7 +23,8 @@ and otherwise the tracked working-tree files are scanned. Waivers from that sour
 apply before counting. `--stacks` still limits tools, with the usual skipped-stack
 gate rules, but writing an inventory requires a complete scan of all stacks;
 `--allow-skipped` cannot authorize an incomplete inventory. A failed inventory
-write leaves an existing inventory intact when the scan is incomplete.
+write leaves an existing inventory intact when the scan is incomplete. A C++
+file whose needs-newer passes ran out of time counts as incomplete here too.
 
 There is no default inventory path. Only `--baseline-write FILE` writes one;
 an explicitly requested path inside the repository is allowed. Paths are relative
@@ -417,18 +418,45 @@ currently has no gate-stopping modern findings and supplies no patch.
 
 Atomic edits are selected before applying them to temporary copies. Native
 edits outside the changed lines, cross-file or overlapping edits exclude
-the entire file with a warning. Formatter hunks wholly outside eligible
-findings are discarded; a hunk mixing eligible and unchanged/non-definite
-lines excludes the entire file, since partial hunk trimming would lose the
-native fix's guarantees. Context lines in the final diff may be unchanged;
-only its actual additions/deletions make edits. UTF-8 source (including
-CRLF) is supported; other encodings and work-tree paths through symlinks
-are omitted.
+the entire file with a warning. Context lines in the final diff may be
+unchanged; only its actual additions/deletions make edits. UTF-8 source
+(including CRLF) is supported; other encodings and work-tree paths through
+symlinks are omitted.
+
+`dotnet format` hands back whole files, not edits, and a fix may reach far
+from its finding: a closing bracket, a new `[GeneratedRegex]` member and the
+`partial` of its class. So each diagnostic is fixed in all its files at once,
+in a scratch copy where a `#pragma warning disable` around every other finding
+(waived, or on an unchanged line) keeps it as it is, and the next diagnostic
+starts from that result. In each file, a diagnostic's changes are taken whole
+or not at all: they are left out, with the reason, when they reach an
+unchanged line or a finding that is to stay. New lines get the file's own line
+ends. SYSLIB1054 is left out where the project does not set
+`AllowUnsafeBlocks`: the code `[LibraryImport]` generates needs it, and the
+patch changes no project file. SYSLIB1045 is left out in a file with several
+such findings: the formatter can give the members it adds the same name.
+
+The `prefer-template` fix of ESLint keeps the spaces around each `+`
+(`${  id  }`); the patch drops them, comments and the file's own templates
+excepted.
 
 The patched copy is scanned again with the same pins and source revision.
 The same rule must disappear from the fixed location and its occurrence
 count must decrease; an incomplete recheck or a remaining diagnostic
 excludes that file. After exclusions, remaining files are rechecked together.
+Patched C# is also compiled in the copy, as some fixes of `dotnet format` do
+not fit the code around them (two files of a partial class that both get a
+`MyRegex`). A file stays in the patch only when its project compiles and the
+compiler has no error and no `CS` warning the source did not have; the files of
+a project that does not compile there without the patch either (a signing key
+that is not in git) are left out, as their fixes cannot be checked. The
+projects with patched files and those they reference are compiled, not the ones
+that reference them, nor another project that links a patched file
+(`<Compile Include="../A/F.cs" />`): build the solution after applying a patch. The build stops at the compiler's output and leaves it in
+the copy, whatever `OutputPath`, `DocumentationFile`, `PdbFile` or `ErrorLog`
+say; a project whose `IntermediateOutputPath` is outside the repository is not
+compiled. Targets hung on `Build` or on the copy of the output (an installer)
+do not run, those hung on the compilation or on the references do.
 The final diff has repository-relative `a/` and `b/` paths and is checked
 by `git apply --check` against the original bytes in a temporary directory.
 
@@ -642,7 +670,10 @@ A verified suggested diff is appended when it has at most 40 lines and
 and `PATCH_BYTES` constants in `src/hook.rs`. Larger diffs are omitted whole,
 never truncated. Patch generation and rechecking run inside the same total
 time budget (15 seconds by default), under the same worker and process-tree
-timeout. No patch file is written by the hook.
+timeout. The recheck is a second scan: it is not started when the first took
+longer than what is left of the budget, and when the budget runs out during
+it, the findings are printed without the diff (with a line in the hook log,
+and no cooldown). No patch file is written by the hook.
 
 At most ten findings are listed, then `… and <k> more`. The last finding-summary line counts
 the `low` findings (`baseline` ones included) and the `needs-newer` ones, and
@@ -653,7 +684,8 @@ mentioned.
 The exit code is always 0 and nothing is written to stderr. Input that is
 not a `PostToolUse` payload, an edit tool's payload without a path, a git or
 `modern-tara.toml` error, a stack that ends in `error`, the time budget
-running out and a panic all end without output and with one line in the
+running out and a panic all end without output (once the scan is done and only
+its diff is missing, with the findings) and with one line in the
 hook log: `MODERN_TARA_HOOK_LOG`, else `modern-tara/hook.log` in the OS
 cache folder (`%LOCALAPPDATA%` on Windows, `$XDG_CACHE_HOME` or `~/.cache`
 on Linux, `~/Library/Caches` on macOS), moved to `<log>.1` (replacing the one before) when it grows past
@@ -681,7 +713,7 @@ budget runs out the hook logs it and exits; the tools still running end with
 it (the Job Object on Windows; on Linux and macOS their process groups are
 killed), and the run's temp folder is left for a later run's sweep.
 
-A budget stop also starts a cooldown: for the next 10 minutes, edits in the
+A budget stop during the scan also starts a cooldown: for the next 10 minutes, edits in the
 same repository (top level) leave out the stacks that run was scanning with,
 before any further git call, so a repository whose scan (or whose git, a
 slow clean filter say) cannot finish in time does not cost every edit the
@@ -1018,6 +1050,10 @@ the ESLint and /css configs set `linterOptions.noInlineConfig: true`, stylelint 
 with `ignoreDisables`, and clippy gets every reported lint (and the
 `pedantic`, `style`, `complexity`, `perf` and `suspicious` groups) as
 `--force-warn`, so `#[allow]`, `#[expect]` and `deny` do not change them.
+That also turns on the lints a derive or attribute macro allows in the code it
+generates, which clippy then reports at the type or name the macro was given:
+`redundant_closure`, `redundant_closure_for_method_calls` and
+`needless_question_mark` are dropped where that place holds no `|` or `?`.
 `--cap-lints` is always `warn`: `allow` in the `rustflags` of a repository's
 `.cargo/config.toml` (changed in the copy only), or in `RUSTFLAGS`,
 `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS` or
@@ -1185,6 +1221,7 @@ every clippy lint and every ESLint, stylelint and @eslint/css rule (see [JSON](#
 | JS/TS | unicorn `no-useless-spread`, `prefer-negative-index`, `prefer-string-slice` (`substr()` findings), and every other ESLint rule but `prefer-nullish-coalescing` and the rows below | the ESLint message carries a `fix` | no `fix` (a suggestion alone does not count) |
 | JS/TS | unicorn and typescript-eslint `prefer-includes`, unicorn `prefer-array-find`, `prefer-spread`, `prefer-group-by`, `prefer-array-some`, `no-for-each` (`BEHAVIOUR_CHANGING_FIX` in `src/stacks/js.rs`) | never | always: the autofix is known to change behaviour on the values the rule is meant for. `[NaN].indexOf(NaN) !== -1` is false, `[NaN].includes(NaN)` true; `[, 5].filter((x) => x !== 1)[0]` is 5, `.find(...)` `undefined`; `s.slice()` on a string becomes the array `[...s]`; `Object.groupBy()` has no prototype where the `{}` it replaces had one; `[, 1].findIndex((x) => x === undefined) !== -1` is true, `.some(...)` skips the hole; `Array(3).forEach(f)` never calls `f`, `for (const x of Array(3))` does, 3 times |
 | JS/TS | unicorn `prefer-string-slice` on `substring()` | never | always: its fix `s.slice(Math.max(0, start))` is longer and `substring` is not deprecated |
+| JS/TS | unicorn `prefer-global-this` | the finding is about Node's `global` | it is about `window` or `self`: they are the global object only in a real browser window or worker, and a test that runs the script on Node with a `window` of its own (a `vm` context, `global.window = dom.window`) gives it another object |
 | JS/TS | unicorn `no-for-loop` | never | always: its for-of fix changes behaviour on strings (UTF-16 units against code points) and unicorn cannot tell strings from arrays |
 | JS/TS | unicorn `no-array-sort`, `no-array-reverse` (`toSorted`/`toReversed`, ES2023) | never | always: there is no autofix and the mutation may be intended |
 
@@ -1224,10 +1261,12 @@ resolver reads the one nearest each project), while `msbuild-sdks` (the
 versions of project SDKs such as MSTest.Sdk or Traversal) stays; a copied
 global.json that is not JSON even with comments allowed goes whole.
 `message` says the copy runs on the installed SDK. The
-touched projects and their
-`ProjectReference` closure are copied twice, along with the props,
-`nuget.config` and `.editorconfig` above them. A `modern-tara.slnx` is
-generated and restored in each copy. The two copies then run in parallel:
+repository, or what the touched projects need of a large one, is copied
+twice. A `modern-tara.slnx` with the touched projects is generated and
+restored in each copy: at the root or, when a project file uses
+`$(SolutionDir)`, one in each folder with a `.sln` or `.slnx` nearest above
+some of them, so that each project sees the folder its own solution gives it.
+The two copies then run in parallel:
 `dotnet format style` with IDE0019 IDE0020 IDE0028 IDE0038 IDE0041 IDE0066
 IDE0078 IDE0083 IDE0161 IDE0290 IDE0300-IDE0306 IDE0330 IDE0360 IDE0090
 IDE0057 IDE0056 IDE0074 IDE0031 IDE0029 IDE0030 IDE0270, and `dotnet format
@@ -1237,8 +1276,45 @@ CA1872 (all present in the .NET 10 and .NET 11 SDKs). `dotnet format`
 reports only diagnostics that have a code fix, so CA1863 (`CompositeFormat`,
 no fix) is not run: it reported nothing on SDK 10.0.404 or 11.0.100.
 
-The tool's files sit in the copy's `.modern-tara/` folder.
-`modern-tara.globalconfig` (`is_global`, `global_level = 1000000`, above a
+A source or generator input that is not in the copy takes its types away, the
+rules say nothing about them, and no tool complains. So a repository of up to
+10,000 files is copied whole, except for projects of other kinds (`.fsproj`,
+`.esproj`), with pictures, sound, fonts and archives as empty files. Of a larger
+one the copy holds every file of the folders of the touched projects and of those
+they reference and, from the whole repository, the C#, Visual Basic and shared
+projects, the `.props`, `.targets`, `.projitems` and `.tasks` files, the
+`.nupkg` files, and what those projects and files name: each file by its name, and
+for a wildcard that leaves the project's folder (`../shared/**/*.cs`) the files
+with that extension in folders of that name, or in all folders when a property
+hides the name. Not seen there are a wildcard without an extension on `None`,
+`Content` or `EmbeddedResource`, and paths only a task or a program puts
+together. A project is also found when its reference is a list, begins with a
+property or stands in an imported file, as MSBuild is asked for the references
+too: in a larger repository the changed files of a project that refers to one
+whose sources were not copied are unscanned. A file over 8 MiB is copied only when
+it is named so or is in the folder of one of those projects (up to 256 MiB). When a
+source, project, import or library of these did not reach the copy, the changed C#
+files are unscanned; for another file `message` says so.
+
+An analyzer or source generator that is a project of the repository
+(`OutputItemType="Analyzer"`) is built in the copy before `dotnet format` runs, as
+its types would be missing without a word; when it does not compile, the changed
+files of the projects that use it are unscanned.
+
+Last, the compiler runs in the style copy on what `dotnet format` loaded: on the
+touched projects and those they reference, with `DesignTimeBuild=true`, so a
+source that only a real build makes is missing here as it was there. Only the
+compiler tells of a name it does not know. When it reports an error in the code (or
+a source or reference that is not there), or does not finish, the changed files of
+that project are unscanned with that reason: a type may come from a file that is
+not in git, from a submodule or from a step of the build. When something else fails
+before it (a task of the project, a signing key that is not in git), or a project
+refers to one outside the repository, `message` says that this was not checked. The
+targets of the repository and its packages that run at design time run in the copy
+twice this way. The compilation costs a few seconds for one project and about half a
+minute to a minute for a solution of 480 files.
+
+The tool's files sit in the copy's `.modern-tara/` folder. `modern-tara.globalconfig` (`is_global`, `global_level = 1000000`, above a
 repository `.globalconfig`'s default 100) sets these IDs to `suggestion` and
 picks the modern style options (for example, file-scoped namespaces;
 collection expressions only where the types match exactly,
@@ -1258,6 +1334,10 @@ tool's file. The targets add the global config to the compilation, set
 `EnableNETAnalyzers` and `RunAnalyzers` to true, clear `CodeAnalysisRuleSet`,
 raise `WarningLevel` 0 to 4 and remove the reported IDs from `NoWarn` (any
 case, `;` or `,` lists), at evaluation and again just before `CoreCompile`.
+They also keep warnings as warnings in the copy (`TreatWarningsAsErrors` and
+`WarningsAsErrors` off) and turn `NuGetAudit` off: a package with a new
+advisory (NU1903) or one the framework already has (NU1510) says nothing
+about the code, and as an error it would leave the whole project unscanned.
 
 After the restore, `dotnet msbuild` asks each copied project (each framework
 of a multi-targeting one) for its `Compile` items and its
@@ -1265,7 +1345,9 @@ of a multi-targeting one) for its `Compile` items and its
 compiles (a `<Compile Remove>` or a condition leaves it out) is unscanned;
 so is every changed file of a project MSBuild cannot evaluate, except the
 files `dotnet format` reported on (it still loads a project with a missing
-import). `dotnet format --no-restore` skips a project without
+import). When a touched project, or one it references, names a source, an
+analyzer or an `AdditionalFiles` entry that is not there after the load (a generated file that
+is not in git), its changed files are unscanned too. `dotnet format --no-restore` skips a project without
 `project.assets.json` ("Required references did not load ... Run `dotnet
 restore`") and exits 0, so when the restore fails, `message` says so and
 the files of every touched project whose closure has a project without
@@ -1279,11 +1361,27 @@ format` runs with `--verbosity diag`, which prints each project whose
 design-time build failed while the workspace loaded ("Msbuild failed when
 processing the file '...' with message: ..."; the default verbosity says only
 "Warnings were encountered while loading the workspace", and the exit code
-stays 0). Such a project can load without its references or documents, so
-the files of every touched project whose closure holds it are unscanned and
-`message` has the error. This is conservative: an `<Error>` in a target before
-`CoreCompile` or reference resolution also counts, although `dotnet format`
-was seen to analyse such a project anyway. An exit code other than 0 or 2
+stays 0). It prints the same line for a mere warning of that build, and
+neither its code nor its severity. So the injected targets leave a mark next
+to the project once `CoreCompile` is reached, and `dotnet msbuild` runs the
+same design-time build of the named projects again to see the codes. With the
+mark of every framework, no error and no warning of MSBuild itself (`MSB…`:
+a reference it did not find, a command that failed), the project loaded and
+`message` only repeats the warning; MSB3270 and MSB3277, another processor or
+version of a reference it did take, do not count either. The targets drop the
+references that give no types: one with `ReferenceOutputAssembly="false"` (and no
+`OutputItemType`) and one to an `.esproj`, `.njsproj`, `.dcproj` or `.wixproj`.
+A reference to an F# project does count: `dotnet format` does not load F#.
+Otherwise it can have
+loaded without its references or documents, so the files of every touched
+project whose closure holds it are unscanned and `message` has the reason. A
+design-time build is normally silent about a reference it does not find; the
+targets turn that off. Of the `.dll` files of a repository with over 10,000 files
+(up to 256 MiB each) outside the projects' folders (`libs/`) the copy has every
+folder with one whose name stands in one of those files: a `HintPath` to a library
+in git is found. This is conservative: an `<Error>` in a
+target before `CoreCompile` or reference resolution also counts, although
+`dotnet format` was seen to analyse such a project anyway. An exit code other than 0 or 2
 (`--verify-no-changes` found something) fails the stack. When the changed
 files do not fit on one command line, `dotnet format` runs on the whole
 solution without `--include` (`message` says so; findings are still cut to
@@ -1474,7 +1572,7 @@ would skip them without a word). A missing ast-grep, a missing
 `rules/python.yml` (or one without a `requires-python` rule) makes the stack
 `error`, never a clean pass; a failed needs-newer ruff pass is a `warnings`
 entry, not a silent note. The tool runs
-`ruff check --no-cache --isolated --ignore-noqa --select UP,FURB,PTH,SIM,PERF101,PERF102,PERF401,PERF403,C4,RUF005,RUF015,RUF017,PLR1714,PLR1730,PLR1733,PLR1736,FLY002,E902 --target-version pyXY`
+`ruff check --no-cache --isolated --ignore-noqa --select UP,FURB,PTH,SIM,PERF101,PERF102,PERF401,PERF403,C4,RUF005,RUF015,RUF017,PLR1714,PLR1730,PLR1733,PLR1736,FLY002,E902 --ignore SIM300 --target-version pyXY`
 with no `--preview`, then the same at `py315`. Findings that only the newer
 targets show are `needs-newer`. `to` is the first target that shows them,
 found by running each version in between. The PERF, C4, RUF and PLR codes are
@@ -1539,11 +1637,19 @@ in Svelte). A component that does not parse is unscanned. The rules:
   no-array-reverse (always `low`). prefer-includes, prefer-array-find, prefer-array-some, no-for-each,
   prefer-spread and prefer-group-by are always `low` too: their autofix is
   known to change behaviour (see [Shortening rules](#shortening-rules)).
+  prefer-global-this is `low` for `window` and `self`.
 - typescript-eslint: prefer-for-of. With a tsconfig, `projectService` also
   enables prefer-optional-chain, prefer-nullish-coalescing, prefer-includes
   (always `low`, as unicorn's: a `number[]` may hold `NaN`) and
   prefer-string-starts-ends-with. TypeScript reads the repository's
-  `node_modules` through a read-only `ts.sys` overlay. A prefer-nullish-coalescing
+  `node_modules` through a read-only `ts.sys` overlay. The copy has every
+  JavaScript, TypeScript and JSON file of a repository of up to 10,000 files, so
+  types from a sibling folder are known. Of a larger one it has those of the
+  folders of the tsconfigs, and every TypeScript file when a file there names a
+  path outside them or some tsconfig does (`paths`, `references`, `include`, also
+  in one it extends). These rules say nothing about a value without a type: when an imported module
+  is not found (packages not installed), `message` says how many and names the
+  first. A prefer-nullish-coalescing
   finding is `high` only where `??` keeps the behaviour: the tested value's
   type allows no falsy value other than `null` and `undefined` (a type
   parameter counts by its constraint, an unconstrained one as anything; `any`,
@@ -1905,7 +2011,10 @@ and C's use-nullptr C23. Replaying earlier checks also detects matches that only
 mode enables. Language mode does
 not guarantee that the target's standard library implements the API.
 A failed raised pass is a warning; base results remain. All native scan
-passes share `--timeout` (default 300 s); exhausting it fails the stack.
+passes share `--timeout` (default 300 s). Every file is scanned at its own
+standard before any newer one, so the budget runs out on the needs-newer
+passes first (a warning names those files); a file it left without its base
+pass is unscanned.
 
 Findings come from `--export-fixes` YAML, including byte offsets and
 atomic replacements. **High confidence** requires one matching compilation
@@ -2407,8 +2516,15 @@ every run. When the cold Tauri compile ran at the same time, the C# scan took
 children:
 
 - rust: 2 clippy runs × 900 s
-- csharp: 300 s restore + 300 s `Compile` listing (style copy only) + 600 s
-  format (the style and analyzer copies run in parallel)
+- csharp: 300 s restore + 300 s `Compile` listing (style copy only; once more for
+  each round of projects only MSBuild knows of) + 300 s for the repository's own
+  analyzers and generators + 600 s format (the style and analyzer copies run in
+  parallel; restore and format once per solution folder when `$(SolutionDir)` is
+  used) + 300 s for the compiler + 300 s when MSBuild printed a message while the
+  projects loaded; with `--patch`, each recheck is
+  a scan of its own and 300 s for the compiler, and 300 s once for the source
+  (writing the copies is not counted: seconds, or minutes when a project takes
+  tens of thousands of files from outside its folder)
 - js: 300 s
 - css: 120 s
 - powershell: 180 s

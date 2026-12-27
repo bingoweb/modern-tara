@@ -893,6 +893,68 @@ fn tsconfig_references_give_each_file_its_own_config() {
     }
 }
 
+/// The type-aware rules are silent about a value whose type is not known: a
+/// source from outside the tsconfig's folder is in the copy, also one only the
+/// config it extends includes, and a module that is not found is named.
+#[test]
+fn types_from_a_sibling_package_are_known_and_a_missing_module_is_named() {
+    let types = "export interface Opts { name?: string; tags: string[]; id: string }\nexport declare function load(): Opts;\n";
+    let uses = |from: &str| {
+        format!(
+            "import './side-effect.css';\nimport {{ load }} from '{from}';\nconst o = load();\nexport const a = o.tags.indexOf('q') !== -1;\nexport const b = o.id[0] === 'k';\n"
+        )
+    };
+    let tsconfig = r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"bundler","noEmit":true},"include":["src"]}"#;
+    let base = tsconfig.replace(r#"["src"]"#, r#"["../ambient", "../app"]"#);
+    let r = repo(
+        "sibling-types",
+        &[
+            ("shared/src/types.ts", types),
+            ("web/tsconfig.json", tsconfig),
+            ("web/src/main.ts", ""),
+            ("web/src/lost.ts", ""),
+            ("config/base.json", &base),
+            ("ambient/globals.d.ts", "declare function current(): { id: string };\n"),
+            ("app/tsconfig.json", r#"{"extends":"../config/base.json"}"#),
+            ("app/main.ts", ""),
+        ],
+    );
+    fs::write(r.0.join("app/main.ts"), "const o = current();\nexport const b = o.id[0] === 'k';\n").unwrap();
+    fs::write(r.0.join("web/src/main.ts"), uses("../../shared/src/types")).unwrap();
+    fs::write(r.0.join("web/src/lost.ts"), uses("@nope/pkg")).unwrap();
+    git(&r.0, &["commit", "-qam", "two"]);
+    let (_, v, _) = scan(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "js", "--quiet"]);
+    if !ran(&v, "js") {
+        return;
+    }
+    assert_eq!(at(&v, "web/src/main.ts", "@typescript-eslint/prefer-includes"), [low(4)], "{v}");
+    assert_eq!(at(&v, "web/src/main.ts", "@typescript-eslint/prefer-string-starts-ends-with"), [high(5)], "{v}");
+    assert_eq!(at(&v, "app/main.ts", "@typescript-eslint/prefer-string-starts-ends-with"), [high(2)], "{v}");
+    let message = stack(&v, "js")["message"].as_str().unwrap();
+    assert!(message.contains("no types were found for 1 module(s) that 1 TypeScript file(s) import (@nope/pkg)"), "{message}");
+}
+
+/// Types come from every folder, but one source too large to copy takes only
+/// its own types away, not the whole stack.
+#[test]
+fn a_large_declaration_file_elsewhere_fails_nothing() {
+    let large = format!("export declare const words: string[];\n// {}\n", "x".repeat(9 * 1024 * 1024));
+    let tsconfig = r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"bundler","noEmit":true}}"#;
+    let r = repo(
+        "large-types",
+        &[("vendor/large.d.ts", &large), ("web/tsconfig.json", tsconfig), ("web/a.ts", "export const f = (id: string) => id[0] === 'k';\n"), ("web/b.ts", "")],
+    );
+    fs::write(r.0.join("web/a.ts"), "export const f = (id: string) => id[0] === 'q';\n").unwrap();
+    git(&r.0, &["commit", "-qam", "two"]);
+    let (_, v, _) = scan(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "js", "--quiet"]);
+    if !ran(&v, "js") {
+        return;
+    }
+    assert_eq!(at(&v, "web/a.ts", "@typescript-eslint/prefer-string-starts-ends-with"), [high(1)], "{v}");
+    let message = stack(&v, "js")["message"].as_str().unwrap();
+    assert!(message.contains("vendor/large.d.ts"), "{message}");
+}
+
 /// The js stack skips (it never half-runs) when a component parser is not
 /// installed, and `--gate` exits 2 for the touched stack it skipped.
 #[test]

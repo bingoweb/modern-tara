@@ -89,7 +89,7 @@ pub const RULES: [Rule; 43] = [
         ],
         "Number.isNaN() and friends, ES2015",
     ),
-    rule("unicorn/prefer-global-this", (12, 0), false, Es::Any, &["javascript.builtins.globalThis"], "globalThis, ES2020"),
+    rule(GLOBAL_THIS, (12, 0), false, Es::Any, &["javascript.builtins.globalThis"], "globalThis, ES2020"),
     rule("unicorn/prefer-module", (14, 0), false, Es::Any, &["javascript.statements.import", "javascript.statements.export"], "ES modules"),
     rule("unicorn/prefer-top-level-await", (14, 8), false, Es::Any, &["javascript.operators.await.top_level"], "top-level await, ES2022"),
     rule("unicorn/prefer-abort-signal-timeout", (17, 3), false, Es::Any, &["api.AbortSignal.timeout_static"], "AbortSignal.timeout()"),
@@ -212,6 +212,12 @@ const BEHAVIOUR_CHANGING_FIX: [&str; 7] = [
     "unicorn/no-for-each",
 ];
 
+/// `window` and `self` are the global object only in a real browser window or
+/// worker: a test that runs the script on Node with a `window` of its own (a
+/// `vm` context, `global.window = dom.window`) gives it another object than
+/// `globalThis`. Those findings are `low`; Node's `global` is `globalThis`.
+const GLOBAL_THIS: &str = "unicorn/prefer-global-this";
+
 /// `??` keeps `''`, `0`, `0n`, `false` and `NaN` where `||` replaces them: `high`
 /// only where the driver marks the finding `nullishSafe` (`NULLISH` in `js/modern-tara.eslint.mjs`).
 const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
@@ -224,7 +230,8 @@ const NULLISH: &str = "@typescript-eslint/prefer-nullish-coalescing";
 /// the typescript-eslint rules where they suggest) leave a choice the types
 /// or the program around them decide. A rule whose autofix is known to
 /// change behaviour anyway is listed `low`: `no-for-loop`,
-/// [`BEHAVIOUR_CHANGING_FIX`], the ES2023 copy rules and a `substring()`
+/// [`BEHAVIOUR_CHANGING_FIX`], the ES2023 copy rules, [`GLOBAL_THIS`] over
+/// `window` or `self`, and a `substring()`
 /// finding of `prefer-string-slice` (its fix `s.slice(Math.max(0, start))` is
 /// longer and `substring` is not deprecated). `NULLISH` has only a
 /// suggestion: `high` exactly where the driver marks it `nullishSafe` (`??`
@@ -233,7 +240,8 @@ fn confidence_for(rule: &str, result: &Value) -> Confidence {
     let flag = |k: &str| result.get(k).and_then(Value::as_bool).unwrap_or(false);
     let message = result.get("message").and_then(Value::as_str).unwrap_or("");
     let substring = rule == "unicorn/prefer-string-slice" && message.contains("`String#substring()`");
-    let always_low = rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || BEHAVIOUR_CHANGING_FIX.contains(&rule) || substring;
+    let page_global = rule == GLOBAL_THIS && !message.contains("over `global`");
+    let always_low = rule == NO_FOR_LOOP || ES2023_COPY_RULES.contains(&rule) || BEHAVIOUR_CHANGING_FIX.contains(&rule) || substring || page_global;
     let high = if rule == NULLISH { flag("nullishSafe") } else { !always_low && flag("fixable") };
     if high { Confidence::High } else { Confidence::Low }
 }
@@ -376,6 +384,81 @@ fn is_config(path: &str) -> bool {
         || (n.starts_with("tsconfig") && change::extension(&n) == "json")
 }
 
+/// Whether TypeScript may read sources from outside the folders `dirs`: a
+/// file of theirs names one by its path, or some tsconfig names folders.
+fn reaches_out(change: &Change, dirs: &BTreeSet<String>, listing: &[String]) -> bool {
+    let inside = |p: &str| dirs.iter().any(|d| d.is_empty() || p.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('/')));
+    let is = |p: &str, kinds: &[&str]| kinds.contains(&change::extension(p).as_str());
+    if listing.iter().filter(|p| is(p, &TS_EXT)).all(|p| inside(p)) {
+        return false;
+    }
+    let configs: Vec<String> = listing.iter().filter(|p| is_config(p) && change::file_name(p).to_ascii_lowercase().contains("sconfig")).cloned().collect();
+    let sources: Vec<String> = listing.iter().filter(|p| inside(p) && (is(p, &TS_EXT) || is(p, &JS_EXT))).cloned().collect();
+    // What cannot be read may name anything.
+    let read = |files: &[String]| {
+        let texts = change.read(files).ok()?;
+        (texts.len() == files.len())
+            .then(|| texts.into_iter().map(|(path, text)| (path, String::from_utf8_lossy(&text).into_owned())).collect::<BTreeMap<_, _>>())
+    };
+    read(&configs).is_none_or(|texts| configs_name_folders(&texts, &inside))
+        || sources.chunks(1000).any(|some| read(some).is_none_or(|texts| texts.iter().any(|(path, text)| names_outside(path, text, &inside))))
+}
+
+/// Whether the tsconfig files `texts` name folders other than through
+/// `extends`, or one that is not `inside` and that those inside extend says
+/// what they compile: its paths start from its own folder.
+fn configs_name_folders(texts: &BTreeMap<String, String>, inside: &dyn Fn(&str) -> bool) -> bool {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = texts.keys().filter(|p| inside(p)).cloned().collect();
+    while let Some(path) = queue.pop() {
+        let Some(text) = texts.get(&path) else { continue };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if !inside(&path) && ["\"include\"", "\"files\"", "\"baseUrl\""].iter().any(|key| text.contains(key)) {
+            return true;
+        }
+        let bases = extended(text).into_iter().filter(|name| name.starts_with('.'));
+        queue.extend(bases.filter_map(|name| change::normalize(&change::join(change::parent(&path), name))).flat_map(|p| [format!("{p}.json"), p]));
+    }
+    texts.values().any(|text| config_names_folders(text))
+}
+
+/// Whether a tsconfig names folders other than through `extends`.
+fn config_names_folders(text: &str) -> bool {
+    let bases = extended(text);
+    ["\"paths\"", "\"references\"", "\"rootDirs\"", "\"typeRoots\""].iter().any(|key| text.contains(key))
+        || strings(text).any(|s| s.split(['/', '\\']).any(|part| part == "..") && !bases.contains(&s))
+}
+
+/// What a tsconfig `extends`: one name or a list.
+fn extended(text: &str) -> Vec<&str> {
+    let Some((_, rest)) = text.split_once("\"extends\"") else { return Vec::new() };
+    let value = rest.trim_start().strip_prefix(':').unwrap_or(rest).trim_start();
+    match value.strip_prefix('[') {
+        Some(list) => strings(list.split_once(']').map_or(list, |(items, _)| items)).collect(),
+        None => strings(value).take(1).collect(),
+    }
+}
+
+/// The strings of a JSON text, as written.
+fn strings(text: &str) -> impl Iterator<Item = &str> {
+    text.split('"').skip(1).step_by(2)
+}
+
+/// Whether the source `text` of `path` has a string that is a relative path
+/// to a place of the repository that is not `inside`.
+fn names_outside(path: &str, text: &str, inside: &dyn Fn(&str) -> bool) -> bool {
+    ['"', '\'', '`'].iter().any(|quote| {
+        let starts = ["..", "./."].map(|start| format!("{quote}{start}"));
+        starts.iter().flat_map(|start| text.match_indices(start.as_str())).any(|(at, _)| {
+            let rest = &text[at + 1..];
+            let name = &rest[..rest.find([*quote, '\n']).unwrap_or(rest.len())];
+            change::normalize(&change::join(change::parent(path), name)).is_some_and(|p| !inside(&p))
+        })
+    })
+}
+
 /// Frameworks that render `.vue`/`.svelte` components on the server (Node)
 /// by default or at build time: Nuxt and `SvelteKit` (server rendering is
 /// their default), Astro (framework components render on the server), Vike
@@ -456,7 +539,8 @@ fn missing_in_copy(dir: &Path, files: &[String]) -> Vec<String> {
 
 /// Copies `copy` into `dir`: a scanned file that did not arrive is
 /// unscanned, a config file that did not arrive fails the stack (its pins
-/// would be wrong). `false` when the stack cannot go on.
+/// would be wrong), and of any other the types are missing, which is noted.
+/// `false` when the stack cannot go on.
 fn materialize(change: &Change, dir: &Path, copy: &[String], scanned: &[String], report: &mut StackReport) -> bool {
     if let Err(e) = change.materialize(dir, copy) {
         report.fail(e);
@@ -466,9 +550,17 @@ fn materialize(change: &Change, dir: &Path, copy: &[String], scanned: &[String],
     for f in missing.iter().filter(|f| scanned.contains(f)) {
         report.unscanned(f.clone(), "not copied to the temp folder (unreadable or too large)");
     }
-    if let Some(config) = missing.iter().find(|f| !scanned.contains(f)) {
+    if let Some(config) = missing.iter().find(|f| !scanned.contains(f) && is_config(f)) {
         report.fail(format!("{config}: could not be copied to the temp folder, so the pins it holds are unknown"));
         return false;
+    }
+    let others: Vec<&str> = missing.iter().filter(|f| !scanned.contains(f)).map(String::as_str).collect();
+    if let Some(first) = others.first() {
+        report.note(format!(
+            "{} file(s) could not be copied to the temp folder (unreadable or too large), so the type-aware rules know no types from there: {first}{}",
+            others.len(),
+            if others.len() > 1 { ", ..." } else { "" }
+        ));
     }
     true
 }
@@ -741,6 +833,14 @@ pub fn run_js(ctx: &Ctx, files: &[String]) -> StackReport {
             let e = change::extension(p);
             JS_EXT.contains(&e.as_str()) || TS_EXT.contains(&e.as_str()) || e == "json"
         }));
+    }
+    // A type may come from any folder (a sibling package, a tsconfig `paths`
+    // entry). Without its source the type-aware rules say nothing.
+    // Only in a large repository is it first asked whether any can.
+    let small = listing.len() <= change::WHOLE;
+    if !ts_dirs.is_empty() && (small || reaches_out(change, &ts_dirs, listing)) {
+        let kinds = |e: &str| TS_EXT.contains(&e) || small && (JS_EXT.contains(&e) || e == "json");
+        copy.extend(listing.iter().filter(|p| kinds(&change::extension(p))).cloned());
     }
     if !classic_hits.is_empty() {
         // Like waivers, the entries that applied are in the report.
@@ -1093,6 +1193,46 @@ fn names_newer_shorthand(message: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Sources from outside a project's folder are copied only when it names some.
+    #[test]
+    fn a_typescript_project_that_stays_in_its_folder_takes_no_other() {
+        let inside = |p: &str| p.starts_with("web/");
+        for (text, out) in [
+            ("import a from '../lib/a';", false),
+            ("import a from '../../shared/a';", true),
+            ("export * from \"../../../a\";", false),
+            ("const t = await import(`../../shared/a`);", true),
+            ("/// <reference path=\"../../types/a.d.ts\" />", true),
+            ("const dots = '...';", false),
+            ("import './../../shared/a';", true),
+            ("import './../lib/a';", false),
+        ] {
+            assert_eq!(names_outside("web/src/a.ts", text, &inside), out, "{text}");
+        }
+        for (text, out) in [
+            (r#"{"extends": "../tsconfig.base.json", "include": ["src"]}"#, false),
+            (r#"{"extends": ["../a.json", "../b.json"]}"#, false),
+            (r#"{"include": ["src", "../types"]}"#, true),
+            (r#"{"include": ["./../types"]}"#, true),
+            (r#"{"include": ["${configDir}/../types"]}"#, true),
+            (r#"{"compilerOptions": {"paths": {"@a/*": ["libs/*"]}}}"#, true),
+            (r#"{"references": [{"path": "./app"}]}"#, true),
+        ] {
+            assert_eq!(config_names_folders(text), out, "{text}");
+        }
+        // What a config says for those that extend it counts from its own folder.
+        let base = |text: &str, web: &str| {
+            let texts =
+                [("web/tsconfig.json", web), ("a.json", r#"{"extends": "./cfg/b"}"#), ("cfg/b.json", text), ("tsconfig.json", r#"{"include": ["all"]}"#)];
+            configs_name_folders(&texts.map(|(p, t)| (p.to_string(), t.to_string())).into(), &inside)
+        };
+        let web = r#"{"extends": ["../a.json"]}"#;
+        assert!(
+            base(r#"{"include": ["../types"]}"#, web) && base(r#"{"files": ["globals.d.ts"]}"#, web) && base(r#"{"compilerOptions": {"baseUrl": "."}}"#, web)
+        );
+        assert!(!base(r#"{"compilerOptions": {"strict": true}}"#, web) && !base(r#"{"files": ["globals.d.ts"]}"#, "{}"));
+    }
+
     /// Shortening rules: no browser API of their own (no BCD keys). Like every
     /// unicorn rule, `high` only when the `ESLint` message carries a fix.
     const FIX_GATED: [&str; 3] = ["unicorn/no-useless-spread", "unicorn/prefer-negative-index", "unicorn/prefer-string-slice"];
@@ -1135,6 +1275,9 @@ mod tests {
         assert_eq!(c("unicorn/prefer-string-slice", true, substr), Confidence::High);
         assert_eq!(c("unicorn/prefer-string-slice", false, substr), Confidence::Low);
         assert_eq!(c("unicorn/prefer-string-slice", true, substring), Confidence::Low);
+        assert_eq!(c(GLOBAL_THIS, true, "Prefer `globalThis` over `global`."), Confidence::High);
+        assert_eq!(c(GLOBAL_THIS, true, "Prefer `globalThis` over `window`."), Confidence::Low);
+        assert_eq!(c(GLOBAL_THIS, true, "Prefer `globalThis` over `self`."), Confidence::Low);
         assert_eq!(c(NULLISH, true, ""), Confidence::Low);
         assert_eq!(confidence_for(NULLISH, &json!({"nullishSafe": true})), Confidence::High);
         // Every other ESLint rule too: ESLint's own rules offer an autofix

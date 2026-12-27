@@ -14,6 +14,9 @@ use std::path::Path;
 
 /// E902 (io-error) is selected so a file ruff cannot read is reported, not skipped.
 pub const SELECT: &str = "UP,FURB,PTH,SIM,PERF101,PERF102,PERF401,PERF403,C4,RUF005,RUF015,RUF017,PLR1714,PLR1730,PLR1733,PLR1736,FLY002,E902";
+/// Codes of those families that name no old construct: SIM300 is about the
+/// order of a comparison, and takes `X == width` for one with a constant.
+const IGNORE: &str = "SIM300";
 /// Oldest target ruff accepts.
 const RUFF_MIN: (u32, u32) = (3, 7);
 
@@ -224,7 +227,7 @@ fn ruff_run(ctx: &Ctx, ruff: &Path, copy: &Path, files: &[String], target: (u32,
     let mut hits = Vec::new();
     let mut broken = BTreeMap::new();
     let cmd = Cmd::new(ruff)
-        .args(["check", "--no-cache", "--isolated", "--exit-zero", "--ignore-noqa", "--select", SELECT, "--output-format", "json"])
+        .args(["check", "--no-cache", "--isolated", "--exit-zero", "--ignore-noqa", "--select", SELECT, "--ignore", IGNORE, "--output-format", "json"])
         .arg("--target-version")
         .arg(format!("py{}{}", target.0, target.1))
         .arg("--")

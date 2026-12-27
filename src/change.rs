@@ -4,6 +4,7 @@
 use crate::git::Git;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -15,6 +16,13 @@ pub const SKIP_DIRS: [&str; 12] =
 
 /// Larger files are neither copied nor scanned.
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A repository of at most this many files is copied whole where an analysis
+/// needs types from other files, so none can be missing unnoticed.
+pub const WHOLE: usize = 10_000;
+
+/// How many threads write a large temp copy.
+const WRITERS: usize = 8;
 
 /// The index side of a blob spec: `:0:<path>`. A bare `:` would read a
 /// path such as `0:a.py` as stage 0 of `a.py`.
@@ -114,6 +122,11 @@ impl Change {
         copy
     }
 
+    /// Whether this is a [`Change::patched`] one.
+    pub fn is_patched(&self) -> bool {
+        !self.overrides.is_empty()
+    }
+
     /// The symlinks git tracks in the source.
     pub fn symlinks(&self) -> Result<HashSet<String>, String> {
         match &self.source {
@@ -147,27 +160,36 @@ impl Change {
 
     /// Contents of `paths`; unreadable or oversized files are left out.
     pub fn read(&self, paths: &[String]) -> Result<HashMap<String, Vec<u8>>, String> {
-        let mut found = match &self.source {
-            Source::Rev(g, rev) => g.read_blobs(&format!("{rev}:"), paths, MAX_FILE_BYTES)?,
-            Source::Index(g) => g.read_blobs(INDEX, paths, MAX_FILE_BYTES)?,
-            Source::WorkTree(_) | Source::Dir => paths
-                .iter()
-                .filter_map(|p| {
-                    let full = safe_join(&self.root, p)?;
-                    let meta = fs::metadata(&full).ok()?;
-                    (meta.is_file() && usize::try_from(meta.len()).is_ok_and(|n| n <= MAX_FILE_BYTES))
-                        .then(|| fs::read(&full).ok().map(|b| (p.clone(), b)))
-                        .flatten()
-                })
-                .collect(),
-        };
-        for path in paths {
-            if let Some(bytes) = self.overrides.get(path) {
-                found.insert(path.clone(), bytes.clone());
+        let mut found = HashMap::new();
+        self.each_within(paths, MAX_FILE_BYTES, |path, bytes| {
+            found.insert(path, bytes);
+        })?;
+        Ok(found)
+    }
+
+    /// The contents of those of the `paths` that are readable and have at most
+    /// `max` bytes, one after another.
+    fn each_within(&self, paths: &[String], max: usize, mut each: impl FnMut(String, Vec<u8>)) -> Result<(), String> {
+        let (over, plain): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| self.overrides.contains_key(*p));
+        for path in over {
+            if let Some(bytes) = self.overrides.get(path).filter(|b| b.len() <= max) {
+                each(path.clone(), bytes.clone());
             }
         }
-        found.retain(|_, v| v.len() <= MAX_FILE_BYTES);
-        Ok(found)
+        match &self.source {
+            Source::Rev(g, rev) => g.each_blob(&format!("{rev}:"), &plain, max, each),
+            Source::Index(g) => g.each_blob(INDEX, &plain, max, each),
+            Source::WorkTree(_) | Source::Dir => {
+                for path in plain {
+                    let Some(full) = safe_join(&self.root, path) else { continue };
+                    let fits = fs::metadata(&full).is_ok_and(|m| m.is_file() && usize::try_from(m.len()).is_ok_and(|n| n <= max));
+                    if let Some(bytes) = fits.then(|| fs::read(&full).ok()).flatten().filter(|b| b.len() <= max) {
+                        each(path.clone(), bytes);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The `paths` no stack can copy: missing, unreadable or over
@@ -261,25 +283,54 @@ impl Change {
     /// any other file the copy cannot take is left out. `Err` only when the
     /// contents cannot be read.
     pub fn materialize(&self, dest: &Path, paths: &[String]) -> Result<usize, String> {
+        self.materialize_within(dest, paths, MAX_FILE_BYTES)
+    }
+
+    /// [`Change::materialize`] for files of up to `max` bytes, written by
+    /// [`WRITERS`] threads when they are many.
+    pub fn materialize_within(&self, dest: &Path, paths: &[String], max: usize) -> Result<usize, String> {
         let wanted: Vec<String> = paths.iter().filter(|p| !self.unholdable.contains_key(*p) && invalid_name(p).is_none()).cloned().collect();
-        let contents = self.read(&wanted)?;
-        let mut written = 0;
-        for (path, bytes) in &contents {
-            let Some(target) = safe_join(dest, path) else { continue };
+        let write = &|path: String, bytes: Vec<u8>| {
+            let Some(target) = safe_join(dest, &path) else { return false };
             let wrote = match target.parent() {
                 Some(parent) => fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display())),
                 None => Ok(()),
             }
             .and_then(|()| fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display())));
             match wrote {
-                Ok(()) => written += 1,
-                Err(e) if self.files.contains_key(path) => {
-                    self.copy_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(path.clone()).or_insert(e);
+                Ok(()) => return true,
+                Err(e) if self.files.contains_key(&path) => {
+                    self.copy_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(path).or_insert(e);
                 }
                 Err(_) => {}
             }
+            false
+        };
+        if wanted.len() < WRITERS * 4 {
+            let mut written = 0;
+            self.each_within(&wanted, max, |path, bytes| written += usize::from(write(path, bytes)))?;
+            return Ok(written);
         }
-        Ok(written)
+        // Creating a file takes far longer than reading its contents. Paths that
+        // only case tells apart go to one writer, so the last one stays.
+        std::thread::scope(|s| {
+            let (queues, writers): (Vec<_>, Vec<_>) = (0..WRITERS)
+                .map(|_| {
+                    let (queue, files) = std::sync::mpsc::sync_channel::<(String, Vec<u8>)>(4);
+                    (queue, s.spawn(move || files.into_iter().map(|(path, bytes)| usize::from(write(path, bytes))).sum::<usize>()))
+                })
+                .unzip();
+            let read = self.each_within(&wanted, max, |path, bytes| {
+                let mut hasher = DefaultHasher::new();
+                fold_case(&path).hash(&mut hasher);
+                let writer = usize::try_from(hasher.finish() % WRITERS as u64).unwrap_or_default();
+                // A queue closes only when its writer panicked, which the join tells.
+                let _ = queues[writer].send((path, bytes));
+            });
+            drop(queues);
+            let written = writers.into_iter().map(|w| w.join().map_err(|_| "a writer of the temp copy panicked".to_string())).sum::<Result<usize, String>>()?;
+            read.map(|()| written)
+        })
     }
 
     /// Changed files some [`Change::materialize`] could not write, with the error.
@@ -1149,6 +1200,43 @@ mod tests {
         assert_eq!(found.get("0:a.py").map(Vec::as_slice), Some(b"print('zero')\n".as_slice()), "{found:?}");
         assert_eq!(found.get("a.py").map(Vec::as_slice), Some(b"print('a')\n".as_slice()), "{found:?}");
         assert!(unreadable.is_empty(), "{unreadable:?}");
+    }
+
+    #[test]
+    fn a_big_file_is_copied_only_within_the_limit_asked_for() {
+        let root = std::env::temp_dir().join(format!("mt-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/big.dll"), vec![0u8; MAX_FILE_BYTES + 1]).unwrap();
+        let change = Change::new(root.join("src"), Source::Dir, BTreeMap::new(), serde_json::json!({}));
+        let (dest, big) = (root.join("dest"), ["big.dll".to_string()]);
+        assert_eq!(change.materialize(&dest, &big), Ok(0));
+        assert_eq!(change.materialize_within(&dest, &big, MAX_FILE_BYTES + 1), Ok(1));
+        assert!(dest.join("big.dll").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Many files go through several writers: each with its own contents, and
+    /// one that cannot be written is recorded as in a small copy.
+    #[test]
+    fn many_files_are_all_written_with_their_own_contents() {
+        let root = std::env::temp_dir().join(format!("mt-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths: Vec<String> = (0..300).map(|i| format!("d{}/f{i}.txt", i % 7)).collect();
+        for p in &paths {
+            fs::create_dir_all(root.join("src").join(parent(p))).unwrap();
+            fs::write(root.join("src").join(p), p).unwrap();
+        }
+        let files = BTreeMap::from([("d3/f3.txt".to_string(), Lines::All)]);
+        let change = Change::new(root.join("src"), Source::Dir, files, serde_json::json!({}));
+        let dest = root.join("dest");
+        // A folder stands where the changed file should go.
+        fs::create_dir_all(dest.join("d3/f3.txt")).unwrap();
+        assert_eq!(change.materialize(&dest, &paths), Ok(299));
+        assert_eq!(change.copy_failures().keys().collect::<Vec<_>>(), ["d3/f3.txt"]);
+        let wrong: Vec<_> = paths.iter().filter(|p| *p != "d3/f3.txt" && fs::read_to_string(dest.join(p)).ok().as_ref() != Some(*p)).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A changed file the copy fails to write is recorded for the caller;

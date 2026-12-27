@@ -210,6 +210,8 @@ fn scan_jobs(ctx: &Ctx, exe: &Path, jobs: &[Job<'_>], report: &mut StackReport) 
         }
     }
     let deadline = Instant::now().checked_add(ctx.timeout_or(300)).ok_or("cpp: timeout is too large")?;
+    // Every file at its own standard first: the budget may cost the newer ones, not a file.
+    let mut scanned = Vec::new();
     for (index, (file, pin, command, unique)) in jobs.iter().enumerate() {
         if !copy.join(file).is_file() {
             report.unscanned(*file, "could not copy the source");
@@ -238,25 +240,55 @@ fn scan_jobs(ctx: &Ctx, exe: &Path, jobs: &[Job<'_>], report: &mut StackReport) 
                 }
             }
         }
+        scanned.push((*file, pin, command.is_some(), *unique, work, rules, seen));
+    }
+    let mut late = Vec::new();
+    for (file, pin, command, unique, work, rules, mut seen) in scanned {
         let years: BTreeSet<_> = rules.iter().filter(|(_, y)| *y > pin.year).map(|(_, y)| *y).collect();
         for year in years {
+            if Instant::now() >= deadline {
+                late.push(file.clone());
+                break;
+            }
             let checks: Vec<_> = rules.iter().map(|(n, _)| *n).collect();
             report.ran(checks.iter().copied());
-            match tidy(exe, &copy, &work, file, pin, command.is_some(), year, &checks, deadline) {
+            match tidy(exe, &copy, &work, file, pin, command, year, &checks, deadline) {
                 Ok(hits) => {
                     let extra = hits.into_iter().filter(|hit| seen.insert(hit_key(hit))).collect();
-                    record(report, extra, pin, Some(year), command.is_some() && *unique, false);
+                    record(report, extra, pin, Some(year), command && unique, false);
                 }
-                Err(e) => {
-                    if Instant::now() >= deadline {
-                        return Err(e);
-                    }
-                    report.warn(format!("cpp: {file}: needs-newer pass at {} failed: {e}", pin.flag(year)));
+                Err(_) if Instant::now() >= deadline => {
+                    late.push(file.clone());
+                    break;
                 }
+                Err(e) => report.warn(format!("cpp: {file}: needs-newer pass at {} failed: {e}", pin.flag(year))),
             }
         }
     }
+    if !late.is_empty() {
+        report.warn(format!(
+            "cpp: the time budget (--timeout) ran out: {} file(s) were not checked, or not fully, for newer standards (needs-newer): {}",
+            late.len(),
+            super::go::short_list(&late)
+        ));
+        report.partial.extend(late);
+    }
     Ok(())
+}
+
+/// Why clang-tidy failed: the compiler's first error, which it prints to
+/// stdout (stderr only names the file), with the repository's path.
+fn failure(copy: &Path, output: &crate::proc::Output) -> String {
+    let stdout = output.stdout_text();
+    let errors: Vec<_> = stdout.lines().filter(|l| l.contains(": error: ") || l.starts_with("error: ")).collect();
+    let Some(first) = errors.iter().find(|l| !l.contains("too many errors")).or(errors.first()) else { return output.tail(5) };
+    let root = copy.to_string_lossy();
+    let first = first.trim();
+    first
+        .strip_prefix(root.as_ref())
+        .or_else(|| first.strip_prefix(root.replace('\\', "/").as_str()))
+        .map_or(first, |l| l.trim_start_matches(['/', '\\']))
+        .to_string()
 }
 
 fn hit_key(hit: &Fix) -> (String, u32, u32, String) {
@@ -320,7 +352,7 @@ fn tidy(
         return Err("clang-tidy timed out".into());
     }
     if !output.ok() {
-        return Err(format!("clang-tidy could not analyse it: {}", output.tail(5)));
+        return Err(format!("clang-tidy could not analyse it: {}", failure(copy, &output)));
     }
     match fs::read_to_string(&yaml) {
         Ok(text) => exported_fixes(copy, &text, checks),
@@ -646,6 +678,40 @@ mod tests {
         assert!(!pin_for(&change, "src/x.hpp", Some(&c)).unwrap().cpp);
         let unsupported = self::command(&["clang++", "-std=c++26"]);
         assert!(pin_for(&change, "src/x.cpp", Some(&unsupported)).is_err());
+    }
+
+    /// Two files and a clang-tidy that hangs from its third run on: both files
+    /// had their own standard's checks first, and only the newer ones are missing.
+    #[test]
+    fn a_spent_budget_costs_the_newer_standards_not_a_file() {
+        let (temp, change) = source(&[("a.cc", ""), ("b.cc", "")]);
+        let (name, script) = if cfg!(windows) {
+            ("tidy.cmd", "@if not exist one (echo.>one) else if not exist two (echo.>two) else ping -n 30 127.0.0.1 >nul\r\n")
+        } else {
+            ("tidy.sh", "#!/bin/sh\nif [ ! -e one ]; then : >one; elif [ ! -e two ]; then : >two; else sleep 30; fi\n")
+        };
+        let exe = temp.path().join(name);
+        fs::write(&exe, script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let ctx = Ctx {
+            change: &change,
+            temp: &temp,
+            home: std::path::PathBuf::new(),
+            tools: super::super::Tools::default(),
+            timeout: Some(std::time::Duration::from_secs(6)),
+            classic_scripts: &[],
+            type_info: true,
+            patch: false,
+            catalog_only: false,
+        };
+        let files = ["a.cc".to_string(), "b.cc".to_string()];
+        let jobs: Vec<Job<'_>> = files.iter().map(|f| (f, pin_for(&change, f, None).unwrap(), None, true)).collect();
+        let mut report = StackReport::new("cpp", files.to_vec());
+        scan_jobs(&ctx, &exe, &jobs, &mut report).unwrap();
+        assert_eq!(report.unscanned, std::collections::BTreeMap::new());
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("2 file(s)") && report.warnings[0].contains("a.cc, b.cc"), "{:?}", report.warnings);
     }
 
     #[test]

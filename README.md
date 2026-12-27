@@ -65,7 +65,7 @@ modern-tara scan --repo . --range origin/main..HEAD --format sarif --json report
 modern-tara scan --repo . --range origin/main..HEAD --format github --sarif report.sarif
 ```
 
-`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa, Clippy onu hiç derlemediyse ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
+`--gate` yalnız kesin `modern` bulgu varsa 1 ile çıkar; `needs-newer` bulgular ile güven düzeyi düşük bulgular uyarı olarak yazılır. Değişen bir dosya taranamazsa (o dilin aracı yoksa, atlandıysa, dosya okunamadıysa, Clippy onu hiç derlemediyse, C# derleyicisi oradaki bir tipi bulamadıysa ya da o dil `--stacks` dışında bırakıldıysa) `--gate` 2 ile çıkar; bunu bilerek kabul etmek için `--allow-skipped <dil,...|all>` verilir. `--range a...b`, `b` dalını `a` ile ortak atasından bu yana tarar. Ayrıntılar: [docs/USAGE.md](docs/USAGE.md).
 
 Kısa yazılışlar: `-q` (`--quiet`), `-V` ve `version` (`--version`), `-h` ve `help` (`--help`). Değer alan bir seçenek iki kez verilirse komut 2 ile çıkar; `--seçenek=değer` biçimi de kabul edilir.
 

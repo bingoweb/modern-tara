@@ -9,6 +9,7 @@ use crate::report::{Finding, StackReport, Status};
 use crate::stacks::Ctx;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -59,7 +60,6 @@ pub struct Patch {
     pub files: usize,
     pub hunks: usize,
     pub skipped: BTreeSet<(String, String)>,
-    excluded: BTreeSet<String>,
 }
 
 impl Patch {
@@ -72,11 +72,6 @@ impl Patch {
 
     pub fn warnings(&self) -> Vec<String> {
         self.skipped.iter().map(|(f, why)| format!("patch: {f}: {why}")).collect()
-    }
-
-    fn exclude(&mut self, file: &str, reason: impl Into<String>) {
-        self.excluded.insert(file.into());
-        self.skip(file, reason);
     }
 
     pub fn skip(&mut self, file: &str, reason: impl Into<String>) {
@@ -147,12 +142,9 @@ pub fn generate(ctx: &Ctx, findings: &[Finding], before: &[Finding], reports: &[
     candidates.extend(crate::stacks::csharp::patch_fixes(ctx, &active, before, &mut patch)?);
     let mut selected: BTreeMap<String, Vec<Fix>> = BTreeMap::new();
     for f in active {
-        if patch.excluded.contains(&f.file) {
-            continue;
-        }
-        let complete = reports.iter().filter(|r| r.stack == f.stack).all(|r| r.status == Status::Ok && !r.unscanned.contains_key(&f.file));
-        if !complete {
-            patch.skip(&f.file, "the original scan was incomplete; no verified fix");
+        if let Some(r) = reports.iter().find(|r| r.stack == f.stack && (r.status != Status::Ok || r.unscanned.contains_key(&f.file))) {
+            let why = r.unscanned.get(&f.file).cloned().unwrap_or_else(|| r.messages.join(" "));
+            patch.skip(&f.file, format!("the original scan was incomplete; no verified fix: {why}"));
             continue;
         }
         if let Some(fix) = candidates.iter().find(|fix| key(&fix.finding) == key(f) && !fix.edits.is_empty()) {
@@ -207,6 +199,7 @@ pub fn generate(ctx: &Ctx, findings: &[Finding], before: &[Finding], reports: &[
         patched.insert(file.clone(), apply(text, &edits).into_bytes());
         edits_by_file.insert(file.clone(), edits);
     }
+    let mut csharp_source = None;
     while !patched.is_empty() {
         let change = ctx.change.patched(patched.clone());
         let temp = TempRoot::create()?;
@@ -221,7 +214,8 @@ pub fn generate(ctx: &Ctx, findings: &[Finding], before: &[Finding], reports: &[
             for file in &files {
                 let applied_fixes: Vec<_> = selected[file].iter().filter(|f| f.finding.stack == stack).collect();
                 if report.status != Status::Ok || report.unscanned.contains_key(file) {
-                    rejected.insert(file.clone(), "patched copy could not be fully rechecked".to_string());
+                    let why = report.unscanned.get(file).cloned().unwrap_or_else(|| report.messages.join(" "));
+                    rejected.insert(file.clone(), format!("patched copy could not be fully rechecked: {why}"));
                     continue;
                 }
                 let old = std::str::from_utf8(&originals[file]).map_err(|e| e.to_string())?;
@@ -241,6 +235,14 @@ pub fn generate(ctx: &Ctx, findings: &[Finding], before: &[Finding], reports: &[
                             format!("{} still appears at the fixed location or did not decrease after rechecking; the whole file was excluded", f.rule),
                         );
                     }
+                }
+            }
+            // The copy still holds a file rejected above, whose errors would fall
+            // on the others: the next round compiles without it.
+            if stack == "csharp" && !files.iter().any(|f| rejected.contains_key(f)) {
+                match crate::stacks::csharp::broken(ctx, &check, &files, &mut csharp_source) {
+                    Ok(broken) => rejected.extend(broken),
+                    Err(e) => rejected.extend(files.into_iter().map(|f| (f, format!("the patched file could not be compiled to check it: {e}")))),
                 }
             }
         }
@@ -347,47 +349,38 @@ fn diff(root: &Path, file: &str, context: u32) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
-/// dotnet format exposes changed files, rather than atomic edit spans.
-/// Isolate zero-context hunks. Mixed hunks cannot be safely trimmed.
-pub fn formatted(ctx: &Ctx, f: &Finding, before: &[Finding], active: &[&Finding], bytes: &[u8], patch: &mut Patch) -> Result<Vec<Edit>, String> {
-    let original = ctx.change.read(std::slice::from_ref(&f.file))?.remove(&f.file).ok_or("cannot read original for format patch")?;
+/// `text` with the line ends of `original`: dotnet format writes new lines with
+/// the platform's. A file that mixes both keeps what the formatter wrote.
+fn with_line_ends_of(original: &str, text: &str) -> String {
+    let crlf = original.matches("\r\n").count();
+    if crlf == 0 {
+        text.replace("\r\n", "\n")
+    } else if crlf == original.matches('\n').count() {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}
+
+/// The replacements of whole lines that turn `old` into `new`.
+fn line_edits(ctx: &Ctx, file: &str, old: &str, new: &str) -> Result<Vec<Edit>, String> {
     let root = ctx.temp.sub("format-diff")?;
-    write_under(&root.join("a"), &f.file, &original)?;
-    write_under(&root.join("b"), &f.file, bytes)?;
-    let text = diff(&root, &f.file, 0)?;
-    let Ok(old) = std::str::from_utf8(&original) else {
-        patch.exclude(&f.file, "format patches require UTF-8 source");
-        return Ok(Vec::new());
-    };
+    write_under(&root.join("a"), file, old.as_bytes())?;
+    write_under(&root.join("b"), file, new.as_bytes())?;
+    let text = diff(&root, file, 0)?;
+    let offset = |lines: u32| old.split_inclusive('\n').take(lines as usize).map(str::len).sum::<usize>();
     let mut edits = Vec::new();
-    for hunk in text.split("\n@@ ").skip(1) {
+    // A hunk's text ends with its last line's end, which the next header's search must leave there.
+    let starts: Vec<usize> = text.match_indices("\n@@ ").map(|(at, _)| at + 1).collect();
+    for (i, start) in starts.iter().enumerate() {
+        let hunk = &text[start + "@@ ".len()..starts.get(i + 1).copied().unwrap_or(text.len())];
         let Some((header, body)) = hunk.split_once('\n') else { continue };
         let span = header.split_whitespace().next().unwrap_or("").trim_start_matches('-');
         let mut parts = span.split(',');
-        let start: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("invalid format diff hunk")?;
+        let first: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("invalid format diff hunk")?;
         let count: u32 = parts.next().map_or(Some(1), |s| s.parse().ok()).ok_or("invalid format diff count")?;
-        if count == 0 {
-            patch.skip(&f.file, "discarded a format insertion without a diagnostic span");
-            continue;
-        }
-        let end = start.saturating_add(count.saturating_sub(1));
-        let target =
-            before.iter().filter(|other| other.file == f.file && other.rule == f.rule && other.source == f.source && (start..=end).contains(&other.line));
-        let eligible: Vec<_> = target.collect();
-        if eligible.is_empty() || !eligible.iter().any(|other| active.iter().any(|a| key(a) == key(other))) {
-            patch.skip(&f.file, "discarded a format hunk outside active changed-line findings");
-            continue;
-        }
-        if !(start..=end).all(|line| ctx.change.files[&f.file].contains(line)) || eligible.iter().any(|other| !active.iter().any(|a| key(a) == key(other))) {
-            patch.exclude(&f.file, "mixed format hunk touches unchanged or non-definite lines; the whole file was excluded");
-            return Ok(Vec::new());
-        }
-        // Only the requested occurrence: other active occurrences get their own Fix.
-        if !(start..=end).contains(&f.line) {
-            continue;
-        }
-        let at = old.split_inclusive('\n').take(start.saturating_sub(1) as usize).map(str::len).sum();
-        let len: usize = old.split_inclusive('\n').skip(start.saturating_sub(1) as usize).take(count as usize).map(str::len).sum();
+        // Without old lines, the hunk stands after line `first`.
+        let before = if count == 0 { first } else { first.saturating_sub(1) };
         let mut replacement = String::new();
         for line in body.split_inclusive('\n') {
             if let Some(added) = line.strip_prefix('+') {
@@ -396,9 +389,90 @@ pub fn formatted(ctx: &Ctx, f: &Finding, before: &[Finding], active: &[&Finding]
                 replacement.pop();
             }
         }
-        edits.push(Edit { file: f.file.clone(), start: at, end: at + len, text: replacement });
+        edits.push(Edit { file: file.into(), start: offset(before), end: offset(before + count), text: replacement });
     }
     Ok(edits)
+}
+
+/// Ends the lines [`Rewrite::new`] adds, and tells them from the file's own.
+const KEEP: &str = "// modern-tara keeps the next line's finding";
+
+fn without_marks(text: &str) -> String {
+    text.split_inclusive('\n').filter(|l| !l.contains(KEEP)).collect()
+}
+
+/// One C# file `dotnet format` rewrites in place, rule after rule. It fixes
+/// every finding of a rule in a file and writes the whole file, so nothing in
+/// its diff tells which change belongs to which finding, and a fix may change
+/// places far from its finding (a closing bracket, a new member). A rule's
+/// changes are therefore taken all together or not at all, and the findings
+/// that are to stay are suppressed while it runs.
+pub struct Rewrite<'a> {
+    pub file: String,
+    original: String,
+    lines: &'a Lines,
+    /// The findings that stay, waived or on unchanged lines: rule and line.
+    kept: BTreeSet<(String, u32)>,
+    /// The text so far, with the suppressions.
+    pub text: String,
+    edits: Vec<Edit>,
+    fixed: Vec<Finding>,
+}
+
+impl<'a> Rewrite<'a> {
+    pub fn new(ctx: &'a Ctx, file: &str, bytes: &[u8], before: &[Finding], active: &[&Finding]) -> Option<Rewrite<'a>> {
+        let original = std::str::from_utf8(bytes).ok()?.to_string();
+        let ours = |f: &Finding| f.file == file && f.source == "tool";
+        let fixing: BTreeSet<_> = active.iter().filter(|f| ours(f)).map(|f| (f.rule.clone(), f.line)).collect();
+        let kept: BTreeSet<_> = before.iter().filter(|f| ours(f)).map(|f| (f.rule.clone(), f.line)).filter(|k| !fixing.contains(k)).collect();
+        let end = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        let (bom, body) = original.split_at(if original.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 });
+        let mut text = bom.to_string();
+        for (line, number) in body.split_inclusive('\n').zip(1u32..) {
+            let rules = kept.iter().filter(|(_, l)| *l == number).map(|(rule, _)| rule.as_str()).collect::<Vec<_>>().join(", ");
+            if rules.is_empty() || !line.ends_with('\n') {
+                text.push_str(line);
+            } else {
+                let _ = write!(text, "#pragma warning disable {rules} {KEEP}{end}{line}#pragma warning restore {rules} {KEEP}{end}");
+            }
+        }
+        Some(Rewrite { file: file.into(), lines: ctx.change.files.get(file)?, original, kept, text, edits: Vec::new(), fixed: Vec::new() })
+    }
+
+    /// Takes what the formatter made of [`Rewrite::text`] for one rule; the
+    /// error says why its changes are left out.
+    pub fn take(&mut self, ctx: &Ctx, findings: &[&Finding], bytes: &[u8]) -> Result<(), String> {
+        let Some(first) = findings.first() else { return Ok(()) };
+        let text = with_line_ends_of(&self.original, std::str::from_utf8(bytes).map_err(|e| e.to_string())?);
+        let (old, new) = (without_marks(&self.text), without_marks(&text));
+        if old == new {
+            return Ok(());
+        }
+        let edits = line_edits(ctx, &self.file, &self.original, &new)?;
+        if !edits.iter().filter_map(|e| e.trimmed(&self.original)).all(|e| allowed(&e, &self.original, self.lines)) {
+            return Err("its fix also changes lines outside the change, and part of a fix may not compile".into());
+        }
+        let step: Vec<_> = line_edits(ctx, &self.file, &old, &new)?.iter().filter_map(|e| e.trimmed(&old)).collect();
+        let changed = |line: u32| {
+            let line = moved_line(&self.original, &old, &self.edits, line);
+            step.iter().any(|e| (line_at(&old, e.start)..=line_at(&old, e.end.saturating_sub(usize::from(e.end > e.start)))).contains(&line))
+        };
+        if self.kept.iter().any(|(rule, line)| *rule == first.rule && changed(*line)) {
+            return Err("its fix also changes a line whose finding is not to be fixed".into());
+        }
+        let fixed: Vec<_> = findings.iter().filter(|f| changed(f.line)).map(|f| (*f).clone()).collect();
+        if fixed.is_empty() {
+            return Err("its fix changes no line that has the finding".into());
+        }
+        self.fixed.extend(fixed);
+        self.text = text;
+        self.edits = edits;
+        Ok(())
+    }
+
+    pub fn fixes(self) -> impl Iterator<Item = Fix> {
+        self.fixed.into_iter().map(move |finding| Fix { finding, edits: self.edits.clone() })
+    }
 }
 
 #[cfg(test)]
@@ -472,24 +546,54 @@ mod tests {
         assert!(patch.skipped.iter().any(|(_, why)| why.contains("still appears")), "{:?}", patch.skipped);
     }
 
-    #[test]
-    fn formatter_hunks_outside_changed_lines_are_discarded_and_mixed_hunks_exclude_the_file() {
+    /// Runs one rule's rewrite of `text` into `made`, with the findings on the `fix` lines active.
+    fn rewritten(text: &str, lines: Lines, found: &[u32], fix: &[u32], made: impl Fn(&str) -> String) -> (String, Result<String, String>) {
         let temp = TempRoot::create().unwrap();
         let root = temp.sub("source").unwrap();
-        let text = "old first\ngap\ngap\ngap\ngap\nold changed\n";
-        fs::write(root.join("app.py"), text).unwrap();
-        let change = Change::new(root, Source::Dir, BTreeMap::from([("app.py".into(), Lines::Ranges(vec![(6, 6)]))]), json!({}));
+        let change = Change::new(root, Source::Dir, BTreeMap::from([("app.py".into(), lines)]), json!({}));
         let ctx = context(&change, &temp);
-        let first = finding(1);
-        let changed = finding(6);
-        let mut patch = Patch::default();
-        let edits = formatted(&ctx, &changed, &[first, changed.clone()], &[&changed], b"new first\ngap\ngap\ngap\ngap\nnew changed\n", &mut patch).unwrap();
-        assert_eq!(apply(text, &edits), "old first\ngap\ngap\ngap\ngap\nnew changed\n");
-        assert!(patch.skipped.iter().any(|(_, why)| why.contains("discarded")));
-        let mixed =
-            formatted(&ctx, &changed, std::slice::from_ref(&changed), &[&changed], b"old first\ngap\ngap\ngap\nnew gap\nnew changed\n", &mut patch).unwrap();
-        assert_eq!(mixed, Vec::<Edit>::new());
-        assert!(patch.excluded.contains("app.py"));
+        let before: Vec<_> = found.iter().map(|l| finding(*l)).collect();
+        let active: Vec<_> = before.iter().filter(|f| fix.contains(&f.line)).collect();
+        let mut rewrite = Rewrite::new(&ctx, "app.py", text.as_bytes(), &before, &active).unwrap();
+        let marked = rewrite.text.clone();
+        let made = made(&marked);
+        let taken = rewrite.take(&ctx, &active, made.as_bytes());
+        (marked, taken.map(|()| rewrite.fixes().next().map_or(text.into(), |fix| apply(text, &fix.edits))))
+    }
+
+    #[test]
+    fn a_formatter_fix_is_taken_whole_or_not_at_all() {
+        let text = "old first\ngap\ngap\ngap\nold changed {\ngap\n}\n";
+        let whole = |t: &str| t.replace("old changed {", "new changed [").replace("\n}\n", "\n]\nadded\n");
+        let new = "old first\ngap\ngap\ngap\nnew changed [\ngap\n]\nadded\n";
+        let (marked, taken) = rewritten(text, Lines::All, &[1, 5], &[5], whole);
+        assert_eq!(taken.as_deref(), Ok(new));
+        let rest = "gap\ngap\ngap\nold changed {\ngap\n}\n";
+        assert_eq!(marked, format!("#pragma warning disable UP018 {KEEP}\nold first\n#pragma warning restore UP018 {KEEP}\n{rest}"));
+        // The closing bracket's line is not part of the change: no half of the fix.
+        let (_, taken) = rewritten(text, Lines::Ranges(vec![(5, 5)]), &[1, 5], &[5], whole);
+        assert!(taken.unwrap_err().contains("outside the change"));
+        // A suppression that did not hold.
+        let (_, taken) = rewritten(text, Lines::All, &[1, 5], &[5], |t| whole(t).replace("old first", "new first"));
+        assert!(taken.unwrap_err().contains("not to be fixed"));
+        let (_, taken) = rewritten(text, Lines::All, &[5], &[5], |t| t.replacen("gap", "new gap", 1));
+        assert!(taken.unwrap_err().contains("no line that has the finding"));
+        let (_, taken) = rewritten(text, Lines::All, &[5], &[5], str::to_string);
+        assert_eq!(taken.as_deref(), Ok(text));
+    }
+
+    #[test]
+    fn every_formatter_hunk_keeps_its_line_ends_and_those_of_the_file() {
+        // The formatter ends the lines it writes the platform's way, whatever the file does.
+        for (end, written) in [("\n", "\r\n"), ("\r\n", "\n"), ("\n", "\n")] {
+            for (bom, last) in [("", end), ("\u{feff}", "")] {
+                let lines = |l: &[&str]| format!("{bom}{}{last}", l.join(end));
+                let made =
+                    |t: &str| t.replace(&format!("old 1{end}"), &format!("new 1{written}new 2{written}")).replace("old 4", "new 4").replace("old 6", "new 6");
+                let (_, taken) = rewritten(&lines(&["old 1", "gap", "old 3", "old 4", "gap", "old 6"]), Lines::All, &[1, 3, 4, 6], &[1, 4, 6], made);
+                assert_eq!(taken, Ok(lines(&["new 1", "new 2", "gap", "old 3", "new 4", "gap", "new 6"])));
+            }
+        }
     }
 
     #[test]

@@ -845,3 +845,15 @@ fn an_extra_run_falls_back_to_the_workspace_and_is_raised_too() {
     let raised = findings(&v, "a/src/more.rs", "collapsible_if");
     assert_eq!((raised.len(), raised[0]["kind"].as_str()), (1, Some("needs-newer")), "{v}");
 }
+
+/// `X == width` is no old construct: ruff's SIM300 takes an upper-case name for
+/// a constant and wanted the operands swapped, with high confidence.
+#[test]
+fn the_order_of_a_comparison_is_no_finding() {
+    if !have_python() {
+        return;
+    }
+    let r = repo("yoda", &[("a.py", "x = 1\n")], &[("a.py", "def f(X, width):\n    return (X == width) * 1.0, 0 == width, str(\"a\")\n")]);
+    let (_, v) = scan_with(&r.0, &["--range", "HEAD~1..HEAD", "--stacks", "python"], &[]);
+    assert_eq!((findings(&v, "a.py", "SIM300").len(), findings(&v, "a.py", "UP018").len()), (0, 1), "{v}");
+}

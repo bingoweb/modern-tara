@@ -1045,6 +1045,9 @@ impl Clippy<'_> {
                     if !(code.starts_with("clippy::") || code == DEPRECATED) || !(is_modern_lint(code, &text) || raised_only(code)) {
                         continue;
                     }
+                    if span.is_some_and(|s| !in_the_source(code, s)) {
+                        continue;
+                    }
                     if let Some((file, line, column)) = place {
                         let machine_applicable = machine_applicable(msg);
                         let let_chain = raised_only(code) && suggests_let_chain(msg);
@@ -1081,6 +1084,23 @@ impl Clippy<'_> {
         }
         Ok(ClippyRun { hits, fixes, error, compiled })
     }
+}
+
+/// Lints whose construct always holds this character. `--force-warn` also
+/// reports them in code a derive or attribute macro generated under its own
+/// `#[allow]`, at the place of the type or name the macro was given.
+const HOLDS: [(&str, char); 3] = [("redundant_closure", '|'), ("redundant_closure_for_method_calls", '|'), ("needless_question_mark", '?')];
+
+/// Whether the source a message points at (a `spans[]` entry) can hold the
+/// lint's construct; if not, a macro wrote it and there is nothing to change.
+fn in_the_source(lint: &str, span: &Value) -> bool {
+    let Some((_, needed)) = HOLDS.iter().find(|(name, _)| *name == lint.trim_start_matches("clippy::")) else { return true };
+    let Some(lines) = span.get("text").and_then(Value::as_array).filter(|l| !l.is_empty()) else { return true };
+    lines.iter().any(|l| {
+        let column = |key: &str| l.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(1).saturating_sub(1);
+        let (from, to) = (column("highlight_start"), column("highlight_end"));
+        l.get("text").and_then(Value::as_str).unwrap_or("").chars().skip(from).take(to.saturating_sub(from)).any(|c| c == *needed)
+    })
 }
 
 /// Whether a clippy message carries a suggestion and every part of it is
@@ -1506,6 +1526,21 @@ mod tests {
         assert_eq!(hit("clippy::needless_range_loop", false).confidence(), Confidence::Low);
         // `#[allow]` → `#[expect]` breaks `-D warnings` where cfg hides the lint's code.
         assert_eq!(hit("clippy::allow_attributes", true).confidence(), Confidence::Low);
+    }
+
+    #[test]
+    fn a_lint_in_code_a_macro_wrote_is_no_finding() {
+        // clap's and zbus's macros give their closures and `?` the span of the field's or method's type.
+        let span = |lines: &[(&str, u32, u32)]| json!({"text": lines.iter().map(|(t, a, b)| json!({"text": t, "highlight_start": a, "highlight_end": b})).collect::<Vec<_>>()});
+        let ty = span(&[("        command: Vec<String>,", 18, 21)]);
+        let closure = span(&[("    ç.map(|x| x.len())", 11, 22)]);
+        let long = span(&[("    Ok(read(", 5, 13), ("        path,", 1, 14), ("    )?)", 1, 8)]);
+        for lint in ["clippy::redundant_closure", "clippy::redundant_closure_for_method_calls", "clippy::needless_question_mark"] {
+            assert!(!in_the_source(lint, &ty), "{lint}");
+        }
+        assert!(in_the_source("clippy::redundant_closure_for_method_calls", &closure) && !in_the_source("clippy::needless_question_mark", &closure));
+        assert!(in_the_source("clippy::needless_question_mark", &long) && in_the_source("clippy::legacy_numeric_constants", &ty));
+        assert!(in_the_source("clippy::redundant_closure", &json!({})));
     }
 
     #[test]

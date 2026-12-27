@@ -2066,7 +2066,7 @@ fn raised_passes(
 }
 
 /// `a.go, b.go, c.go +4 more`.
-fn short_list(files: &[String]) -> String {
+pub(super) fn short_list(files: &[String]) -> String {
     let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
     let more = files.len().saturating_sub(shown.len());
     if more > 0 { format!("{} +{more} more", shown.join(", ")) } else { shown.join(", ") }

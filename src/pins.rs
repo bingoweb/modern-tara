@@ -19,12 +19,15 @@ pub const NEWEST_GO: &str = "1.27";
 
 // ---------- MSBuild ----------
 
+/// Not a pin: whether a project compiles unsafe code, which a suggested patch may need.
+pub const ALLOW_UNSAFE: &str = "AllowUnsafeBlocks";
+
 /// Properties that matter, from one project or props file. Comments are no
 /// definitions; the last unconditioned definition wins, as in `MSBuild`. A
 /// definition with a `Condition`, or inside a conditioned `PropertyGroup`
 /// or a `When`/`Otherwise`, only fills a gap (the first such one).
 pub fn msbuild_props(text: &str) -> BTreeMap<String, String> {
-    const NAMES: [&str; 5] = ["TargetFramework", "TargetFrameworks", "LangVersion", "AnalysisLevel", "EnableNETAnalyzers"];
+    const NAMES: [&str; 6] = ["TargetFramework", "TargetFrameworks", "LangVersion", "AnalysisLevel", "EnableNETAnalyzers", ALLOW_UNSAFE];
     let text = strip_xml_comments(text);
     let mut out = BTreeMap::new();
     let mut conditioned = BTreeMap::new();

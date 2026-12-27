@@ -44,7 +44,7 @@ fn commit(change: &Change) -> Result<String, String> {
 }
 
 pub fn snapshot(change: &Change, findings: &[Finding], reports: &[StackReport], excluded: &NoStack) -> Result<Value, String> {
-    if !excluded.is_empty() || reports.iter().any(|r| r.status != Status::Ok || !r.unscanned.is_empty()) {
+    if !excluded.is_empty() || reports.iter().any(|r| r.status != Status::Ok || !r.unscanned.is_empty() || !r.partial.is_empty()) {
         return Err("cannot write baseline from an incomplete scan (including allowed skips); no inventory written".into());
     }
     let (y, m, d) = crate::waiver::today_utc();
@@ -173,7 +173,8 @@ pub fn compare(path: &Path, old: &Inventory, findings: &[Finding], renames: &[(S
     for key @ (stack, rule, file) in keys {
         // Observed regressions still count on a partial scan; absence of findings
         // there cannot establish an improvement.
-        let incomplete = excluded.contains_key(stack) || reports.iter().any(|r| r.stack == stack && (r.status != Status::Ok || r.unscanned.contains_key(file)));
+        let incomplete = excluded.contains_key(stack)
+            || reports.iter().any(|r| r.stack == stack && (r.status != Status::Ok || r.unscanned.contains_key(file) || r.partial.contains(file)));
         let a = before.get(key).copied().unwrap_or_default();
         let b = now.get(key).copied().unwrap_or_default();
         let row = json!({"stack": stack, "rule": rule, "file": file, "before": a.total, "now": b.total, "delta": b.total.abs_diff(a.total), "gate": b.total > a.total && b.high_modern > a.high_modern});
@@ -243,12 +244,17 @@ mod tests {
         let old = Inventory { commit: String::new(), counts: counts(std::slice::from_ref(&high)) };
         let mut failed = StackReport::new("python", vec!["app.py".into()]);
         failed.fail("fixture failure");
-        let reports = [failed];
-        let compare = |f: &[Finding]| super::compare(Path::new("debt.json"), &old, f, &[], &reports, &NoStack::new());
-        let c = compare(&[high.clone(), high]);
-        assert!(c.fails(true));
-        let c = compare(&[]);
-        assert_eq!(c.json["improved"], json!([]));
-        assert!(!c.fails(true));
+        let mut partial = StackReport::new("python", vec!["app.py".into()]);
+        partial.partial.insert("app.py".into());
+        for reports in [[failed], [partial]] {
+            let compare = |f: &[Finding]| super::compare(Path::new("debt.json"), &old, f, &[], &reports, &NoStack::new());
+            let c = compare(&[high.clone(), high.clone()]);
+            assert!(c.fails(true));
+            let c = compare(&[]);
+            assert_eq!(c.json["improved"], json!([]));
+            assert!(!c.fails(true));
+            let change = Change::new(std::env::temp_dir(), Source::Dir, BTreeMap::new(), json!({}));
+            assert!(snapshot(&change, &[], &reports, &NoStack::new()).unwrap_err().contains("incomplete scan"));
+        }
     }
 }

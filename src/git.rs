@@ -8,7 +8,7 @@
 
 use crate::change::CASE_BLIND_PATHS;
 use crate::proc::{Cmd, Output};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -318,11 +318,11 @@ impl Git {
     /// A failed run or an answer that ends early is an error, never a
     /// shorter list.
     pub fn blobs_within<'a>(&self, prefix: &str, paths: &[&'a String], max: usize) -> Result<Vec<&'a String>, String> {
-        Ok(self.sized(prefix, paths, max)?.into_iter().map(|(path, _)| path).collect())
+        Ok(self.sized(prefix, paths, max)?.into_iter().map(|(path, ..)| path).collect())
     }
 
-    /// [`Git::blobs_within`], each path with the line that asks `cat-file` for it.
-    fn sized<'a>(&self, prefix: &str, paths: &[&'a String], max: usize) -> Result<Vec<(&'a String, String)>, String> {
+    /// [`Git::blobs_within`], each path with the line that asks `cat-file` for it and its size.
+    fn sized<'a>(&self, prefix: &str, paths: &[&'a String], max: usize) -> Result<Vec<(&'a String, String, usize)>, String> {
         let mut specs = Vec::with_capacity(paths.len());
         for path in paths {
             if let Some(request) = self.request(prefix, path)? {
@@ -330,7 +330,7 @@ impl Git {
             }
         }
         if specs.is_empty() {
-            return Ok(specs);
+            return Ok(Vec::new());
         }
         let requests: Vec<&str> = specs.iter().map(|(_, r)| r.as_str()).collect();
         let check = self.cat_file("--batch-check", &requests)?;
@@ -340,12 +340,12 @@ impl Git {
             return Err(format!("git cat-file --batch-check answered {} of {} requests", lines.len(), specs.len()));
         }
         let mut within = Vec::new();
-        for (spec, line) in specs.into_iter().zip(lines) {
+        for ((path, request), line) in specs.into_iter().zip(lines) {
             if let Header::Object { kind, size } = batch_header(line)?
                 && kind == "blob"
                 && size <= max
             {
-                within.push(spec);
+                within.push((path, request, size));
             }
         }
         Ok(within)
@@ -409,18 +409,32 @@ impl Git {
     /// `cat-file --batch-check` first, so blobs above `max` bytes are never
     /// read; then one `cat-file --batch`. Missing objects are left out; a
     /// failed or cut-off `cat-file` is an error.
-    pub fn read_blobs(&self, prefix: &str, paths: &[String], max: usize) -> Result<HashMap<String, Vec<u8>>, String> {
-        let refs: Vec<&String> = paths.iter().collect();
-        let wanted = self.sized(prefix, &refs, max)?;
-        if wanted.is_empty() {
-            return Ok(HashMap::new());
+    /// `each` gets them one by one; no more than [`GROUP_BYTES`], or one larger
+    /// file, are held at a time.
+    pub fn each_blob(&self, prefix: &str, paths: &[&String], max: usize, mut each: impl FnMut(String, Vec<u8>)) -> Result<(), String> {
+        let wanted = self.sized(prefix, paths, max)?;
+        let mut rest = wanted.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0usize;
+            let fitting = rest.iter().take_while(|(_, _, size)| {
+                bytes = bytes.saturating_add(*size);
+                bytes <= GROUP_BYTES
+            });
+            let (group, later) = rest.split_at(fitting.count().max(1));
+            let requests: Vec<&str> = group.iter().map(|(_, r, _)| r.as_str()).collect();
+            let out = self.cat_file("--batch", &requests)?;
+            let names: Vec<&String> = group.iter().map(|(p, ..)| *p).collect();
+            for (path, body) in parse_batch(&out.stdout, &names)? {
+                each(path, body);
+            }
+            rest = later;
         }
-        let requests: Vec<&str> = wanted.iter().map(|(_, r)| r.as_str()).collect();
-        let out = self.cat_file("--batch", &requests)?;
-        let names: Vec<&String> = wanted.iter().map(|(p, _)| *p).collect();
-        parse_batch(&out.stdout, &names)
+        Ok(())
     }
 }
+
+/// How much [`Git::each_blob`] reads at once.
+const GROUP_BYTES: usize = 64 * 1024 * 1024;
 
 /// The nearest folder at or above `dir` that holds `.git` (a folder, or the
 /// file of a linked work tree or submodule): the top level git will find.
@@ -494,9 +508,9 @@ fn batch_header(line: &str) -> Result<Header<'_>, String> {
 /// The blobs of a `cat-file --batch` answer to `wanted`, in request order.
 /// Every request has a header, every object its body and a newline: an
 /// answer that ends early is an error (never a shorter map, never a panic).
-fn parse_batch(bytes: &[u8], wanted: &[&String]) -> Result<HashMap<String, Vec<u8>>, String> {
+fn parse_batch(bytes: &[u8], wanted: &[&String]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let cut = |path: &str| format!("git cat-file --batch: the answer ended before {path}");
-    let mut found = HashMap::new();
+    let mut found = Vec::new();
     let mut at = 0usize;
     for path in wanted {
         let rest = bytes.get(at..).unwrap_or_default();
@@ -510,7 +524,7 @@ fn parse_batch(bytes: &[u8], wanted: &[&String]) -> Result<HashMap<String, Vec<u
                 return Err(cut(path));
             }
             if kind == "blob" {
-                found.insert((*path).clone(), body.to_vec());
+                found.push(((*path).clone(), body.to_vec()));
             }
             at = end + 1;
         }
@@ -858,7 +872,12 @@ mod tests {
         let mut wanted: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         wanted.push("gone\n.py".into());
         for prefix in ["HEAD:", ":0:"] {
-            let found = repo.read_blobs(prefix, &wanted, 1 << 20).unwrap();
+            let mut found = std::collections::HashMap::new();
+            let refs: Vec<&String> = wanted.iter().collect();
+            repo.each_blob(prefix, &refs, 1 << 20, |path, body| {
+                found.insert(path, body);
+            })
+            .unwrap();
             for (i, name) in names.iter().enumerate() {
                 assert_eq!(found.get(*name).map(Vec::as_slice), Some(format!("print({i})\n").as_bytes()), "{prefix}{name:?}: {found:?}");
             }
@@ -878,7 +897,7 @@ mod tests {
         let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
         let whole = format!("{oid} blob 1\nx\n{oid} blob 2\nyz\n");
         let found = parse_batch(whole.as_bytes(), &wanted).unwrap();
-        assert_eq!((found["a.py"].as_slice(), found["b.py"].as_slice()), (b"x".as_slice(), b"yz".as_slice()));
+        assert_eq!(found, [(a.clone(), b"x".to_vec()), (b.clone(), b"yz".to_vec())]);
         // The body's newline missing, then the next header: used to index past the end.
         for cut in [format!("{oid} blob 1\nx"), format!("{oid} blob 1\nx\n"), format!("{oid} blob 1\nx\n{oid} blob 2\ny"), String::new()] {
             let err = parse_batch(cut.as_bytes(), &wanted).unwrap_err();
@@ -887,7 +906,7 @@ mod tests {
         // A missing object is left out; a request with spaces still reads as missing.
         let missing = format!("HEAD:a b missing\n{oid} blob 1\nq\n");
         let found = parse_batch(missing.as_bytes(), &wanted).unwrap();
-        assert_eq!(found.keys().collect::<Vec<_>>(), vec!["b.py"]);
+        assert_eq!(found, [(b.clone(), b"q".to_vec())]);
         assert!(parse_batch(b"garbage\n", &wanted).unwrap_err().contains("unexpected header"));
         assert_eq!(batch_header("HEAD:x blob missing").unwrap(), Header::Absent, "a path named `x blob` is no object");
         assert_eq!(batch_header(&format!("{oid} tree 30")).unwrap(), Header::Object { kind: "tree", size: 30 });

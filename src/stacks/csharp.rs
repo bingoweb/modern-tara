@@ -76,6 +76,13 @@ pub const STYLE: [(&str, &str, &str); 27] = [
 /// (`"\u{ad}abc".StartsWith("a")` is true, `StartsWith('a')` false).
 const LOW_CONFIDENCE: [&str; 1] = ["CA1866"];
 
+/// Its fix makes the compiler generate unsafe code, so the project must allow it.
+const LIBRARY_IMPORT: &str = "SYSLIB1054";
+
+/// Its fix adds a member named `MyRegex` to the class; of two in one run,
+/// both can get that name, or only one is made.
+const GENERATED_REGEX: &str = "SYSLIB1045";
+
 /// Analyzer rules (`dotnet format analyzers`). `dotnet format` reports only
 /// diagnostics that have a code fix, so CA1863 (`CompositeFormat`, no fix)
 /// is not here: it never reported, on SDK 10 or 11.
@@ -90,8 +97,8 @@ pub const ANALYZERS: [(&str, &str); 18] = [
     ("CA1870", "cached `SearchValues` (.NET 8)"),
     ("CA1877", "`Path.Combine`/`Path.Join` overloads (.NET 9)"),
     ("CA2263", "generic overload instead of `Type` argument (.NET 5+)"),
-    ("SYSLIB1045", "`[GeneratedRegex]` (.NET 7)"),
-    ("SYSLIB1054", "`[LibraryImport]` (.NET 7)"),
+    (GENERATED_REGEX, "`[GeneratedRegex]` (.NET 7)"),
+    (LIBRARY_IMPORT, "`[LibraryImport]` (.NET 7)"),
     ("CA1829", "`Length`/`Count` property instead of `Count()`"),
     ("CA1865", "char overload for a single-character string argument (.NET Core 2.1+)"),
     ("CA1866", "char overload for a single-character string argument (.NET Core 2.1+)"),
@@ -133,7 +140,20 @@ const TOOL_DIR: &str = ".modern-tara";
 const GLOBALCONFIG: &str = "modern-tara.globalconfig";
 const TARGETS: &str = "modern-tara.targets";
 const CROSS_TARGETS: &str = "modern-tara.crosstargeting.targets";
-const INVENTORY: &str = "modern-tara.inventory.proj";
+const ALL_PROJECTS: &str = "modern-tara.all.proj";
+/// Holds the [`Solutions`] of the copy.
+const SOLUTIONS: &str = "solutions.json";
+
+/// Warnings of the restore stay warnings in the copy: a new advisory for a
+/// package (NU1903) or a package the framework already has (NU1510) says
+/// nothing about the code, but with `TreatWarningsAsErrors` it fails the
+/// restore and every design-time build after it.
+const WARNINGS_STAY_WARNINGS: &str = "    <NuGetAudit>false</NuGetAudit>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningsAsErrors></WarningsAsErrors>
+    <MSBuildTreatWarningsAsErrors>false</MSBuildTreatWarningsAsErrors>
+    <MSBuildWarningsAsErrors></MSBuildWarningsAsErrors>
+";
 
 /// What `dotnet format` prints for a project it skipped because its
 /// references are missing (no `project.assets.json`), and exits 0.
@@ -142,25 +162,26 @@ const UNLOADED: &str = "Required references did not load for ";
 const BUILD_FILES: [&str; 7] =
     ["directory.build.props", "directory.build.targets", "directory.packages.props", "global.json", "nuget.config", ".editorconfig", "directory.build.rsp"];
 
-const COPY_EXTENSIONS: [&str; 17] = [
-    "cs",
-    "csproj",
-    "props",
-    "targets",
-    "resx",
-    "json",
-    "xaml",
-    "razor",
-    "cshtml",
-    "config",
-    "editorconfig",
-    "globalconfig",
-    "xml",
-    "txt",
-    "settings",
-    "manifest",
-    "ico",
+/// The projects `dotnet format` loads (or that hold only items).
+const PROJECTS: [&str; 4] = ["csproj", "vbproj", "shproj", "proj"];
+
+/// Files a project imports.
+const IMPORTS: [&str; 4] = ["props", "targets", "projitems", "tasks"];
+
+/// Files whose content gives no types. An empty one stands in for each in the
+/// copy, as a generator may make code of their names.
+const MEDIA: [&str; 26] = [
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "psd", "mp3", "wav", "ogg", "flac", "m4a", "mp4", "avi", "mov", "mkv", "webm", "ttf", "otf",
+    "woff", "woff2", "pdf", "zip", "7z",
 ];
+
+/// Projects of other kinds that give a C# project no types: one that is not in
+/// the copy takes nothing away.
+const NO_TYPES: [&str; 4] = ["esproj", "njsproj", "dcproj", "wixproj"];
+
+/// The largest library or other input of a build that is copied: without it the
+/// project does not load, and one is often over the size of a source worth reading.
+const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
 
 struct Project {
     path: String,
@@ -222,7 +243,8 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
     }
     let mut pin_json = serde_json::Map::new();
     for p in proj_info.values() {
-        pin_json.insert(p.path.clone(), json!(p.props));
+        let shown: BTreeMap<_, _> = p.props.iter().filter(|(name, _)| *name != pins::ALLOW_UNSAFE).collect();
+        pin_json.insert(p.path.clone(), json!(shown));
     }
     report.pin("projects", Value::Object(pin_json));
     let global = global_pin(change, projects.keys(), &installed, &mut report);
@@ -231,11 +253,16 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
     let mut copy_style = None;
     if !projects.is_empty() {
         let closure = reference_closure(change, projects.keys().cloned().collect());
-        let closures: BTreeMap<&String, BTreeSet<String>> = projects.keys().map(|p| (p, reference_closure(change, vec![p.clone()]))).collect();
-        let sources = copy_set(change, &closure, &tool_files);
+        let sources = match copy_set(change, &closure, &projects, change::WHOLE) {
+            Ok(set) => set,
+            Err(e) => {
+                report.fail(e);
+                return report;
+            }
+        };
         let mut copies = Vec::new();
         for name in ["csharp-style", "csharp-analyzers"] {
-            match prepare_copy(ctx, name, &sources, projects.keys(), &closure, global.as_ref()) {
+            match prepare_copy(ctx, name, &sources, &closure, global.as_ref()) {
                 Ok(dir) => copies.push(dir),
                 Err(e) => {
                     report.fail(e);
@@ -249,25 +276,122 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
                 report.unscanned(f.clone(), "it could not be copied to the temp folder: dotnet format did not analyse it");
             }
         }
+        // Nor may one of theirs be missing: what it declares has no type then.
+        let declares = |f: &str| {
+            let kind = change::extension(f);
+            ["cs", "vb", "dll"].contains(&kind.as_str()) || PROJECTS.contains(&kind.as_str()) || IMPORTS.contains(&kind.as_str())
+        };
+        let (lost, left_out): (Vec<&String>, Vec<&String>) = sources
+            .files
+            .iter()
+            .filter(|f| (declares(f) || sources.wanted.contains(*f)) && copies.iter().any(|c| !change::safe_join(c, f).is_some_and(|p| p.is_file())))
+            .partition(|f| declares(f) && sources.wanted.contains(*f));
+        if let Some(first) = lost.first() {
+            for f in &tool_files {
+                report.unscanned(
+                    f.clone(),
+                    format!("{first} could not be copied to the temp folder (unreadable or too large), so the analysis may be incomplete"),
+                );
+            }
+        }
+        if let Some(first) = left_out.first() {
+            report.note(format!(
+                "{} other file(s) could not be copied to the temp folder (unreadable or too large), so types generated from them would be missing: {first}.",
+                left_out.len()
+            ));
+        }
+        let touched: BTreeSet<String> = projects.keys().cloned().collect();
+        let generators = |copy: &Path| {
+            if !sources.generators {
+                return Ok(Vec::new());
+            }
+            msbuild_lines(ctx, &dotnet, copy, &touched, "ModernTaraGenerators", COMPILE).map(|(lines, _)| lines)
+        };
         let style_ids: Vec<&str> = STYLE.iter().map(|(id, ..)| *id).collect();
         let analyzer_ids: Vec<&str> = ANALYZERS.iter().map(|(id, _)| *id).collect();
         let (style, analyzers) = std::thread::scope(|s| {
             let a = s.spawn(crate::proc::controlled(|| {
                 let restore = restore(ctx, &dotnet, &copies[0]);
-                let inventory = inventory(ctx, &dotnet, &copies[0], &closure);
+                let mut inventory = whole_inventory(ctx, &dotnet, &copies[0], &closure);
+                let made = generators(&copies[0]);
                 let pass = format_pass(ctx, &dotnet, &copies[0], "style", &style_ids, &tool_files);
-                (restore, inventory, pass)
+                // What the load did not make is absent, whatever a later step makes.
+                for files in inventory.iter_mut().flat_map(|inv| inv.absent.values_mut()) {
+                    files.retain(|f| !f.is_file());
+                }
+                // (A patched copy is compiled by [`broken`], which also tells whose
+                // patch an error comes from.)
+                let compiled = (matches!(restore, Ok(None)) && !ctx.change.is_patched())
+                    .then(|| msbuild_lines(ctx, &dotnet, &copies[0], &touched, "ModernTaraCompile", CHECK));
+                (restore, inventory, made, pass, compiled)
             }));
             let b = s.spawn(crate::proc::controlled(|| {
                 let restore = restore(ctx, &dotnet, &copies[1]);
-                (restore, format_pass(ctx, &dotnet, &copies[1], "analyzers", &analyzer_ids, &tool_files))
+                let made = generators(&copies[1]);
+                (restore, made, format_pass(ctx, &dotnet, &copies[1], "analyzers", &analyzer_ids, &tool_files))
             }));
-            let style = a.join().unwrap_or_else(|_| (Err("style pass panicked".into()), Err("style pass panicked".into()), Err("style pass panicked".into())));
-            let analyzers = b.join().unwrap_or_else(|_| (Err("analyzer pass panicked".into()), Err("analyzer pass panicked".into())));
+            let failed = || "style pass panicked".to_string();
+            let style = a.join().unwrap_or_else(|_| (Err(failed()), Err(failed()), Err(failed()), Err(failed()), None));
+            let analyzers = b.join().unwrap_or_else(|_| (Err("analyzer pass panicked".into()), Ok(Vec::new()), Err("analyzer pass panicked".into())));
             (style, analyzers)
         });
-        let (style_restore, inventory, style_pass) = style;
-        let (analyzer_restore, analyzer_pass) = analyzers;
+        let (style_restore, inventory, made, style_pass, compiled) = style;
+        let (analyzer_restore, made_too, analyzer_pass) = analyzers;
+        // As the project files say, and as MSBuild does.
+        let references = inventory.as_ref().map_or_default(|inv| inv.references.clone());
+        let closures: BTreeMap<&String, BTreeSet<String>> =
+            projects.keys().map(|p| (p, with_references(reference_closure(change, vec![p.clone()]), &references))).collect();
+        // A generator or analyzer of the repository runs only when it is built.
+        match made.and_then(|a| Ok([a, made_too?].concat())) {
+            Ok(lines) => {
+                for line in lines.iter().filter(|l| l.error) {
+                    let maker = closures.values().flatten().find(|q| path_key(q) == line.project).unwrap_or(&line.project);
+                    let users = affected(&projects, &closures, |q| q == maker).into_iter().filter(|p| *p != maker);
+                    for f in users.flat_map(|p| &projects[p]) {
+                        let what = format!("{} {}", line.code, line.text);
+                        report.unscanned(
+                            f.clone(),
+                            format!("{maker} (an analyzer or source generator, or needed by one) was not built, so its types may be missing: {what}"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                for f in &tool_files {
+                    report.unscanned(f.clone(), format!("the repository's own analyzers and source generators were not built: {e}"));
+                }
+            }
+        }
+        // A project only MSBuild knows of, whose sources were not copied.
+        for (p, fs) in &projects {
+            let sourceless = closures[p].iter().find(|q| {
+                let dir = change::parent(q);
+                !closure.contains(*q) && change.under(dir, |f| change::extension(f) == "cs").iter().any(|f| sources.files.binary_search(f).is_err())
+            });
+            if let Some(q) = sourceless {
+                for f in fs {
+                    report.unscanned(
+                        f.clone(),
+                        format!(
+                            "{p} refers to {q} other than by its path, and its sources were not copied, as the repository has over {} files",
+                            change::WHOLE
+                        ),
+                    );
+                }
+            }
+        }
+        // What the messages of a design-time build were: dotnet format prints
+        // neither their codes nor whether they are errors.
+        let talked: BTreeSet<String> = [(&style_pass, &copies[0]), (&analyzer_pass, &copies[1])]
+            .into_iter()
+            .filter_map(|(pass, copy)| pass.as_ref().ok().map(|p| (p, copy)))
+            .flat_map(|(pass, copy)| pass.load_failed.iter().filter_map(|(printed, _)| super::rel_to(copy, printed)))
+            .collect();
+        let probe = if talked.is_empty() {
+            Ok(Vec::new())
+        } else {
+            msbuild_lines(ctx, &dotnet, &copies[0], &talked, "ModernTaraLoad", DESIGN_TIME).map(|(lines, _)| lines)
+        };
         // A file dotnet format reported on was in its workspace.
         let reported: BTreeSet<&str> =
             [&style_pass, &analyzer_pass].into_iter().flatten().flat_map(|p| p.findings.iter().map(|(f, _)| f.file.as_str())).collect();
@@ -289,6 +413,14 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
                             f.clone(),
                             format!("not compiled by {p} (a `Compile Remove` or a condition leaves it out): dotnet format did not analyse it"),
                         );
+                    }
+                    // Its types are missing, which no tool mentions.
+                    let absent = closures[p].iter().find_map(|q| Some((q, inv.absent.get(&path_key(q))?.first()?)));
+                    if let Some((q, source)) = absent {
+                        let name = super::rel_to(&copies[0], &source.to_string_lossy()).unwrap_or_else(|| source.display().to_string());
+                        for f in fs {
+                            report.unscanned(f.clone(), format!("{q} needs {name}, which is not in the repository, so the analysis may be incomplete"));
+                        }
                     }
                 }
             }
@@ -347,9 +479,19 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
                     }
                     // A design-time build that failed can leave a project
                     // without references or documents: not a clean result.
-                    for (printed, message) in &pass.load_failed {
+                    for (printed, messages) in &pass.load_failed {
                         let failed = super::rel_to(copy, printed).unwrap_or_else(|| printed.clone());
                         let key = path_key(&failed);
+                        let all = messages.join(" | ");
+                        let harm = match &probe {
+                            Ok(lines) => lines.iter().filter(|l| l.harms_load() && l.project == key).max_by_key(|l| l.error).map(BuildLine::why),
+                            Err(e) => Some(e.clone()),
+                        };
+                        if harm.is_none() && inventory.as_ref().is_ok_and(|inv| loaded(copy, &failed, inv)) {
+                            report.note(format!("MSBuild warned on {failed} while dotnet format loaded the projects: {all}"));
+                            continue;
+                        }
+                        let message = harm.unwrap_or(all);
                         report.note(format!("MSBuild failed on {failed} while dotnet format loaded the projects: {message}"));
                         for p in affected(&projects, &closures, |q| path_key(q) == key) {
                             for f in &projects[p] {
@@ -384,6 +526,36 @@ pub fn run(ctx: &Ctx, files: &[String]) -> StackReport {
                     report.fail(e);
                 }
             }
+        }
+        // dotnet format says nothing about a type it does not know, and the
+        // rules nothing about what has that type. The compiler does.
+        match compiled {
+            Some(Ok((lines, done))) => {
+                for (p, fs) in projects.iter().filter(|(p, _)| !done.contains(&path_key(p))) {
+                    let theirs = || lines.iter().filter(|l| l.error && closures[p].iter().any(|q| path_key(q) == l.project));
+                    let what = |l: &BuildLine| format!("{} {}: {}", l.origin, l.code, l.why());
+                    if let Some(line) = theirs().find(|l| l.lacks_types()) {
+                        for f in fs {
+                            report.unscanned(
+                                f.clone(),
+                                format!("{p} does not compile in the copy, so types may be missing and the analysis incomplete: {}", what(line)),
+                            );
+                        }
+                        continue;
+                    }
+                    let own: Vec<_> = theirs().filter(|l| l.project == path_key(p) && l.code.starts_with("CS")).collect();
+                    if own.is_empty() || own.iter().any(|l| !l.follows_the_code()) {
+                        let why = theirs().next().or_else(|| lines.iter().find(|l| l.error)).map_or_else(|| "no message".into(), what);
+                        report.note(format!("{p} could not be built in the copy, so whether types are missing was not checked: {why}"));
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                for f in &tool_files {
+                    report.unscanned(f.clone(), format!("whether types are missing was not checked, as the compiler did not finish: {e}"));
+                }
+            }
+            None => {}
         }
         if conditional_low > 0 {
             report.note(format!(
@@ -517,8 +689,10 @@ pub(super) fn effective_props(change: &Change, project: &str) -> BTreeMap<String
     pins::merge_props(&layers)
 }
 
-/// The projects and every project they reference, transitively.
+/// The projects and every project they reference, transitively, but for those
+/// of another kind ([`NO_TYPES`]).
 fn reference_closure(change: &Change, start: Vec<String>) -> BTreeSet<String> {
+    let known: Vec<&String> = change.listing().unwrap_or_default().iter().filter(|f| change::extension(f).ends_with("proj")).collect();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue = start;
     while let Some(p) = queue.pop() {
@@ -526,47 +700,268 @@ fn reference_closure(change: &Change, start: Vec<String>) -> BTreeSet<String> {
             continue;
         }
         let text = change.read_text(&p).unwrap_or_default();
-        for include in pins::project_references(&text) {
-            let joined = change::join(change::parent(&p), &include.replace('\\', "/"));
-            if let Some(n) = change::normalize(&joined)
-                && change.exists(&n)
-            {
-                queue.push(n);
-            }
+        for item in pins::project_references(&text).iter().flat_map(|include| include.split(';')) {
+            queue.extend(named_projects(&p, item.trim(), &known).into_iter().filter(|q| !NO_TYPES.contains(&change::extension(q).as_str())));
         }
     }
     seen
 }
 
-fn copy_set(change: &Change, projects: &BTreeSet<String>, changed: &[String]) -> Vec<String> {
-    let mut out: BTreeSet<String> = changed.iter().cloned().collect();
-    let listing = change.listing().unwrap_or_default();
-    for p in projects {
-        let dir = change::parent(p);
-        out.extend(change.under(dir, |f| COPY_EXTENSIONS.contains(&change::extension(f).as_str())));
-        for anc in change::ancestors(dir) {
-            let prefix = if anc.is_empty() { String::new() } else { format!("{anc}/") };
-            for f in listing.iter().filter(|f| f.starts_with(&prefix) && !f[prefix.len()..].contains('/')) {
-                let name = change::file_name(f).to_ascii_lowercase();
-                if BUILD_FILES.contains(&name.as_str()) || name.ends_with(".globalconfig") {
-                    out.insert(f.clone());
-                }
-            }
+/// The `known` projects the reference `item` of `project` means: the one at
+/// that path, or, after a property, those whose path ends as it does.
+fn named_projects(project: &str, item: &str, known: &[&String]) -> Vec<String> {
+    let item = item.replace('\\', "/");
+    let found = |same: &dyn Fn(&str) -> bool| known.iter().filter(|f| same(&path_key(f))).map(|f| (*f).clone()).collect();
+    match item.rsplit_once(')') {
+        Some((_, end)) => {
+            let end = path_key(end.rsplit("../").next().unwrap_or(end).trim_matches('/'));
+            found(&|f| !end.is_empty() && (f == end || f.ends_with(&format!("/{end}"))))
         }
+        None => change::normalize(&change::join(change::parent(project), &item)).map_or_default(|n| found(&|f| f == path_key(&n))),
     }
-    out.into_iter().collect()
 }
 
-fn prepare_copy<'a>(
-    ctx: &Ctx,
-    name: &str,
-    sources: &[String],
-    projects: impl Iterator<Item = &'a String>,
-    closure: &BTreeSet<String>,
-    global: Option<&GlobalPin>,
-) -> Result<PathBuf, String> {
+/// The `projects` and all that `references` (project key → projects) adds to them.
+fn with_references(projects: BTreeSet<String>, references: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue: Vec<String> = projects.into_iter().collect();
+    while let Some(p) = queue.pop() {
+        let key = path_key(&p);
+        if let std::collections::btree_map::Entry::Vacant(new) = seen.entry(key) {
+            queue.extend(references.get(new.key()).into_iter().flatten().cloned());
+            new.insert(p);
+        }
+    }
+    seen.into_values().collect()
+}
+
+/// The files of the repository an analysis reads.
+#[derive(Debug, Default)]
+struct CopySet {
+    files: Vec<String>,
+    /// Those of `files` it cannot do without, however large they are.
+    wanted: BTreeSet<String>,
+    /// [`MEDIA`] an empty file stands in for.
+    media: Vec<String>,
+    /// Whether a project file refers to a project for more than its assembly:
+    /// it may be a source generator.
+    generators: bool,
+    /// The folders the generated solutions go to, each with its projects:
+    /// more than the root only when a project file uses `$(SolutionDir)`.
+    solutions: Solutions,
+}
+
+/// Folder → projects.
+type Solutions = BTreeMap<String, Vec<String>>;
+
+/// Every file of a repository of at most `whole` files, as a project, a target
+/// or a source generator may read any of them: the types of a source that is
+/// not there are missing without a word, and so is every finding about them.
+/// Of a larger one the folders of the `projects` and what their project files,
+/// and the files those can import, name elsewhere. `touched` are the projects
+/// with changed files.
+fn copy_set(change: &Change, projects: &BTreeSet<String>, touched: &BTreeMap<String, Vec<String>>, whole: usize) -> Result<CopySet, String> {
+    let listing = change.listing()?;
+    let changed = || touched.values().flatten();
+    let kind = |f: &str| change::extension(f);
+    // One of another kind stays out: MSBuild then says that it is missing.
+    let other_project = |f: &str| kind(f).ends_with("proj") && !PROJECTS.contains(&kind(f).as_str());
+    let source = |f: &str| ["cs", "vb"].contains(&kind(f).as_str());
+    let texts = project_texts(change, listing.iter().filter(|f| projects.contains(*f) || IMPORTS.contains(&kind(f).as_str())))?;
+    let named = Named::by(&texts);
+    let folders: BTreeSet<&str> = projects.iter().map(|p| change::parent(p)).collect();
+    let inside = |f: &str| folders.iter().any(|d| d.is_empty() || f.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')));
+    let mut wanted: BTreeSet<String> = listing
+        .iter()
+        .filter(|f| !other_project(f) && (named.has(f) || inside(f) && (source(f) || change::invalid_name(f).is_none())))
+        .chain(changed())
+        .cloned()
+        .collect();
+    wanted.extend(libraries(&texts, listing));
+    let files: BTreeSet<String> = if listing.len() <= whole {
+        listing.iter().filter(|f| !other_project(f)).chain(changed()).cloned().collect()
+    } else {
+        let above: BTreeSet<String> = projects.iter().flat_map(|p| change::ancestors(change::parent(p))).collect();
+        let build_file = |f: &str| {
+            let name = change::file_name(f).to_ascii_lowercase();
+            (BUILD_FILES.contains(&name.as_str()) || name.ends_with(".globalconfig")) && above.contains(change::parent(f))
+        };
+        let shared = |f: &str| PROJECTS.contains(&kind(f).as_str()) || IMPORTS.contains(&kind(f).as_str()) || build_file(f);
+        listing.iter().filter(|f| shared(f)).chain(&wanted).cloned().collect()
+    };
+    let (media, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| MEDIA.contains(&kind(f).as_str()));
+    let with_solution: BTreeSet<&str> = listing.iter().filter(|f| ["sln", "slnx"].contains(&kind(f).as_str())).map(|f| change::parent(f)).collect();
+    let uses_folder = texts.iter().any(|t| t.contains("$(solutiondir)"));
+    let mut solutions = Solutions::new();
+    for p in touched.keys() {
+        let nearest = || change::ancestors(change::parent(p)).into_iter().find(|d| with_solution.contains(d.as_str()));
+        solutions.entry(uses_folder.then(nearest).flatten().unwrap_or_default()).or_default().push(p.clone());
+    }
+    Ok(CopySet { files, wanted, media, generators: texts.iter().any(|t| t.contains("outputitemtype")), solutions })
+}
+
+/// The `.dll` files (`libs/`) that the project files `texts` may mean: one has
+/// the name in it (a `HintPath`, a `Reference` found through a search path).
+/// With each go the others of its folder, which it may need itself. A package
+/// in git (`.nupkg`) is there for the restore.
+fn libraries(texts: &[String], listing: &[String]) -> Vec<String> {
+    let dlls = || listing.iter().filter(|f| change::extension(f) == "dll");
+    let named = |f: &str| {
+        let name = change::file_name(f).to_lowercase();
+        let stem = name.trim_suffix(".dll");
+        texts.iter().any(|t| t.contains(stem))
+    };
+    let folders: BTreeSet<&str> = dlls().filter(|f| named(f)).map(|f| change::parent(f)).collect();
+    let packages = listing.iter().filter(|f| change::extension(f) == "nupkg");
+    dlls().filter(|f| folders.contains(change::parent(f))).chain(packages).cloned().collect()
+}
+
+/// What project files name of the repository's files.
+#[derive(Debug, Default)]
+struct Named {
+    /// File names, in lower case.
+    names: BTreeSet<String>,
+    /// Wildcards that reach out of the project's folder: the folders one
+    /// certainly goes through (`shared/src`, empty when unsure) and the
+    /// extension, empty for any.
+    wildcards: BTreeSet<(String, String)>,
+}
+
+impl Named {
+    /// From the `texts` of project files, in lower case.
+    fn by(texts: &[String]) -> Named {
+        let mut out = Named::default();
+        for text in texts {
+            // `..\shared\a b.cs`, `$(MSBuildThisFileDirectory)a.cs`: the name is what follows the last of these.
+            let ends = |c: char| "/\\\"'<>;|*?=)".contains(c) || c.is_control();
+            out.names.extend(text.split(ends).map(str::trim).filter(|t| t.contains('.') && !t.ends_with('.')).map(String::from));
+            // A property may hold what an `Include` then takes.
+            let properties =
+                text.split('<').filter_map(|part| part.split_once('>')).filter(|(name, value)| value.contains('*') && !name.starts_with("defaultitemexcludes"));
+            for (element, value) in includes(text).chain(properties) {
+                out.wildcards.extend(value.split(';').flat_map(|item| wildcards(element, item.trim(), texts)));
+            }
+            // One `.proto` file imports others, which no project file names.
+            if text.contains(".proto") || text.contains("<protobuf") {
+                out.wildcards.insert((String::new(), "proto".into()));
+            }
+        }
+        out
+    }
+
+    fn has(&self, file: &str) -> bool {
+        let kind = change::extension(file);
+        let folder = || format!("/{}/", change::parent(file).to_lowercase());
+        self.names.contains(&change::file_name(file).to_lowercase())
+            || self.wildcards.iter().any(|(through, k)| (k.is_empty() || *k == kind) && (through.is_empty() || folder().contains(&format!("/{through}/"))))
+    }
+}
+
+/// The wildcards of one `Include` item (`../shared/**/*.cs`), each a part of
+/// the path and an extension, when it may leave the project's folder.
+fn wildcards(element: &str, item: &str, texts: &[String]) -> Vec<(String, String)> {
+    // This property ends with a separator.
+    let item = item.replace("$(msbuildthisfiledirectory)", "$(msbuildthisfiledirectory)/");
+    if !["..", "$(", "@("].iter().any(|s| item.contains(s)) {
+        return Vec::new();
+    }
+    let (dir, name) = item.rsplit_once(['/', '\\']).unwrap_or(("", &item));
+    // `$(Shared)a.cs` names one file, `$(Name).cs` may be any.
+    let bare = name.strip_prefix("$(").and_then(|n| n.split_once(')')).map(|(_, rest)| rest);
+    let name = bare.filter(|n| !n.is_empty() && !n.starts_with('.')).unwrap_or(name);
+    if !name.contains(['*', '?', '(', '%']) {
+        return Vec::new();
+    }
+    let segments: Vec<&str> = dir.split(['/', '\\']).collect();
+    let after = segments.iter().rposition(|s| *s == ".." || s.contains(['(', ')', '@', '\''])).map_or(0, |at| at + 1);
+    let plain = |s: &&&str| !["", "."].contains(*s) && s.chars().all(|c| c.is_alphanumeric() || " .-_+#~".contains(c));
+    let through = segments[after..].iter().skip_while(|s| ["", "."].contains(*s)).take_while(plain).copied().collect::<Vec<_>>().join("/");
+    let kinds = match name.rsplit_once('.').map(|(_, kind)| kind) {
+        Some(kind) if !kind.is_empty() && kind.chars().all(char::is_alphanumeric) => vec![kind],
+        // `$(Sources)`: what it stands for is seen where it is set. The items
+        // of `@(Linked)` have an `Include` of their own.
+        _ if !name.contains('*') => match property(name) {
+            Some(p) if element == "compile" && !is_set(p, texts, 5) => vec!["cs", "vb"],
+            None if element == "compile" && !name.starts_with("@(") => vec!["cs", "vb"],
+            _ => vec![],
+        },
+        // `../shared/**`
+        _ if ["none", "content", "embeddedresource"].contains(&element) => vec![],
+        _ if element == "compile" || through.is_empty() => vec!["cs", "vb"],
+        _ => vec![""],
+    };
+    kinds.into_iter().map(|kind| (through.clone(), kind.to_string())).collect()
+}
+
+/// `name` of an item that is `$(name)` and nothing more.
+fn property(item: &str) -> Option<&str> {
+    item.strip_prefix("$(").and_then(|n| n.strip_suffix(')')).filter(|n| !n.contains(['$', '(']))
+}
+
+/// Whether `name` is set in the `texts`, and so is every property its value
+/// takes whole, up to `depth` of them deep.
+fn is_set(name: &str, texts: &[String], depth: usize) -> bool {
+    let start = format!("<{name}");
+    let values: Vec<&str> = texts
+        .iter()
+        .flat_map(|t| t.split(start.as_str()).skip(1))
+        .filter(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
+        .filter_map(|rest| Some(rest.split_once('>')?.1.split_once('<')?.0))
+        .collect();
+    let items = || values.iter().flat_map(|v| v.split(';')).map(str::trim);
+    depth > 0 && !values.is_empty() && items().filter_map(property).all(|p| p == name || is_set(p, texts, depth - 1))
+}
+
+/// The `Include` values in a project file's text (in lower case), each with its element.
+fn includes(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.match_indices("include").filter_map(|(at, word)| {
+        let value = text[at + word.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| ['"', '\''].contains(c))?;
+        let element = text[..at].rsplit_once('<')?.1.split_whitespace().next()?;
+        Some((element, value[1..].split_once(quote)?.0))
+    })
+}
+
+/// The `files`, in lower case.
+fn project_texts<'a>(change: &Change, files: impl Iterator<Item = &'a String>) -> Result<Vec<String>, String> {
+    Ok(change.read(&files.cloned().collect::<Vec<_>>())?.into_values().map(|b| String::from_utf8_lossy(&b).to_lowercase()).collect())
+}
+
+/// Copies those of the `files` the copy still lacks for their size, one at a time.
+fn copy_large<'a>(change: &Change, copy: &Path, files: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    for f in files.filter(|f| change::safe_join(copy, f).is_some_and(|p| !p.exists())) {
+        change.materialize_within(copy, std::slice::from_ref(f), MAX_INPUT_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The folders of the generated solutions of a `copy`, each with its projects.
+fn solutions(copy: &Path) -> Solutions {
+    fs::read(copy.join(TOOL_DIR).join(SOLUTIONS)).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+}
+
+/// The generated solution in the `folder` of a copy.
+fn solution_in(folder: &str) -> String {
+    change::join(folder, "modern-tara.slnx")
+}
+
+/// The folder of the solution `project` belongs to: the nearest above it.
+fn solution_folder<'a>(solutions: &'a Solutions, project: &str) -> &'a str {
+    let above = change::ancestors(change::parent(project));
+    let nearest = above.iter().find_map(|d| solutions.get_key_value(d));
+    nearest.or_else(|| solutions.first_key_value()).map_or("", |(folder, _)| folder)
+}
+
+fn prepare_copy(ctx: &Ctx, name: &str, set: &CopySet, closure: &BTreeSet<String>, global: Option<&GlobalPin>) -> Result<PathBuf, String> {
     let dir = ctx.temp.sub(name)?;
+    let sources = &set.files;
     ctx.change.materialize(&dir, sources)?;
+    copy_large(ctx.change, &dir, sources.iter().filter(|f| set.wanted.contains(*f)))?;
+    for path in set.media.iter().filter(|m| change::invalid_name(m).is_none()).filter_map(|m| change::safe_join(&dir, m)) {
+        // One that cannot be written is no loss: only its name counts.
+        let _ = path.parent().map(fs::create_dir_all);
+        let _ = fs::write(&path, "");
+    }
     let write = |path: &Path, text: &str| fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()));
     // The SDK reads the global.json above its working folder, the copy's root;
     // the MSBuild SDK resolver the one nearest each project. A pin no
@@ -581,8 +976,8 @@ fn prepare_copy<'a>(
                 if !path.is_file() {
                     continue;
                 }
-                let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                match without_sdk_pin(&text) {
+                let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                match without_sdk_pin(&String::from_utf8_lossy(&text)) {
                     Some(kept) => write(&path, &kept)?,
                     None => fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?,
                 }
@@ -605,17 +1000,22 @@ fn prepare_copy<'a>(
     // ends with the tool's severities (a closer one would otherwise win).
     for ec in sources.iter().filter(|s| change::file_name(s).eq_ignore_ascii_case(".editorconfig")) {
         let Some(path) = change::safe_join(&dir, ec) else { continue };
-        let mut text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        text.push_str("\n# --- modern-tara (temp copy only) ---\n[*.cs]\n");
-        text.push_str(&severities());
-        write(&path, &text)?;
+        // One the copy lacks is no loss, and one in another encoding is none to anyone else.
+        let Ok(mut text) = fs::read(&path) else { continue };
+        text.extend(format!("\n# --- modern-tara (temp copy only) ---\n[*.cs]\n{}", severities()).bytes());
+        fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let mut slnx = String::from("<Solution>\n");
-    for p in projects {
-        let _ = writeln!(slnx, "  <Project Path=\"{}\" />", xml_escape(p));
+    for (folder, projects) in &set.solutions {
+        let mut slnx = String::from("<Solution>\n");
+        for p in projects {
+            let below = p.strip_prefix(folder).map_or(p.as_str(), |rest| rest.trim_start_matches('/'));
+            let _ = writeln!(slnx, "  <Project Path=\"{}\" />", xml_escape(below));
+        }
+        slnx.push_str("</Solution>\n");
+        let path = change::safe_join(&dir, &solution_in(folder)).ok_or("a solution folder has an invalid name")?;
+        write(&path, &slnx)?;
     }
-    slnx.push_str("</Solution>\n");
-    write(&dir.join("modern-tara.slnx"), &slnx)?;
+    write(&tool.join(SOLUTIONS), &json!(set.solutions).to_string())?;
     Ok(dir)
 }
 
@@ -658,16 +1058,57 @@ fn chained(original: Option<std::ffi::OsString>) -> String {
     })
 }
 
+/// The part of [`targets`] that builds the generators of the repository, and
+/// what the compilation of a project consists of.
+const GENERATORS: &str = "\
+  <PropertyGroup>
+    <_ModernTaraSteps>PrepareForBuild;ResolveReferences;PrepareResources;Compile</_ModernTaraSteps>
+    <_ModernTaraSteps Condition=\"'$(DesignTimeBuild)' == 'true'\">Compile</_ModernTaraSteps>
+  </PropertyGroup>
+  <!-- Builds what a project refers to as an analyzer (it may be a source
+       generator) to where the compiler of that project looks for it, with the
+       libraries it needs, for the projects it refers to as well. -->
+  <Target Name=\"ModernTaraGenerators\" DependsOnTargets=\"AssignProjectConfiguration\">
+    <ItemGroup>
+      <_ModernTaraGenerator Include=\"@(ProjectReferenceWithConfiguration)\" Condition=\"'%(ProjectReferenceWithConfiguration.OutputItemType)' == 'Analyzer'\" />
+    </ItemGroup>
+    <MSBuild Projects=\"@(_ModernTaraGenerator)\" Targets=\"ModernTaraOutput\" SkipNonexistentProjects=\"true\" RemoveProperties=\"TargetFramework\" ContinueOnError=\"true\" />
+    <MSBuild Projects=\"@(ProjectReferenceWithConfiguration)\" Targets=\"ModernTaraGenerators\" SkipNonexistentProjects=\"true\" SkipNonexistentTargets=\"true\" RemoveProperties=\"TargetFramework\" ContinueOnError=\"true\" />
+  </Target>
+  <!-- A design-time build also takes the assembly of an analyzer for a reference. -->
+  <Target Name=\"_ModernTaraAnalyzers\" AfterTargets=\"ResolveProjectReferences\" Condition=\"'$(ModernTaraBuild)' == 'true'\">
+    <ItemGroup>
+      <_ResolvedProjectReferencePaths Remove=\"@(_ResolvedProjectReferencePaths)\" Condition=\"'%(_ResolvedProjectReferencePaths.ReferenceOutputAssembly)' == 'false'\" />
+    </ItemGroup>
+  </Target>
+  <Target Name=\"ModernTaraOutput\" DependsOnTargets=\"ModernTaraCompile\">
+    <Error Condition=\"!$(TargetDir.StartsWith($(_ModernTaraCopy), StringComparison.OrdinalIgnoreCase))\" Text=\"its output folder is outside the repository\" />
+    <ItemGroup>
+      <_ModernTaraNeeded Include=\"@(ReferenceCopyLocalPaths)\" Condition=\"'%(Extension)' == '.dll' and '%(ReferenceCopyLocalPaths.DestinationSubDirectory)' == ''\" />
+    </ItemGroup>
+    <Copy SourceFiles=\"@(IntermediateAssembly->'%(FullPath)');@(_ModernTaraNeeded)\" DestinationFolder=\"$(TargetDir)\" SkipUnchangedFiles=\"true\" />
+  </Target>
+";
+
 /// Imported into every project of the copy after its own files (through
 /// `CustomAfterMicrosoftCommonTargets`, so no Directory.Build.targets of the
 /// repository is replaced): the reported rules cannot be switched off by
 /// `NoWarn`, `EnableNETAnalyzers`, `RunAnalyzers`, `WarningLevel` 0 or a
-/// ruleset, the tool's global config joins the compilation, and
+/// ruleset, a warning is not made an error, the tool's global config joins the
+/// compilation, and
 /// `ModernTaraInventory` lists the compiled files and the assets file.
+///
+/// `ModernTaraCompile` ends at the compiler's output and writes nothing outside
+/// the copy, whatever the project says: it refuses an `IntermediateOutputPath`
+/// that leaves it, never copies to `OutDir` (what refers to the project gets
+/// the intermediate assembly), and the compiler's other files stay beside that.
+/// In a design-time build ([`CHECK`]) it has only the steps of the load.
 fn targets(original: Option<std::ffi::OsString>) -> String {
     let ids: Vec<&str> = constructs().map(|(id, _)| id).collect();
     let pattern = format!("(?i)(^|[;,])\\s*({})\\s*(?=[;,]|$)", ids.join("|"));
     let filter = "$([System.Text.RegularExpressions.Regex]::Replace('$(NoWarn)', '$(_ModernTaraIds)', '$1'))";
+    let item = "ProjectReferenceWithConfiguration";
+    let without_types = NO_TYPES.map(|kind| format!("      <{item} Remove=\"@({item})\" Condition=\"'%(Extension)' == '.{kind}'\" />\n")).concat();
     format!(
         "<Project>
   <!-- modern-tara (temp copy only) -->
@@ -678,7 +1119,9 @@ fn targets(original: Option<std::ffi::OsString>) -> String {
     <CodeAnalysisRuleSet></CodeAnalysisRuleSet>
     <WarningLevel Condition=\"'$(WarningLevel)' == '0'\">4</WarningLevel>
     <NoWarn>{filter}</NoWarn>
-  </PropertyGroup>
+    <!-- A design-time build says nothing about a reference it did not find. -->
+    <ResolveAssemblyReferencesSilent>false</ResolveAssemblyReferencesSilent>
+{WARNINGS_STAY_WARNINGS}  </PropertyGroup>
   <ItemGroup>
     <EditorConfigFiles Include=\"$(MSBuildThisFileDirectory){GLOBALCONFIG}\" />
   </ItemGroup>
@@ -688,10 +1131,71 @@ fn targets(original: Option<std::ffi::OsString>) -> String {
       <ResolvedCodeAnalysisRuleSet></ResolvedCodeAnalysisRuleSet>
       <WarningLevel Condition=\"'$(WarningLevel)' == '0'\">4</WarningLevel>
     </PropertyGroup>
+    <PropertyGroup Condition=\"'$(ModernTaraBuild)' == 'true'\">
+      <PdbFile></PdbFile>
+      <ErrorLog></ErrorLog>
+      <EmitCompilerGeneratedFiles>false</EmitCompilerGeneratedFiles>
+      <CompilerGeneratedFilesOutputPath></CompilerGeneratedFilesOutputPath>
+      <!-- An output that is never there: the compiler always runs. -->
+      <NonExistentFile>__modern_tara__</NonExistentFile>
+      <_ModernTaraDocs Condition=\"'@(DocFileItem)' != ''\">$(IntermediateOutputPath)$(MSBuildProjectName).modern-tara.xml</_ModernTaraDocs>
+    </PropertyGroup>
+    <ItemGroup Condition=\"'$(_ModernTaraDocs)' != ''\">
+      <DocFileItem Remove=\"@(DocFileItem)\" />
+      <DocFileItem Include=\"$(_ModernTaraDocs)\" />
+    </ItemGroup>
   </Target>
-  <Target Name=\"ModernTaraInventory\" Returns=\"@(_ModernTaraItem)\">
+  <Target Name=\"_ModernTaraLoaded\" AfterTargets=\"CoreCompile\" Condition=\"'$(ModernTaraProbe)' != 'true'\">
+    <PropertyGroup>
+      <_ModernTaraCopy>$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), '..'))</_ModernTaraCopy>
+    </PropertyGroup>
+    <!-- A project named by its full path is not in the copy. -->
+    <Touch Files=\"$(MSBuildProjectFullPath).$(TargetFramework){LOADED}\" AlwaysCreate=\"true\" ContinueOnError=\"true\" Condition=\"$(MSBuildProjectFullPath.StartsWith($(_ModernTaraCopy), StringComparison.OrdinalIgnoreCase))\" />
+  </Target>
+  <Target Name=\"ModernTaraLoad\" DependsOnTargets=\"Compile\" />
+  <!-- References the compiler reads nothing of: one for the order of a build
+       only, a project of a kind without types. MSBuild names only the first
+       missing project (MSB9008), so these must not stand before another. -->
+  <Target Name=\"_ModernTaraReferences\" AfterTargets=\"AssignProjectConfiguration\">
     <ItemGroup>
+      <ProjectReferenceWithConfiguration Remove=\"@(ProjectReferenceWithConfiguration)\" Condition=\"'%(ProjectReferenceWithConfiguration.ReferenceOutputAssembly)' == 'false' and '%(ProjectReferenceWithConfiguration.OutputItemType)' == ''\" />
+{without_types}    </ItemGroup>
+  </Target>
+  <Target Name=\"_ModernTaraInside\">
+    <PropertyGroup>
+      <_ModernTaraCopy>$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), '..'))</_ModernTaraCopy>
+      <OutDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), $(IntermediateOutputPath)))</OutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <ProjectReference>
+        <Targets>ModernTaraCompile</Targets>
+      </ProjectReference>
+    </ItemGroup>
+    <Error Condition=\"!$(OutDir.StartsWith($(_ModernTaraCopy), StringComparison.OrdinalIgnoreCase))\" Text=\"its IntermediateOutputPath is outside the repository\" />
+    <MakeDir Directories=\"$(IntermediateOutputPath);@(IntermediateRefAssembly->'%(RootDir)%(Directory)')\" />
+  </Target>
+  <Target Name=\"ModernTaraCompile\" DependsOnTargets=\"_ModernTaraInside;$(_ModernTaraSteps);GetTargetPath\" Returns=\"@(_ModernTaraBuilt)\">
+    <PropertyGroup>
+      <_ModernTaraAssembly>@(IntermediateAssembly->'%(FullPath)')</_ModernTaraAssembly>
+    </PropertyGroup>
+    <Error Condition=\"!Exists('$(_ModernTaraAssembly)')\" Text=\"the compiler wrote no assembly\" />
+    <ItemGroup>
+      <_ModernTaraBuilt Include=\"@(IntermediateAssembly->'%(FullPath)')\">
+        <TargetPlatformMoniker>$(TargetPlatformMoniker)</TargetPlatformMoniker>
+        <TargetPlatformIdentifier>$(TargetPlatformIdentifier)</TargetPlatformIdentifier>
+        <TargetFrameworkIdentifier>$(TargetFrameworkIdentifier)</TargetFrameworkIdentifier>
+        <TargetFrameworkVersion>$(TargetFrameworkVersion.TrimStart('vV'))</TargetFrameworkVersion>
+        <ReferenceAssembly>$(_ModernTaraAssembly)</ReferenceAssembly>
+      </_ModernTaraBuilt>
+      <!-- What the project adds to its own assembly: the libraries a source generator needs. -->
+      <_ModernTaraBuilt Include=\"@(TargetPathWithTargetPlatformMoniker)\" Condition=\"'%(Identity)' != '$(TargetPath)'\" />
+    </ItemGroup>
+  </Target>
+{GENERATORS}  <Target Name=\"ModernTaraInventory\" Returns=\"@(_ModernTaraItem)\">
+    <ItemGroup>
+      <_ModernTaraItem Include=\"@(ProjectReference->'%(FullPath)')\" ModernTaraKind=\"reference\" />
       <_ModernTaraItem Include=\"@(Compile->'%(FullPath)')\" ModernTaraKind=\"compile\" ModernTaraFramework=\"$(TargetFramework)\" />
+      <_ModernTaraItem Include=\"@(AdditionalFiles->'%(FullPath)');@(Analyzer->'%(FullPath)')\" ModernTaraKind=\"input\" />
       <_ModernTaraItem Include=\"$(ProjectAssetsFile)\" ModernTaraKind=\"assets\" Condition=\"'$(ProjectAssetsFile)' != ''\" />
     </ItemGroup>
   </Target>
@@ -701,21 +1205,30 @@ fn targets(original: Option<std::ffi::OsString>) -> String {
     )
 }
 
-/// The outer build of a multi-targeting project: each framework's inventory.
+/// The outer build of a multi-targeting project: each target of the tool, in
+/// every framework.
 fn cross_targets(original: Option<std::ffi::OsString>) -> String {
-    format!(
-        "<Project>
-  <!-- modern-tara (temp copy only) -->
-  <Target Name=\"ModernTaraInventory\" Returns=\"@(_ModernTaraItem)\">
+    let each = ["ModernTaraInventory", "ModernTaraLoad", "ModernTaraCompile", "ModernTaraGenerators", "ModernTaraOutput"].map(|target| {
+        format!(
+            "  <Target Name=\"{target}\" Returns=\"@(_{target}Item)\">
     <ItemGroup>
       <_ModernTaraFramework Include=\"$(TargetFrameworks)\" />
     </ItemGroup>
-    <MSBuild Projects=\"$(MSBuildProjectFullPath)\" Targets=\"ModernTaraInventory\" Properties=\"TargetFramework=%(_ModernTaraFramework.Identity)\">
-      <Output TaskParameter=\"TargetOutputs\" ItemName=\"_ModernTaraItem\" />
+    <MSBuild Projects=\"$(MSBuildProjectFullPath)\" Targets=\"{target}\" Properties=\"TargetFramework=%(_ModernTaraFramework.Identity)\">
+      <Output TaskParameter=\"TargetOutputs\" ItemName=\"_{target}Item\" />
     </MSBuild>
   </Target>
-{}</Project>
+"
+        )
+    });
+    format!(
+        "<Project>
+  <!-- modern-tara (temp copy only) -->
+  <PropertyGroup>
+{WARNINGS_STAY_WARNINGS}  </PropertyGroup>
+{}{}</Project>
 ",
+        each.concat(),
         chained(original)
     )
 }
@@ -744,6 +1257,7 @@ fn assets_exist(copy: &Path, p: &str, assets: &BTreeMap<String, Vec<PathBuf>>) -
     }
 }
 
+#[derive(Default)]
 struct Pass {
     /// Each finding once, with the number of workspace projects (one per
     /// project and target framework) that reported it.
@@ -751,15 +1265,21 @@ struct Pass {
     notes: Vec<String>,
     /// Projects `dotnet format` skipped for missing references, as it names them.
     unloaded: Vec<String>,
-    /// `(project file as printed, message)` of each project whose design-time
-    /// build failed while the workspace loaded.
-    load_failed: Vec<(String, String)>,
+    /// `(project file as printed, messages)` of each project whose design-time
+    /// build failed, or warned, while the workspace loaded.
+    load_failed: Vec<(String, Vec<String>)>,
 }
 
 /// What `dotnet format -v diag` prints for a project whose design-time build
 /// failed (Roslyn's `MSBuildWorkspace`); the project may load without its
-/// references or documents, and `dotnet format` still exits 0.
+/// references or documents, and `dotnet format` still exits 0. A mere warning
+/// of that build comes in the same words: see [`LOADED`].
 const LOAD_FAILED: &str = "Msbuild failed when processing the file '";
+
+/// Ends the name of the file each project of the copy leaves beside itself, one
+/// per target framework (`App.csproj.net10.0.modern-tara-loaded`), once its
+/// design-time build got through `CoreCompile`.
+const LOADED: &str = ".modern-tara-loaded";
 
 /// What `MSBuild` says the projects of a copy compile.
 #[derive(Debug, Default)]
@@ -770,6 +1290,11 @@ struct Inventory {
     frameworks: BTreeMap<(String, String), BTreeSet<String>>,
     /// Project key → its assets file (relative to the copy, or absolute outside it).
     assets: BTreeMap<String, Vec<PathBuf>>,
+    /// Project key → the files it compiles that were not there before a build
+    /// (a target of its own may write them).
+    absent: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// Project key → the projects of the copy it refers to.
+    references: BTreeMap<String, BTreeSet<String>>,
     /// The `MSBuild` error lines when a project gave no inventory.
     failed: Option<String>,
 }
@@ -804,46 +1329,205 @@ fn dotnet_cmd(dotnet: &Path, cwd: &Path) -> Cmd {
         .env("CustomAfterMicrosoftCommonCrossTargetingTargets", tool.join(CROSS_TARGETS))
 }
 
-/// `dotnet restore` of the copy's solution: `Ok(None)` when it worked,
+/// `dotnet restore` of the copy's solutions: `Ok(None)` when it worked,
 /// `Ok(Some(tail))` when it failed.
 fn restore(ctx: &Ctx, dotnet: &Path, copy: &Path) -> Result<Option<String>, String> {
-    let out = dotnet_cmd(dotnet, copy).args(["restore", "modern-tara.slnx", "-nodeReuse:false", "--verbosity", "quiet"]).timeout(ctx.timeout_or(300)).run()?;
-    if out.timed_out {
-        return Err(format!("dotnet restore timed out after {}s (raise --timeout)", out.ms / 1000));
+    let mut failed = None;
+    for folder in solutions(copy).keys() {
+        let solution = solution_in(folder);
+        let out = dotnet_cmd(dotnet, copy).args(["restore", &solution, "-nodeReuse:false", "--verbosity", "quiet"]).timeout(ctx.timeout_or(300)).run()?;
+        if out.timed_out {
+            return Err(format!("dotnet restore timed out after {}s (raise --timeout)", out.ms / 1000));
+        }
+        failed = failed.or((!out.ok()).then(|| out.tail(2)));
     }
-    Ok((!out.ok()).then(|| out.tail(2)))
+    Ok(failed)
+}
+
+/// What `ModernTaraAll` prints before the path of each project whose target
+/// ended well and returned something.
+const DONE: &str = "modern-tara done: ";
+
+/// Runs one of the tool's targets in each of the `projects` of the copy; one
+/// that fails does not keep the others from running.
+fn msbuild(
+    ctx: &Ctx,
+    dotnet: &Path,
+    copy: &Path,
+    projects: &BTreeSet<String>,
+    target: &str,
+    props: &str,
+    args: &[&str],
+) -> Result<crate::proc::Output, String> {
+    let mut proj = String::from("<Project>\n  <ItemGroup>\n");
+    let solutions = solutions(copy);
+    for p in projects {
+        let Some(abs) = change::safe_join(copy, p) else { continue };
+        // As a solution in that folder sets it, with a separator at its end.
+        let folder = copy.join(solution_folder(&solutions, p)).join("");
+        let _ = writeln!(
+            proj,
+            "    <_ModernTaraProject Include=\"{}\" AdditionalProperties=\"SolutionDir={}\" />",
+            msbuild_path(&abs.to_string_lossy()),
+            msbuild_path(&folder.to_string_lossy())
+        );
+    }
+    // `-getItem` prints the items itself.
+    let done = if props.is_empty() {
+        String::new()
+    } else {
+        let source = "%(ModernTaraItem.MSBuildSourceProjectFile)";
+        format!("    <Message Importance=\"high\" Text=\"{DONE}{source}\" Condition=\"'{source}' != ''\" />\n")
+    };
+    let _ = write!(
+        proj,
+        "  </ItemGroup>
+  <Target Name=\"ModernTaraAll\">
+    <MSBuild Projects=\"@(_ModernTaraProject)\" Targets=\"{target}\" Properties=\"{props}\" ContinueOnError=\"true\">
+      <Output TaskParameter=\"TargetOutputs\" ItemName=\"ModernTaraItem\" />
+    </MSBuild>
+{done}  </Target>
+</Project>
+"
+    );
+    let file = copy.join(TOOL_DIR).join(ALL_PROJECTS);
+    fs::write(&file, proj).map_err(|e| format!("{}: {e}", file.display()))?;
+    let out = dotnet_cmd(dotnet, copy)
+        .arg("msbuild")
+        .arg(&file)
+        // (Options a repository keeps in `Directory.Build.rsp` can hide the lines read below.)
+        .args(["-t:ModernTaraAll", "-nodeReuse:false", "-nologo", "-noAutoResponse"])
+        .args(args)
+        .timeout(ctx.timeout_or(300))
+        .run()?;
+    if out.timed_out {
+        return Err(format!("timed out after {}s", out.ms / 1000));
+    }
+    Ok(out)
+}
+
+/// The design-time build as Roslyn's build host runs it for `dotnet format`.
+/// `ErrorAndContinue` lets it go on after the error of many a task.
+const DESIGN_TIME: &str = "ModernTaraProbe=true;DesignTimeBuild=true;BuildingProject=false;BuildProjectReferences=false;ProvideCommandLineArgs=true;\
+SkipCompilerExecution=true;ContinueOnError=ErrorAndContinue;ShouldUnsetParentConfigurationAndPlatform=false";
+
+/// A build for the compiler's errors only. The referenced projects are built
+/// the same way, so nothing the projects hang on `Build` or on the copy of its
+/// output runs (an installer).
+const COMPILE: &str = "ModernTaraProbe=true;ModernTaraBuild=true;ProjectReferenceBuildTargets=ModernTaraCompile;RunAnalyzers=false";
+
+/// The compiler run on what [`DESIGN_TIME`] loads, with the referenced projects
+/// built the same way: a source only a real build makes has to be missing here
+/// too, as the rules did not see its types. A project stops at a reference
+/// that was not built: its own code would lack all their types.
+const CHECK: &str = "ModernTaraProbe=true;ModernTaraBuild=true;ProjectReferenceBuildTargets=ModernTaraCompile;RunAnalyzers=false;\
+DesignTimeBuild=true;BuildingProject=false;BuildProjectReferences=true;ShouldUnsetParentConfigurationAndPlatform=false";
+
+/// An error or warning `MSBuild` printed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuildLine {
+    error: bool,
+    /// The file it names, relative to the copy, or what else stands there.
+    origin: String,
+    /// Empty when it has none.
+    code: String,
+    text: String,
+    /// The key of the project that was built.
+    project: String,
+}
+
+impl BuildLine {
+    /// `<file>(<line>,<column>): error <code>: <text> [<project>::<properties>]`.
+    fn parse(copy: &Path, line: &str) -> Option<BuildLine> {
+        let line = line.trim();
+        let at = |kind: &str| line.find(kind).map(|at| (at, at + kind.len()));
+        let (error, warning) = (at(": error "), at(": warning "));
+        let (start, end) = error.into_iter().chain(warning).min()?;
+        let (code, rest) = line[end..].split_once(':')?;
+        let relative = |p: &str| super::rel_to(copy, p).unwrap_or_else(|| p.to_string());
+        let origin = line[..start].trim();
+        let origin = origin.strip_suffix(')').and_then(|o| o.rsplit_once('(')).map_or(origin, |(file, _)| file);
+        // A line that names the project's own file does not name it twice.
+        let (text, project) = rest
+            .strip_suffix(']')
+            .and_then(|r| r.rsplit_once(" ["))
+            .map(|(text, p)| (text, p.split_once("::").map_or(p, |(p, _)| p)))
+            .filter(|(_, p)| p.ends_with("proj"))
+            .unwrap_or((rest, origin));
+        // WPF compiles a project with XAML twice, first as `App_<random>_wpftmp.csproj`.
+        let project = match project.strip_suffix("_wpftmp.csproj").and_then(|p| p.rsplit_once('_')) {
+            Some((real, _)) => format!("{real}.csproj"),
+            None => project.to_string(),
+        };
+        Some(BuildLine {
+            error: error.is_some_and(|(at, _)| at == start),
+            origin: relative(origin),
+            code: code.trim().to_string(),
+            text: text.trim().replace(&format!("{}{}", copy.display(), std::path::MAIN_SEPARATOR), "").chars().take(300).collect(),
+            project: path_key(&relative(&project)),
+        })
+    }
+
+    /// What it says, for the reader of a report.
+    fn why(&self) -> String {
+        let fsharp = self.code == "MSB9008" && self.text.contains(".fsproj ");
+        format!("{}{}", self.text, if fsharp { " (it is not copied: dotnet format loads no F# project)" } else { "" })
+    }
+
+    /// Whether it is an error of the C# compiler that may come of a missing
+    /// type: one in the code, or a source or reference that is not there.
+    fn lacks_types(&self) -> bool {
+        let missing = ["CS0006", "CS0009", "CS0518", "CS1504", "CS2001", "CS2015"];
+        self.error && self.code.starts_with("CS") && (self.origin != "CSC" || missing.contains(&self.code.as_str()))
+    }
+
+    /// Whether it is an error about an icon or a resource, which the compiler
+    /// reads once it has found the code to be right. (A signing key it reads
+    /// before it looks into the methods.)
+    fn follows_the_code(&self) -> bool {
+        self.origin == "CSC" && ["CS1566", "CS7064", "CS7065"].contains(&self.code.as_str())
+    }
+
+    /// Whether a project that loaded with it may lack references or files.
+    /// Besides errors these are `MSBuild`'s own warnings, such as MSB3245 (a
+    /// reference it did not find) or MSB3073 (a command that failed), but not a
+    /// reference it did take, of another processor (MSB3270) or version
+    /// (MSB3277). A package, SDK or project warning takes nothing away.
+    fn harms_load(&self) -> bool {
+        self.error || self.code.starts_with("MSB") && !["MSB3270", "MSB3277"].contains(&self.code.as_str())
+    }
+}
+
+/// What `MSBuild` prints when it runs `target` in the `projects`, each line
+/// once, and the keys of those it did to the end (for a target that returns
+/// something).
+fn msbuild_lines(
+    ctx: &Ctx,
+    dotnet: &Path,
+    copy: &Path,
+    projects: &BTreeSet<String>,
+    target: &str,
+    props: &str,
+) -> Result<(Vec<BuildLine>, BTreeSet<String>), String> {
+    // Below `normal`, a run without telemetry leaves out the warnings about references.
+    let out = msbuild(ctx, dotnet, copy, projects, target, props, &["-v:normal", "-tl:off", "-clp:NoSummary"])?;
+    let printed = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+    // Each line starts with the number of its project's node: `2>`.
+    let bare = |line: &'_ str| line.split_once('>').filter(|(node, _)| node.bytes().all(|b| b.is_ascii_digit())).map_or(line, |(_, rest)| rest).to_string();
+    let lines: BTreeSet<String> = printed.lines().map(|l| bare(l.trim())).collect();
+    let parsed: Vec<_> = lines.iter().filter_map(|l| BuildLine::parse(copy, l)).collect();
+    if !out.ok() && parsed.iter().all(|l| !l.error) {
+        return Err(out.tail(2));
+    }
+    let done = lines.iter().filter_map(|l| super::rel_to(copy, l.strip_prefix(DONE)?)).map(|p| path_key(&p)).collect();
+    Ok((parsed, done))
 }
 
 /// Lists, through `ModernTaraInventory`, the files each project of the copy
 /// compiles and where its assets file is. A project `MSBuild` could not
 /// evaluate has no entry (its error is in `failed`).
 fn inventory(ctx: &Ctx, dotnet: &Path, copy: &Path, projects: &BTreeSet<String>) -> Result<Inventory, String> {
-    let mut proj = String::from("<Project>\n  <ItemGroup>\n");
-    for p in projects {
-        let Some(abs) = change::safe_join(copy, p) else { continue };
-        let _ = writeln!(proj, "    <_ModernTaraProject Include=\"{}\" />", msbuild_path(&abs.to_string_lossy()));
-    }
-    proj.push_str(
-        "  </ItemGroup>
-  <Target Name=\"ModernTaraInventoryAll\">
-    <MSBuild Projects=\"@(_ModernTaraProject)\" Targets=\"ModernTaraInventory\" ContinueOnError=\"true\">
-      <Output TaskParameter=\"TargetOutputs\" ItemName=\"ModernTaraItem\" />
-    </MSBuild>
-  </Target>
-</Project>
-",
-    );
-    let file = copy.join(TOOL_DIR).join(INVENTORY);
-    fs::write(&file, proj).map_err(|e| format!("{}: {e}", file.display()))?;
-    let out = dotnet_cmd(dotnet, copy)
-        .arg("msbuild")
-        .arg(&file)
-        .args(["-t:ModernTaraInventoryAll", "-getItem:ModernTaraItem", "-nodeReuse:false", "-nologo"])
-        .timeout(ctx.timeout_or(300))
-        .run()?;
-    if out.timed_out {
-        return Err(format!("timed out after {}s", out.ms / 1000));
-    }
+    let out = msbuild(ctx, dotnet, copy, projects, "ModernTaraInventory", "", &["-getItem:ModernTaraItem"])?;
     let stdout = out.stdout_text();
     let parsed = stdout.find('{').and_then(|at| serde_json::from_str::<Value>(&stdout[at..]).ok());
     let Some(v) = parsed else { return Err(out.tail(2)) };
@@ -853,6 +1537,27 @@ fn inventory(ctx: &Ctx, dotnet: &Path, copy: &Path, projects: &BTreeSet<String>)
     errors.dedup();
     if !errors.is_empty() {
         inv.failed = Some(errors.into_iter().take(2).collect::<Vec<_>>().join(" | "));
+    }
+    Ok(inv)
+}
+
+/// The [`inventory`] of the `projects` and of those they refer to in a way
+/// only `MSBuild` sees (a property, an imported file).
+fn whole_inventory(ctx: &Ctx, dotnet: &Path, copy: &Path, projects: &BTreeSet<String>) -> Result<Inventory, String> {
+    let mut inv = Inventory::default();
+    let mut asked: BTreeSet<String> = BTreeSet::new();
+    let mut next = projects.clone();
+    while !next.is_empty() {
+        asked.extend(next.iter().map(|p| path_key(p)));
+        let more = inventory(ctx, dotnet, copy, &next)?;
+        inv.compiled.extend(more.compiled);
+        inv.frameworks.extend(more.frameworks);
+        inv.assets.extend(more.assets);
+        inv.absent.extend(more.absent);
+        inv.references.extend(more.references);
+        inv.failed = inv.failed.or(more.failed);
+        let loads = |p: &str| ["csproj", "vbproj"].contains(&change::extension(p).as_str()) && copy.join(p).is_file();
+        next = inv.references.values().flatten().filter(|p| !asked.contains(&path_key(p)) && loads(p)).cloned().collect();
     }
     Ok(inv)
 }
@@ -870,8 +1575,17 @@ fn parse_inventory(copy: &Path, v: &Value) -> Inventory {
                 let compiled = inv.compiled.entry(key.clone()).or_default();
                 if let Some(file) = super::rel_to(copy, identity) {
                     compiled.insert(path_key(&file));
-                    inv.frameworks.entry((key, path_key(&file))).or_default().insert(text("ModernTaraFramework").to_string());
+                    inv.frameworks.entry((key.clone(), path_key(&file))).or_default().insert(text("ModernTaraFramework").to_string());
                 }
+                if !Path::new(identity).is_file() {
+                    inv.absent.entry(key).or_default().insert(identity.into());
+                }
+            }
+            "reference" => {
+                inv.references.entry(key).or_default().extend(super::rel_to(copy, identity));
+            }
+            "input" if !Path::new(identity).is_file() => {
+                inv.absent.entry(key).or_default().insert(identity.into());
             }
             "assets" => {
                 let path = super::rel_to(copy, identity).map_or_else(|| PathBuf::from(identity), PathBuf::from);
@@ -899,15 +1613,29 @@ fn unloaded_projects(output: &str) -> Vec<String> {
     out
 }
 
-/// `(project file, message)` of each "Msbuild failed when processing the
-/// file '<path>' with message: <text>" line, once per file.
-fn load_failures(output: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+/// Whether the design-time build of `project` got through in `copy`, in every
+/// target framework that compiles something.
+fn loaded(copy: &Path, project: &str, inventory: &Inventory) -> bool {
+    let key = path_key(project);
+    let frameworks: BTreeSet<&String> = inventory.frameworks.iter().filter(|((p, _), _)| *p == key).flat_map(|(_, f)| f).collect();
+    !frameworks.is_empty() && frameworks.iter().all(|f| copy.join(format!("{project}.{f}{LOADED}")).is_file())
+}
+
+/// `(project file, messages)` of the "Msbuild failed when processing the file
+/// '<path>' with message: <text>" lines, each message once.
+fn load_failures(output: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for line in output.lines() {
         let Some((_, rest)) = line.split_once(LOAD_FAILED) else { continue };
         let (path, message) = rest.split_once("' with message: ").unwrap_or((rest.trim_end().trim_end_matches('\''), ""));
-        if !path.is_empty() && !out.iter().any(|(p, _)| p == path) {
-            out.push((path.to_string(), message.trim().chars().take(300).collect()));
+        if path.is_empty() {
+            continue;
+        }
+        let message: String = message.trim().chars().take(300).collect();
+        match out.iter_mut().find(|(p, _)| p == path) {
+            Some((_, messages)) if messages.contains(&message) => {}
+            Some((_, messages)) => messages.push(message),
+            None => out.push((path.to_string(), vec![message])),
         }
     }
     out
@@ -1028,13 +1756,35 @@ fn per_framework(mut f: Finding, reported: usize, frameworks: &[String], conditi
     f
 }
 
+/// `dotnet format <sub>` on each solution of the copy.
 fn format_pass(ctx: &Ctx, dotnet: &Path, copy: &Path, sub: &str, ids: &[&str], files: &[String]) -> Result<Pass, String> {
+    let mut all = Pass::default();
+    for folder in solutions(copy).keys() {
+        let pass = format_solution(ctx, dotnet, copy, &solution_in(folder), sub, ids, files)?;
+        // A project two solutions refer to is analysed with each of them.
+        for (finding, projects) in pass.findings {
+            let same = |f: &Finding| (&f.file, f.line, f.column, &f.rule) == (&finding.file, finding.line, finding.column, &finding.rule);
+            match all.findings.iter_mut().find(|(f, _)| same(f)) {
+                Some((_, count)) => *count = projects.max(*count),
+                None => all.findings.push((finding, projects)),
+            }
+        }
+        all.notes.extend(pass.notes.into_iter().filter(|n| !all.notes.contains(n)).collect::<Vec<_>>());
+        all.unloaded.extend(pass.unloaded);
+        all.load_failed.extend(pass.load_failed);
+    }
+    Ok(all)
+}
+
+fn format_solution(ctx: &Ctx, dotnet: &Path, copy: &Path, solution: &str, sub: &str, ids: &[&str], files: &[String]) -> Result<Pass, String> {
     let mut notes = Vec::new();
     let report_dir = copy.join(format!(".modern-tara-report-{sub}"));
+    // The solution before this one left its report there.
+    let _ = fs::remove_dir_all(&report_dir);
     // `diag` prints each workspace load failure with its project (the
     // default prints only that there were warnings).
     let mut cmd = dotnet_cmd(dotnet, copy)
-        .args(["format", sub, "modern-tara.slnx", "--verify-no-changes", "--no-restore", "--verbosity", "diag", "--severity", "info", "--diagnostics"])
+        .args(["format", sub, solution, "--verify-no-changes", "--no-restore", "--verbosity", "diag", "--severity", "info", "--diagnostics"])
         .args(ids)
         .arg("--report")
         .arg(&report_dir)
@@ -1106,46 +1856,188 @@ fn parse_report(copy: &Path, v: &Value) -> Vec<(Finding, usize)> {
 }
 
 /// Apply one definite diagnostic at a time in its already-restored scratch
-/// solution. Formatting unrelated lines is separated by the patch hunk filter.
+/// solution, to all the files that have it at once: each run loads the whole
+/// solution. The next rule starts from what the last one made.
 pub fn patch_fixes(ctx: &Ctx, active: &[&Finding], before: &[Finding], patch: &mut crate::patch::Patch) -> Result<Vec<crate::patch::Fix>, String> {
-    let mut fixes = Vec::new();
-    let Some(dotnet) = &ctx.tools.dotnet else { return Ok(fixes) };
-    let mut groups = BTreeMap::new();
+    let Some(dotnet) = &ctx.tools.dotnet else { return Ok(Vec::new()) };
+    let mut rules: BTreeMap<&str, BTreeMap<&str, Vec<&Finding>>> = BTreeMap::new();
     for f in active.iter().filter(|f| f.stack == "csharp" && f.source == "tool") {
-        groups.entry((f.file.clone(), f.rule.clone())).or_insert_with(Vec::new).push(*f);
+        rules.entry(&f.rule).or_default().entry(&f.file).or_default().push(f);
     }
-    for ((file, rule), findings) in groups {
-        let sub = if STYLE.iter().any(|(id, ..)| *id == rule) { "style" } else { "analyzers" };
-        let copy = ctx.temp.path().join(format!("csharp-{sub}"));
-        if !copy.join("modern-tara.slnx").is_file() {
-            continue;
+    let paths: Vec<String> = rules.values().flat_map(BTreeMap::keys).collect::<BTreeSet<_>>().into_iter().map(|f| (*f).to_string()).collect();
+    let originals = ctx.change.read(&paths)?;
+    let mut rewrites = BTreeMap::new();
+    for path in &paths {
+        match originals.get(path).and_then(|bytes| crate::patch::Rewrite::new(ctx, path, bytes, before, active)) {
+            Some(rewrite) => _ = rewrites.insert(path.as_str(), rewrite),
+            None => patch.skip(path, "format patches require UTF-8 source"),
         }
-        let original = ctx.change.read(std::slice::from_ref(&file))?.remove(&file).ok_or("cannot read C# patch source")?;
-        crate::patch::write_under(&copy, &file, &original)?;
-        let out = dotnet_cmd(dotnet, &copy)
-            .args(["format", sub, "modern-tara.slnx", "--no-restore", "--verbosity", "quiet", "--severity", "info", "--diagnostics"])
-            .arg(&rule)
-            .arg("--include")
-            .arg(&file)
-            .timeout(ctx.timeout_or(600))
-            .run();
-        let bytes = fs::read(copy.join(&file));
-        crate::patch::write_under(&copy, &file, &original)?;
-        match out {
-            Ok(out) if out.ok() && !out.timed_out => {
-                if let Ok(bytes) = bytes {
-                    for f in findings {
-                        let edits = crate::patch::formatted(ctx, f, before, active, &bytes, patch)?;
-                        if !edits.is_empty() {
-                            fixes.push(crate::patch::Fix { finding: f.clone(), edits });
-                        }
+    }
+    for (rule, found) in &rules {
+        let sub = if STYLE.iter().any(|(id, ..)| id == rule) { "style" } else { "analyzers" };
+        let copy = ctx.temp.path().join(format!("csharp-{sub}"));
+        let mut todo: Vec<&str> = found.keys().copied().filter(|f| rewrites.contains_key(f)).collect();
+        if *rule == LIBRARY_IMPORT {
+            let files: Vec<String> = todo.iter().map(|f| (*f).to_string()).collect();
+            for (project, files) in owning_projects(ctx.change, &files).0 {
+                let unsafe_blocks = effective_props(ctx.change, &project).get(pins::ALLOW_UNSAFE).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                if !unsafe_blocks {
+                    todo.retain(|f| !files.iter().any(|own| own == f));
+                    for file in files {
+                        patch.skip(&file, format!("{rule}: the code `[LibraryImport]` generates is unsafe, and {project} does not set `AllowUnsafeBlocks`"));
                     }
                 }
             }
-            _ => patch.skip(&file, format!("{rule}: dotnet format fix failed or timed out")),
+        }
+        if *rule == GENERATED_REGEX {
+            for file in todo.extract_if(.., |f| found[f].len() > 1) {
+                patch.skip(file, format!("{rule}: the formatter gives the members it adds for several expressions of one file the same name"));
+            }
+        }
+        let solutions = solutions(&copy);
+        if todo.is_empty() || solutions.is_empty() {
+            continue;
+        }
+        for rewrite in rewrites.values() {
+            crate::patch::write_under(&copy, &rewrite.file, rewrite.text.as_bytes())?;
+        }
+        let done = solutions.keys().all(|folder| {
+            let runs = dotnet_cmd(dotnet, &copy)
+                .args(["format", sub, &solution_in(folder), "--no-restore", "--verbosity", "quiet", "--severity", "info", "--diagnostics", rule, "--include"])
+                .timeout(ctx.timeout_or(600))
+                .run_chunked(&todo);
+            runs.is_ok_and(|runs| runs.iter().all(|out| out.ok() && !out.timed_out))
+        });
+        for file in todo {
+            let made = if done { fs::read(copy.join(file)).map_err(|e| e.to_string()) } else { Err("dotnet format fix failed or timed out".into()) };
+            let rewrite = rewrites.get_mut(file).ok_or("a C# file to patch is lost")?;
+            if let Err(why) = made.and_then(|bytes| rewrite.take(ctx, &found[file], &bytes)) {
+                patch.skip(file, format!("{rule}: {why}"));
+            }
         }
     }
-    Ok(fixes)
+    // [`broken`] compiles this copy as the source it was.
+    for copy in ["csharp-style", "csharp-analyzers"].map(|name| ctx.temp.path().join(name)).iter().filter(|copy| copy.is_dir()) {
+        for path in rewrites.keys() {
+            crate::patch::write_under(copy, path, &originals[*path])?;
+        }
+    }
+    Ok(rewrites.into_values().flat_map(crate::patch::Rewrite::fixes).collect())
+}
+
+/// What the compiler did with a copy.
+#[derive(Default)]
+pub struct Compiled {
+    /// The keys of project and file and the code → its lines.
+    complaints: BTreeMap<(String, String, String), Vec<BuildLine>>,
+    /// The keys of the projects that compiled, in every framework.
+    projects: BTreeSet<String>,
+}
+
+/// Which of the patched `files` may not compile, with the reason: `dotnet
+/// format` does not compile what it writes, and some fixes are wrong for the
+/// code around them. A file stays only when its project compiles and the
+/// compiler says nothing new about it; one whose project does not compile
+/// without the patch either cannot be checked. `check` is the run on the
+/// patched source, whose restored copy is still there, `ctx` the one before
+/// it, and `source` keeps what the compiler said there.
+pub fn broken(ctx: &Ctx, check: &Ctx, files: &[String], source: &mut Option<Compiled>) -> Result<BTreeMap<String, String>, String> {
+    let Some(dotnet) = &ctx.tools.dotnet else { return Ok(BTreeMap::new()) };
+    let (owned, _) = owning_projects(check.change, files);
+    // A scan by the catalogue alone (the hook's) has no copy to compile.
+    let copied = |ctx: &Ctx| !solutions(&ctx.temp.path().join("csharp-style")).is_empty();
+    if owned.is_empty() || !copied(ctx) || !copied(check) {
+        return Ok(BTreeMap::new());
+    }
+    let projects: BTreeSet<String> = owned.keys().cloned().collect();
+    let compile = |ctx: &Ctx| -> Result<Compiled, String> {
+        let copy = ctx.temp.path().join("csharp-style");
+        fill(ctx.change, &copy)?;
+        let (lines, projects) = msbuild_lines(ctx, dotnet, &copy, &projects, "ModernTaraCompile", COMPILE)?;
+        let mut compiled = Compiled { projects, ..Compiled::default() };
+        // A project may make its warnings errors.
+        for line in lines.into_iter().filter(|l| l.error || l.code.starts_with("CS")) {
+            compiled.complaints.entry((line.project.clone(), path_key(&line.origin), line.code.clone())).or_default().push(line);
+        }
+        Ok(compiled)
+    };
+    let after = compile(check)?;
+    if after.complaints.is_empty() && owned.keys().all(|p| after.projects.contains(&path_key(p))) {
+        return Ok(BTreeMap::new());
+    }
+    if source.is_none() {
+        *source = Some(compile(ctx)?);
+    }
+    let before = source.get_or_insert_default();
+    Ok(refused(&owned, before, &after, |p| {
+        let real = check.change.listing().unwrap_or_default().iter().find(|f| path_key(f) == p).cloned();
+        reference_closure(check.change, real.into_iter().collect()).iter().map(|p| path_key(p)).collect()
+    }))
+}
+
+/// The files of the `owned` projects (project → its patched files) to leave out
+/// after a build of the source (`before`) and of the patched copy (`after`),
+/// with the reason. `closure` gives a project's key and those it references.
+fn refused(owned: &BTreeMap<String, Vec<String>>, before: &Compiled, after: &Compiled, closure: impl Fn(&str) -> BTreeSet<String>) -> BTreeMap<String, String> {
+    let words = |l: &BuildLine| format!("{} {}: {}", l.origin, l.code, l.text).replace(" : ", ": ");
+    let errors = |c: &Compiled| c.complaints.values().flatten().filter(|l| l.error).cloned().collect::<Vec<_>>();
+    let mut out = BTreeMap::new();
+    let unchecked = |p: &str| owned.keys().any(|o| path_key(o) == p) && !before.projects.contains(p);
+    for (project, files) in owned.iter().filter(|(p, _)| unchecked(&path_key(p))) {
+        let errors = errors(before);
+        let inside = closure(&path_key(project));
+        let why = errors.iter().find(|l| inside.contains(&l.project)).or(errors.first()).map_or_default(|l| format!(" ({})", words(l)));
+        let reason = format!("{project} does not compile in the copy without the patch either{why}, so the fix could not be checked");
+        out.extend(files.iter().map(|f| (f.clone(), reason.clone())));
+    }
+    let news = || {
+        let new = after.complaints.iter().filter(|(key, lines)| before.complaints.get(*key).is_none_or(|old| old.len() < lines.len()));
+        new.filter(|((p, ..), _)| !unchecked(p)).map(|((project, origin, _), lines)| (project, origin, &lines[0]))
+    };
+    let mut blame = |files: Vec<&String>, line: &BuildLine| {
+        for f in &files {
+            out.entry((*f).clone()).or_insert_with(|| format!("the patched file does not compile as before: {}", words(line)));
+        }
+        !files.is_empty()
+    };
+    let mut named = false;
+    for (_, origin, line) in news() {
+        named |= blame(owned.values().flatten().filter(|f| path_key(f) == *origin).collect(), line);
+    }
+    // Broken only where nothing was patched: what that project compiles is the
+    // cause, or else any file. (Beside a file that is named, this may be its
+    // doing: a source generated from it. The next round, without it, tells.)
+    for (project, _, line) in news().filter(|_| !named) {
+        let inside = closure(project);
+        let _ = blame(owned.iter().filter(|(p, _)| inside.contains(&path_key(p))).flat_map(|(_, files)| files).collect(), line)
+            || blame(owned.values().flatten().collect(), line);
+    }
+    // Never without a reason: a project that no longer compiles and does not say why.
+    for (project, files) in owned.iter().filter(|(p, _)| !after.projects.contains(&path_key(p))) {
+        if out.is_empty() {
+            out.extend(files.iter().map(|f| (f.clone(), format!("{project} does not compile with the patch"))));
+        }
+    }
+    out
+}
+
+/// Adds the rest of the repository to the copy: a build needs what an analysis
+/// does not, and not only from the projects' own folders (an icon, a linked
+/// file). A `global.json` the copy does not have was taken out of it.
+fn fill(change: &Change, copy: &Path) -> Result<(), String> {
+    // An empty file may stand in for a picture.
+    let there = |f: &str, p: &Path| fs::metadata(p).is_ok_and(|m| m.len() > 0 || !MEDIA.contains(&change::extension(f).as_str()));
+    let missing = |f: &&String| !change::file_name(f).eq_ignore_ascii_case("global.json") && change::safe_join(copy, f).is_some_and(|p| !there(f, &p));
+    let listing = change.listing()?;
+    change.materialize(copy, &listing.iter().filter(missing).cloned().collect::<Vec<_>>())?;
+    // A large one only when a project names it (an embedded resource).
+    let large: Vec<&String> = listing.iter().filter(missing).collect();
+    if !large.is_empty() {
+        let texts = project_texts(change, listing.iter().filter(|f| [&PROJECTS[..], &IMPORTS].concat().contains(&change::extension(f).as_str())))?;
+        let named = |f: &&&String| texts.iter().any(|t| t.contains(&change::file_name(f).to_lowercase()));
+        copy_large(change, copy, large.iter().filter(named).copied())?;
+    }
+    Ok(())
 }
 
 /// Whether `dotnet --list-sdks` names an SDK of this major version or newer.
@@ -1350,12 +2242,253 @@ mod tests {
         let out = "Loading workspace.\n\
                    Msbuild failed when processing the file 'C:\\T\\c\\src\\App\\App.csproj' with message: boom in design-time build\n\
                    Msbuild failed when processing the file 'C:\\T\\c\\src\\App\\App.csproj' with message: again\n\
+                   Msbuild failed when processing the file 'C:\\T\\c\\src\\App\\App.csproj' with message: again\n\
                    Msbuild failed when processing the file '/t/c/Lib/Lib.csproj'\n";
         assert_eq!(
             load_failures(out),
-            vec![("C:\\T\\c\\src\\App\\App.csproj".to_string(), "boom in design-time build".to_string()), ("/t/c/Lib/Lib.csproj".to_string(), String::new())]
+            vec![
+                ("C:\\T\\c\\src\\App\\App.csproj".to_string(), vec!["boom in design-time build".to_string(), "again".to_string()]),
+                ("/t/c/Lib/Lib.csproj".to_string(), vec![String::new()])
+            ]
         );
-        assert_eq!(load_failures("Warnings were encountered while loading the workspace.\n"), Vec::<(String, String)>::new());
+        assert_eq!(load_failures("Warnings were encountered while loading the workspace.\n"), Vec::<(String, Vec<String>)>::new());
+    }
+
+    #[test]
+    fn build_lines_name_the_file_the_code_and_the_project() {
+        let copy = Path::new(if cfg!(windows) { r"C:\T\c" } else { "/t/c" });
+        let at = |p: &str| copy.join(p).display().to_string();
+        let parse = |line: String| BuildLine::parse(copy, &line);
+        let cs = parse(format!("{}(106,13): error CS1503: no: [x] in {} [{}::TargetFramework=net10.0]", at("a.cs"), at("b.ico"), at("App.csproj"))).unwrap();
+        let expected =
+            BuildLine { error: true, origin: "a.cs".into(), code: "CS1503".into(), text: "no: [x] in b.ico".into(), project: path_key("App.csproj") };
+        assert_eq!(cs, expected);
+        // The project's own file is not named twice, and a task may give no code.
+        let own = parse(format!("{}(9,5): warning : only a [warning]", at("App.csproj"))).unwrap();
+        assert_eq!((own.error, own.code.as_str(), own.text.as_str(), own.project), (false, "", "only a [warning]", path_key("App.csproj")));
+        assert_eq!(parse("Build started 12/27/2026: 0 errors".into()), None);
+        // The compiler's own errors that say a type may be missing.
+        let lacks = |line: &str| parse(format!("{line} [{}]", at("App.csproj"))).unwrap().lacks_types();
+        let code = format!("{}(1,2): ", at("a.cs"));
+        assert!(lacks(&format!("{code}error CS0246: no Lib")) && lacks("CSC : error CS0006: no Lib.dll") && lacks("CSC : error CS2001: no A.g.cs"));
+        let follows = |line: &str| parse(format!("{line} [{}]", at("App.csproj"))).unwrap().follows_the_code();
+        assert!(follows("CSC : error CS7064: no a.ico") && !follows("CSC : error CS7027: no key") && !follows(&format!("{code}error CS1566: x")));
+        for other in [
+            format!("{code}warning CS0168: x"),
+            format!("{code}error NETSDK1045: x"),
+            "CSC : error CS7064: no a.ico".into(),
+            "CSC : error CS1566: no a.zip".into(),
+        ] {
+            assert!(!lacks(&other), "{other}");
+        }
+        let harms = |line: &str| parse(format!("X.targets(1,1): {line} [{}]", at("App.csproj"))).unwrap().harms_load();
+        assert!(harms("error : boom") && harms("error NU1101: no package") && harms("warning MSB3245: no reference"));
+        assert!(!harms("warning MSB3277: two versions") && !harms("warning NU1903: advisory") && !harms("warning : mine"));
+        assert!(harms("warning MSB9008: The referenced project ../F/F.fsproj does not exist."));
+        let why =
+            |project: &str| parse(format!("X.targets(1,1): warning MSB9008: The project {project} does not exist. [{}]", at("App.csproj"))).unwrap().why();
+        assert!(why("F.fsproj").ends_with("(it is not copied: dotnet format loads no F# project)") && why("B.csproj").ends_with("does not exist."));
+        // The project WPF writes for its first compilation counts as the real one.
+        let first = parse(format!("{}(1,1): error CS0103: no [{}]", at("a.cs"), at("My_App_k2j4x0qz_wpftmp.csproj"))).unwrap();
+        assert_eq!(first.project, path_key("My_App.csproj"));
+    }
+
+    /// A patched file stays only when its project compiled and nothing new is
+    /// said about it; what breaks elsewhere is put on the files that project compiles.
+    #[test]
+    fn a_patched_file_stays_only_when_the_compiler_saw_it() {
+        let owned: BTreeMap<String, Vec<String>> = [("a/A.csproj", vec!["a/1.cs", "a/2.cs"]), ("b/B.csproj", vec!["b/3.cs"]), ("c/C.csproj", vec!["c/4.cs"])]
+            .map(|(p, files)| (p.to_string(), files.into_iter().map(String::from).collect()))
+            .into();
+        let all = ["a/A.csproj", "b/B.csproj", "c/C.csproj"];
+        // `b` references `a`, and so does `u`, which has no patched file.
+        let closure = |p: &str| {
+            let uses_a = p == path_key("b/B.csproj") || p == path_key("u/U.csproj");
+            [Some(p.to_string()), uses_a.then(|| path_key("a/A.csproj"))].into_iter().flatten().collect::<BTreeSet<_>>()
+        };
+        let built = |projects: &[&str], lines: &[(&str, &str, &str, bool)]| {
+            let mut c = Compiled { projects: projects.iter().map(|p| path_key(p)).collect(), ..Compiled::default() };
+            for (project, origin, code, error) in lines {
+                let line = BuildLine { error: *error, origin: (*origin).into(), code: (*code).into(), text: "why".into(), project: path_key(project) };
+                c.complaints.entry((path_key(project), path_key(origin), (*code).to_string())).or_default().push(line);
+            }
+            c
+        };
+        let out = |before: &Compiled, after: &Compiled| refused(&owned, before, after, closure).into_keys().collect::<Vec<_>>();
+        let fine = built(&all, &[("a/A.csproj", "a/1.cs", "CS0168", false)]);
+        assert_eq!(out(&fine, &fine), Vec::<String>::new(), "a warning the source has as well");
+        // One more of the same, in the file it is about.
+        let more = built(&all, &[("a/A.csproj", "a/1.cs", "CS0168", false), ("a/A.csproj", "a/1.cs", "CS0168", false)]);
+        assert_eq!(out(&fine, &more), ["a/1.cs"]);
+        // A file nobody patched, in a project that uses `a`; then one that uses none.
+        assert_eq!(out(&fine, &built(&all, &[("u/U.csproj", "u/9.cs", "CS1061", true)])), ["a/1.cs", "a/2.cs"]);
+        assert_eq!(out(&fine, &built(&all, &[("x/X.csproj", "x/9.cs", "CS1061", true)])), ["a/1.cs", "a/2.cs", "b/3.cs", "c/4.cs"]);
+        // Beside an error in a patched file, one in a source generated from it.
+        let both = [("a/A.csproj", "a/2.cs", "CS0111", true), ("a/A.csproj", "a/obj/g.cs", "CS0757", true)];
+        assert_eq!(out(&fine, &built(&all[1..], &both)), ["a/2.cs"]);
+        assert_eq!(out(&fine, &built(&all[1..], &both[1..])), ["a/1.cs", "a/2.cs"]);
+        // `a` never compiled, so nor did `b`: neither can be checked, whatever is new in them.
+        let lost = built(&all[2..], &[("a/A.csproj", "a/gen.cs", "CS0246", true)]);
+        let reasons = refused(&owned, &lost, &built(&all[2..], &[("a/A.csproj", "a/1.cs", "CS0246", true)]), closure);
+        assert_eq!(reasons.keys().collect::<Vec<_>>(), ["a/1.cs", "a/2.cs", "b/3.cs"]);
+        assert!(reasons["b/3.cs"].contains("without the patch either (a/gen.cs CS0246: why)"), "{reasons:?}");
+        // A project that stops compiling and does not say why.
+        assert_eq!(out(&fine, &built(&all[..2], &[])), ["c/4.cs"]);
+    }
+
+    /// The libraries beside the projects: one a project file names, with those
+    /// of its folder, and all of them for a `*.dll` outside its own. No other is copied.
+    #[test]
+    fn libraries_a_project_names_are_copied_with_their_folder() {
+        let root = std::env::temp_dir().join(format!("mt-cs-libs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |p: &str, text: &str| {
+            fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            fs::write(root.join(p), text).unwrap();
+        };
+        for dll in ["libs/Vendor.dll", "libs/Vendor.Core.dll", "tools/Other.dll"] {
+            write(dll, "MZ");
+        }
+        write("src/App/A.cs", "class A;");
+        let copied = |project: &str| {
+            write("src/App/App.csproj", project);
+            let change = Change::new(root.clone(), crate::change::Source::Dir, BTreeMap::new(), json!({}));
+            let touched = BTreeMap::from([("src/App/App.csproj".to_string(), vec!["src/App/A.cs".to_string()])]);
+            let set = copy_set(&change, &touched.keys().cloned().collect(), &touched, 0).unwrap();
+            assert!(set.files.iter().filter(|f| change::extension(f) == "dll").all(|f| set.wanted.contains(f)));
+            set.files.into_iter().filter(|f| change::extension(f) == "dll").collect::<Vec<_>>()
+        };
+        assert_eq!(copied("<Project />"), Vec::<String>::new());
+        assert_eq!(copied("<HintPath>..\\..\\libs\\VENDOR.DLL</HintPath>"), ["libs/Vendor.Core.dll", "libs/Vendor.dll"]);
+        assert_eq!(copied("<Reference Include=\"..\\..\\*\\*.dll\" />"), ["libs/Vendor.Core.dll", "libs/Vendor.dll", "tools/Other.dll"]);
+        assert_eq!(copied("<Content Include=\"native\\*.dll\" />"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// From outside the projects' folders only what a project file names or
+    /// takes with a wildcard: a large repository is not copied for a small project.
+    #[test]
+    fn files_a_project_names_are_found_anywhere() {
+        let found = |text: &str| {
+            let named = Named::by(&[text.to_lowercase()]);
+            ["x/A.cs", "x/B b.cs", "x/K.snk", "x/api.txt", "x/one.proto", "x/two.proto", "x/M.vb"].into_iter().filter(|f| named.has(f)).collect::<Vec<_>>()
+        };
+        let sources = ["x/A.cs", "x/B b.cs"];
+        assert_eq!(found("<Compile Include=\"**/*.cs\" /><Compile Remove=\"../**/*.cs\" />"), Vec::<&str>::new());
+        assert_eq!(found("<Compile Include=\"../x/A.cs;..\\x\\B b.cs\" />"), sources);
+        assert_eq!(found("<Compile Include=\"$(MSBuildThisFileDirectory)A.cs\" />"), ["x/A.cs"]);
+        assert_eq!(found("<Compile\n  Link=\"a\"\n  Include = '..\\x\\**\\*.cs' />"), sources);
+        assert_eq!(found("<Compile Include=\"$(Root)/$(Name).cs\" />"), sources);
+        for every in ["$(Linked)", "../x/**", "$(Root)-a/x/**", "$(Root)-x/**", "$([System.IO.Path]::Combine('$(R)', 'y'))/**"] {
+            assert_eq!(found(&format!("<Compile Include=\"{every}\" />")), ["x/A.cs", "x/B b.cs", "x/M.vb"], "{every}");
+        }
+        assert_eq!(found("<AdditionalFiles Include=\"../x/**\" />").len(), 7);
+        assert_eq!(found("<Lists>../x/*.txt</Lists><AdditionalFiles Include=\"$(Lists)\" />"), ["x/api.txt"]);
+        assert_eq!(found("<Linked>$(More);a.cs</Linked><Compile Include=\"$(Linked)\" />"), ["x/A.cs", "x/B b.cs", "x/M.vb"]);
+        assert_eq!(found("<Linked>$(Linked);../q/a.cs</Linked><Compile Include=\"$(Linked)\" />"), ["x/A.cs"]);
+        assert_eq!(found("<None Include=\"../x/**\" /><Content Include=\"@(Other)\" /><PackageReference Include=\"$(Linked)\" />"), Vec::<&str>::new());
+        for elsewhere in ["../y/**/*.cs", "$(Root)/y/*.cs", "$(MSBuildThisFileDirectory)y\\**", "@(Linked)"] {
+            assert_eq!(found(&format!("<Compile Include=\"{elsewhere}\" />")), Vec::<&str>::new(), "{elsewhere}");
+        }
+        assert_eq!(found("<Linked>../q/a.cs</Linked><Compile Include=\"$(Linked)\" />"), ["x/A.cs"]);
+        assert_eq!(found("<Linked>../x/*.cs</Linked><Compile Include=\"$(Linked)\" />"), sources);
+        assert_eq!(found("<Linked Include=\"../x/**/*.cs\" /><Compile Include=\"@(Linked)\" />"), sources);
+        assert_eq!(
+            found("<AssemblyOriginatorKeyFile>..\\x\\k.snk</AssemblyOriginatorKeyFile><AdditionalFiles Include=\"../x/api.txt\" />"),
+            ["x/K.snk", "x/api.txt"]
+        );
+        assert_eq!(found("<Protobuf Include=\"../x/one.proto\" />"), ["x/one.proto", "x/two.proto"]);
+    }
+
+    /// All of a project's folder but other kinds of projects; pictures only by name.
+    #[test]
+    fn a_project_is_copied_with_every_file_of_its_folder() {
+        let root = std::env::temp_dir().join(format!("mt-cs-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for f in [
+            "src/App/App.csproj",
+            "src/App/V/Main.axaml",
+            "src/App/key.snk",
+            "src/App/F/F.fsproj",
+            "src/App/web/web.esproj",
+            "src/App/Assets/a.PNG",
+            "src/Other/B.cs",
+            "src/Other/Other.csproj",
+        ] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), "<Project />").unwrap();
+        }
+        let change = Change::new(root.clone(), crate::change::Source::Dir, BTreeMap::new(), json!({}));
+        let app = BTreeSet::from(["src/App/App.csproj".to_string()]);
+        let none = BTreeMap::new();
+        let (part, whole) = (copy_set(&change, &app, &none, 7).unwrap(), copy_set(&change, &app, &none, 8).unwrap());
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(part.files, ["src/App/App.csproj", "src/App/V/Main.axaml", "src/App/key.snk", "src/Other/Other.csproj"]);
+        assert_eq!(part.media, ["src/App/Assets/a.PNG"]);
+        // A repository that is not large is copied whole.
+        assert_eq!(whole.files, ["src/App/App.csproj", "src/App/V/Main.axaml", "src/App/key.snk", "src/Other/B.cs", "src/Other/Other.csproj"]);
+        assert!(!whole.wanted.contains("src/Other/B.cs") && whole.wanted.contains("src/App/key.snk"));
+    }
+
+    /// `$(SolutionDir)` is the folder of the solution nearest above a project;
+    /// without it one solution at the root does for all.
+    #[test]
+    fn solutions_stand_where_the_solution_folder_is_used() {
+        let root = std::env::temp_dir().join(format!("mt-cs-solutions-{}", std::process::id()));
+        let of = |text: &str| {
+            let _ = fs::remove_dir_all(&root);
+            for f in ["a/A.sln", "a/x/X.csproj", "a/y/Y.csproj", "b/B.slnx", "b/z/Z.csproj", "c/C.csproj"] {
+                fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+                fs::write(root.join(f), text).unwrap();
+            }
+            let change = Change::new(root.clone(), crate::change::Source::Dir, BTreeMap::new(), json!({}));
+            let touched: BTreeMap<String, Vec<String>> = ["a/x/X.csproj", "a/y/Y.csproj", "b/z/Z.csproj", "c/C.csproj"].map(|p| (p.to_string(), vec![])).into();
+            copy_set(&change, &touched.keys().cloned().collect(), &touched, 10).unwrap().solutions
+        };
+        let (plain, used) = (of("<Project />"), of("<Project><Import Project=\"$(SolutionDir)x.props\" /></Project>"));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(plain.keys().collect::<Vec<_>>(), [""]);
+        assert_eq!(json!(used), json!({"": ["c/C.csproj"], "a": ["a/x/X.csproj", "a/y/Y.csproj"], "b": ["b/z/Z.csproj"]}));
+        assert_eq!(["a/x/X.csproj", "b/deep/er/N.csproj", "d/D.csproj"].map(|p| solution_folder(&used, p)), ["a", "b", ""]);
+        assert_eq!(solution_folder(&Solutions::from([("a".into(), vec![])]), "lib/L.csproj"), "a");
+    }
+
+    /// A reference may be a list or begin with a property; `MSBuild`'s own answer adds to it.
+    #[test]
+    fn a_reference_is_found_by_its_path_or_by_the_end_of_it() {
+        let known = ["src/Lib/Lib.csproj", "old/Lib/Lib.csproj", "src/App/App.csproj"].map(String::from);
+        let known: Vec<&String> = known.iter().collect();
+        let named = |item: &str| named_projects("src/App/App.csproj", item, &known);
+        assert_eq!(named("..\\Lib\\Lib.csproj"), ["src/Lib/Lib.csproj"]);
+        assert_eq!(named("$(Root)\\src\\Lib\\Lib.csproj"), ["src/Lib/Lib.csproj"]);
+        assert_eq!(named("$(MSBuildThisFileDirectory)..\\Lib\\Lib.csproj"), ["src/Lib/Lib.csproj", "old/Lib/Lib.csproj"]);
+        assert_eq!(named("..\\LIB\\lib.csproj").len(), usize::from(cfg!(windows)));
+        for none in ["$(Lib)", "..\\Gone\\Gone.csproj", "..\\..\\..\\Lib.csproj"] {
+            assert_eq!(named(none), Vec::<String>::new(), "{none}");
+        }
+        let more = BTreeMap::from([
+            (path_key("a/A.csproj"), BTreeSet::from(["b/B.csproj".to_string()])),
+            (path_key("b/B.csproj"), BTreeSet::from(["a/A.csproj".to_string(), "c/C.csproj".to_string()])),
+        ]);
+        assert_eq!(with_references(BTreeSet::from(["a/A.csproj".to_string()]), &more), ["a/A.csproj", "b/B.csproj", "c/C.csproj"].map(String::from).into());
+    }
+
+    /// A project is loaded when every framework that compiles something left its mark.
+    #[test]
+    fn a_loaded_project_left_a_mark_for_each_framework() {
+        let copy = std::env::temp_dir().join(format!("mt-loaded-{}", std::process::id()));
+        fs::create_dir_all(copy.join("src")).unwrap();
+        let mut inv = Inventory::default();
+        for framework in ["net10.0", "net8.0"] {
+            inv.frameworks.entry((path_key("src/App.csproj"), "src/a.cs".into())).or_default().insert(framework.into());
+        }
+        let mark = |framework: &str| fs::write(copy.join(format!("src/App.csproj.{framework}{LOADED}")), "").unwrap();
+        mark("net10.0");
+        let half = loaded(&copy, "src/App.csproj", &inv);
+        mark("net8.0");
+        let (all, unknown) = (loaded(&copy, "src/App.csproj", &inv), loaded(&copy, "src/Lib.csproj", &inv));
+        fs::remove_dir_all(&copy).unwrap();
+        assert_eq!((half, all, unknown), (false, true, false));
     }
 
     #[test]

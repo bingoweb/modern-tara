@@ -70,6 +70,23 @@ export const NULLISH = '@typescript-eslint/prefer-nullish-coalescing';
 export const SAFE_NAMESPACE = 'modern-tara-safe';
 export const SAFE_NULLISH = `${SAFE_NAMESPACE}/prefer-nullish-coalescing`;
 export const FALSY_LEFT = `${SAFE_NAMESPACE}/falsy-left`;
+// Ours too: an import whose module TypeScript does not find. What comes from
+// it has no type, and the type-aware rules are silent about it.
+export const NO_TYPES = `${SAFE_NAMESPACE}/no-types`;
+const noTypes = {
+  meta: { type: 'problem', schema: [], messages: { missing: '{{ name }}' } },
+  create(context) {
+    const services = context.sourceCode.parserServices;
+    const checker = services.program.getTypeChecker();
+    const check = (node) => {
+      const source = node.source;
+      // `import './x.css'` brings no value.
+      if (!source || (node.type === 'ImportDeclaration' && node.specifiers.length === 0)) return;
+      if (!checker.getSymbolAtLocation(services.esTreeNodeToTSNodeMap.get(source))) context.report({ node: source, messageId: 'missing', data: { name: source.value } });
+    };
+    return { ImportDeclaration: check, ExportNamedDeclaration: check, ExportAllDeclaration: check };
+  },
+};
 
 /** Whether a value of `type` may be falsy without being null or undefined. */
 function mayBeFalsy(checker, type, depth = 0) {
@@ -113,11 +130,11 @@ const falsyLeft = {
   },
 };
 
-/** The rules of the private namespace: SAFE_NULLISH and FALSY_LEFT (made once typescript-eslint is loaded). */
+/** The rules of the private namespace: SAFE_NULLISH, FALSY_LEFT and NO_TYPES (made once typescript-eslint is loaded). */
 function makeSafePlugin() {
   return {
     meta: { name: SAFE_NAMESPACE },
-    rules: { 'prefer-nullish-coalescing': tseslint.plugin.rules['prefer-nullish-coalescing'], 'falsy-left': falsyLeft },
+    rules: { 'prefer-nullish-coalescing': tseslint.plugin.rules['prefer-nullish-coalescing'], 'falsy-left': falsyLeft, 'no-types': noTypes },
   };
 }
 // Core rules that move code to an ES2015+ construct. prefer-const is left out:
@@ -310,6 +327,7 @@ export function rulesFor({ ts, typeAware, esx: esxRules = [], sourceType, kind =
       for (const r of TS_TYPED) rules[`@typescript-eslint/${r}`] = 'warn';
       rules[SAFE_NULLISH] = ['warn', { ignorePrimitives: true }];
       rules[FALSY_LEFT] = 'warn';
+      rules[NO_TYPES] = 'warn';
       // The typed versions know the receiver type; avoid double reports.
       rules['unicorn/prefer-includes'] = 'off';
       rules['unicorn/prefer-string-starts-ends-with'] = 'off';

@@ -220,7 +220,9 @@ fn c23_is_separate_and_compile_errors_do_not_pass_the_gate() {
     write(&repo.0, "example.c", "this is not C;\n");
     let (code, broken) = scan(&repo, &["--files", "example.c", "--all-lines", "--stacks", "cpp", "--gate"]);
     assert_eq!(code, 2, "{broken}");
-    assert!(!broken["stacks"][0]["unscanned"].as_array().unwrap().is_empty(), "{broken}");
+    // The compiler's first error, in the repository's path.
+    let reason = broken["stacks"][0]["unscanned"][0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("clang-tidy could not analyse it: example.c:1:1: error: "), "{broken}");
 }
 
 #[test]
